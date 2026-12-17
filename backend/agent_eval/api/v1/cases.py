@@ -307,6 +307,24 @@ async def _get_case(
     return case
 
 
+async def _ensure_case_code_available(db: AsyncSession, code: str) -> None:
+    """R2-D07：创建/导入碰撞软删 code 时明确提示回收站用例 ID 与处理方式。"""
+    row = (
+        await db.execute(
+            select(TestCase.id, TestCase.deleted_at).where(TestCase.code == code)
+        )
+    ).first()
+    if row is None:
+        return
+    existing_id = int(row[0])
+    if row[1] is not None:
+        raise ConflictError(
+            f"用例编号 {code} 已被回收站用例（ID {existing_id}）占用："
+            f"该编号位于回收站，请先恢复该用例或更换编号"
+        )
+    raise ConflictError(f"用例编号 {code} 已存在")
+
+
 async def _ensure_case_exists(db: AsyncSession, case_id: int) -> None:
     """存在性探针：分页/趋势等只判存在的端点避免整行加载大 JSON 列，同时严格排除软删除记录。"""
     exists_id = await db.scalar(
@@ -603,6 +621,31 @@ async def _normalize_custom_fields(
     )
 
 
+def _custom_field_is_unset_condition(
+    column: Any,
+    field_type: str,
+    *,
+    dialect: str,
+) -> Any:
+    """自定义字段“未设置”条件：缺失 / null / 空白，MULTI_SELECT 额外覆盖空数组。"""
+    conditions: list[Any] = [
+        column.is_(None),
+        column.as_string().is_(None),
+        column.as_string() == "",
+    ]
+    if field_type == "MULTI_SELECT" and dialect == "postgresql":
+        conditions.extend(
+            [
+                func.jsonb_typeof(column) == "null",
+                and_(
+                    func.jsonb_typeof(column) == "array",
+                    func.jsonb_array_length(column) == 0,
+                ),
+            ]
+        )
+    return or_(*conditions)
+
+
 def _custom_field_conditions(
     custom_filters: dict[str, Any],
     field_defs: list[Any] | None = None,
@@ -623,21 +666,22 @@ def _custom_field_conditions(
         field_type = str(getattr(by_key.get(key), "field_type", "") or "").upper()
         if value == EMPTY_FILTER_SENTINEL:
             conditions.append(
-                or_(
-                    column.is_(None),
-                    column.as_string().is_(None),
-                    column.as_string() == "",
+                _custom_field_is_unset_condition(
+                    column, field_type, dialect=dialect
                 )
             )
             continue
         if value is None:
             conditions.append(
-                or_(column.is_(None), column.as_string().is_(None))
+                _custom_field_is_unset_condition(
+                    column, field_type, dialect=dialect
+                )
             )
             continue
         # MULTI_SELECT 即使只选一个值也必须走 JSONB 数组包含语义。
-        # R1-A09：分面返回的是 JSON 数组文本（如 '["A"]'），需解析为选项列表，
-        # 不能把整段数组文本当成单个选项值。
+        # R2-A14：分面按单选项展开，桶值是普通选项字符串（如 "A"）；兼容旧版
+        # 前端传入 JSON 数组文本（如 '["A"]'）还原为选项列表。普通
+        # TEXT / SELECT 字段绝不把字面量 JSON 数组文本解析成数组。
         if field_type == "MULTI_SELECT" and isinstance(value, str):
             parsed_value: list[str] | None = None
             stripped = value.strip()
@@ -942,11 +986,7 @@ async def create_case(
     user: CurrentUser = Depends(get_current_user),
 ) -> CaseOut:
     operator = user.username
-    exists = (
-        await db.execute(select(TestCase.id).where(TestCase.code == payload.code))
-    ).scalar_one_or_none()
-    if exists:
-        raise ConflictError(f"用例编号 {payload.code} 已存在")
+    await _ensure_case_code_available(db, payload.code)
     data = payload.model_dump()
     # R1-A08：新建（含“复制为新用例”）时已软删字段的历史值允许随复制保留，
     # 只有启用字段属于本次显式写入并参与类型/选项校验。
@@ -1264,12 +1304,20 @@ async def import_cases(
     field_defs = [
         {"key": field.key, "label": field.label} for field in field_defs_models
     ]
-    field_by_key = {field.key: field for field in field_defs_models}
     # 导入前一次性加载字段目录（含已软删除，保留历史值语义），
     # 避免逐行调用 validate/default 时重复查询 2N 次。
     field_defs_for_validation = await field_service.list_field_definitions(
         db, include_deleted=True, project_id=current_project_id()
     )
+    # R2-A12：已软删字段仍按原 field_type 做 Excel 值 coerce，避免 NUMBER /
+    # BOOLEAN / MULTI_SELECT 原样导出再导入时退化为字符串并误报 updated。
+    # 同 key 重建的启用字段优先于历史软删定义。
+    field_by_key = {
+        field.key: field
+        for field in field_defs_for_validation
+        if field.deleted_at is not None and field.key not in active_field_keys
+    }
+    field_by_key.update({field.key: field for field in field_defs_models})
     # R3-P3-01：导出把软删字段列命名为“label（已停用）”，导入必须能识别，
     # 否则“导出 → 归档 → 再导入”会静默丢历史值。已重建同 key 的启用字段
     # 优先，软删定义不再追加重复列。
@@ -1498,8 +1546,6 @@ async def import_cases(
                 template_error_reasons=template_error_reasons,
                 model_error_reasons=model_error_reasons,
             )
-            cleaned.setdefault("status", "ACTIVE")
-            cleaned.setdefault("priority", "P1")
             existing = existing_by_code.get(code)
             if existing is None and code not in file_codes:
                 existing = (
@@ -1507,11 +1553,15 @@ async def import_cases(
                 ).scalar_one_or_none()
             if existing is not None and existing.deleted_at is not None:
                 raise ConflictError(
-                    f"用例编号 {code} 已被已删除的历史用例占用，"
-                    "请在用例回收站恢复该用例后复用，或更换编号"
+                    f"用例编号 {code} 已被回收站用例（ID {existing.id}）占用："
+                    "该编号位于回收站，请先恢复该用例或更换编号"
                 )
 
             if existing is None:
+                # R2-A13：status/priority 默认值只在创建分支注入；更新分支保留
+                # 局部列 Excel 未提供列的原值，避免把 DISABLED/P0 重置。
+                cleaned.setdefault("status", "ACTIVE")
+                cleaned.setdefault("priority", "P1")
                 cleaned["custom_fields"] = await _normalize_custom_fields(
                     db,
                     cleaned.get("custom_fields"),

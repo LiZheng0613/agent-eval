@@ -9,7 +9,8 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import String, and_, cast, func, select, true
+from sqlalchemy import String, and_, cast, func, literal, select, true
+from sqlalchemy import case as sql_case
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import fit_audit_value
@@ -157,17 +158,18 @@ async def get_case_facets(
     project: ProjectInfo = Depends(get_current_project),
 ) -> CaseFacetsOut:
     field = facet_field.strip() or "case_tier"
+    facet_field_def: Any | None = None
     if field not in _SYSTEM_FACET_FIELDS:
         if not field.startswith("custom:"):
             raise ValidationError(f"不支持的 facet_field: {facet_field}")
         key = field[len("custom:") :]
-        allowed = {
-            item.key
-            for item in await field_service.list_field_definitions(
-                db, project_id=project.id
-            )
-        }
-        if key not in allowed:
+        for item in await field_service.list_field_definitions(
+            db, project_id=project.id
+        ):
+            if item.key == key:
+                facet_field_def = item
+                break
+        if facet_field_def is None:
             raise ValidationError(f"未定义的自定义字段: {key}")
 
     stat = CaseExecutionStat
@@ -178,26 +180,95 @@ async def get_case_facets(
         # R1-D04：按当前所选执行环境口径聚合；未传默认 0（全正式环境汇总）。
         stat.env_scope_key == exec_scope,
     )
-    expression = _facet_expression(field, stat)
-    value_expr = func.coalesce(cast(expression, String), "未设置")
     base_conditions = [
         TestCase.project_id == int(project.id),
         TestCase.deleted_at.is_(None),
     ]
-    stmt = (
-        select(value_expr.label("value"), func.count())
-        .select_from(TestCase)
-        .outerjoin(stat, join_condition)
-        .where(*base_conditions)
-        .group_by(value_expr)
-        .order_by(func.count().desc(), value_expr.asc())
-        .limit(200)
+    dialect = db.bind.dialect.name if db.bind is not None else "postgresql"
+    is_multi_select = (
+        facet_field_def is not None
+        and str(facet_field_def.field_type or "").upper() == "MULTI_SELECT"
     )
-    rows = (await db.execute(stmt)).all()
-    items = [
-        FacetItem(value=str(value or "未设置"), count=int(count))
-        for value, count in rows
-    ]
+    if is_multi_select and dialect == "postgresql":
+        # R2-A14：MULTI_SELECT 分面按单个选项展开聚合（与列表 OR 包含筛选严格一致），
+        # 空数组 / NULL / 非数组脏值统一归入“未设置”哨兵桶；同一用例重复选项去重计数。
+        from sqlalchemy.dialects.postgresql import JSONB
+
+        key = field[len("custom:") :]
+        raw_expr = cast(TestCase.custom_fields[key], JSONB)
+        safe_array = sql_case(
+            (func.jsonb_typeof(raw_expr) == "array", raw_expr),
+            else_=cast(literal("[]"), JSONB),
+        )
+        elem = (
+            func.jsonb_array_elements_text(safe_array)
+            .table_valued("value")
+            .render_derived()
+        )
+        value_expr = func.coalesce(elem.c.value, "未设置")
+        count_expr = func.count(func.distinct(TestCase.id))
+        stmt = (
+            select(value_expr.label("value"), count_expr)
+            .select_from(TestCase)
+            .outerjoin(stat, join_condition)
+            .outerjoin(elem, true())
+            .where(*base_conditions)
+            .group_by(value_expr)
+            .order_by(count_expr.desc(), value_expr.asc())
+            .limit(200)
+        )
+        rows = (await db.execute(stmt)).all()
+        items = [
+            FacetItem(value=str(value or "未设置"), count=int(count))
+            for value, count in rows
+        ]
+    elif is_multi_select:
+        # 非 PostgreSQL（本地 SQLite 单测）退化为 Python 聚合。
+        key = field[len("custom:") :]
+        raw_values = (
+            await db.execute(
+                select(TestCase.custom_fields).where(*base_conditions)
+            )
+        ).scalars().all()
+        counts: dict[str, int] = {}
+        for custom_fields in raw_values:
+            raw = (custom_fields or {}).get(key) if isinstance(custom_fields, dict) else None
+            if not isinstance(raw, list) or not raw:
+                counts["未设置"] = counts.get("未设置", 0) + 1
+                continue
+            seen_values: set[str] = set()
+            for item in raw:
+                text = str(item or "").strip()
+                if text:
+                    seen_values.add(text)
+            if not seen_values:
+                counts["未设置"] = counts.get("未设置", 0) + 1
+                continue
+            for text in seen_values:
+                counts[text] = counts.get(text, 0) + 1
+        items = [
+            FacetItem(value=value, count=count)
+            for value, count in sorted(
+                counts.items(), key=lambda item: (-item[1], item[0])
+            )[:200]
+        ]
+    else:
+        expression = _facet_expression(field, stat)
+        value_expr = func.coalesce(cast(expression, String), "未设置")
+        stmt = (
+            select(value_expr.label("value"), func.count())
+            .select_from(TestCase)
+            .outerjoin(stat, join_condition)
+            .where(*base_conditions)
+            .group_by(value_expr)
+            .order_by(func.count().desc(), value_expr.asc())
+            .limit(200)
+        )
+        rows = (await db.execute(stmt)).all()
+        items = [
+            FacetItem(value=str(value or "未设置"), count=int(count))
+            for value, count in rows
+        ]
     total = int(
         (
             await db.execute(
@@ -536,10 +607,8 @@ async def batch_fields(
             for tag in add_tags:
                 if tag not in current_tags:
                     current_tags.append(tag)
-                    tags_added += 1
         if remove_tags:
             kept = [tag for tag in current_tags if tag not in remove_tags]
-            tags_removed += len(current_tags) - len(kept)
             current_tags = kept
         if current_tags != before_tags:
             item.tags = current_tags or None
@@ -569,6 +638,12 @@ async def batch_fields(
         if before_snapshot == after_snapshot:
             # R1-A11：无实际变化时不递增版本、不写修订、不产生任何副作用。
             continue
+        # R2-A19：按每条实际更新用例的最终 before/after 标签集合差值统计，
+        # 同一标签同时加入/移除或加回已有标签不产生虚假计数。
+        final_before_tags = {str(tag) for tag in before_tags}
+        final_after_tags = {str(tag) for tag in (item.tags or [])}
+        tags_added += len(final_after_tags - final_before_tags)
+        tags_removed += len(final_before_tags - final_after_tags)
         invalidation_summary = ""
         if (
             previous_review_status == "APPROVED"

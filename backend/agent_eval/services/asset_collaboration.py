@@ -12,9 +12,10 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import String, cast, func, select
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import String, cast, func, select, update
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from agent_eval.core.asset_scope import (
     ScopeTarget,
@@ -263,15 +264,106 @@ def _is_pg_deadlock(exc: BaseException) -> bool:
     return sqlstate == "40P01" or "deadlock detected" in str(exc).lower()
 
 
-async def _commit_with_deadlock_guard(db: AsyncSession) -> None:
-    """R2-P2-04：并发直办 / 审批检测到 PostgreSQL 40P01 时返回明确 409。"""
+def _sqlstate(exc: BaseException) -> str | None:
+    orig = getattr(exc, "orig", None)
+    return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+
+
+async def _commit_with_deadlock_guard(
+    db: AsyncSession,
+    *,
+    message: str = "并发写入冲突，请刷新后重试",
+) -> None:
+    """R2-P2-04 / R2-A16：并发直办 / 发布检测到死锁或唯一冲突时返回明确 409。"""
     try:
         await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError(message) from exc
     except DBAPIError as exc:
         await db.rollback()
-        if _is_pg_deadlock(exc):
-            raise ConflictError("并发写入冲突（deadlock），请稍后重试") from exc
+        if _is_pg_deadlock(exc) or _sqlstate(exc) == "23505":
+            raise ConflictError(message) from exc
         raise
+
+
+async def _flush_or_conflict(
+    db: AsyncSession,
+    *,
+    message: str = "并发写入冲突，请刷新后重试",
+) -> None:
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError(message) from exc
+
+
+async def lock_asset_row(
+    db: AsyncSession,
+    spec: AssetSpec,
+    asset_id: int,
+    *,
+    allow_bypass: bool = True,
+    required: bool = True,
+) -> Any | None:
+    """R2-A16：单次 ``SELECT ... FOR UPDATE`` + ``populate_existing=True`` 读取最新资产行。
+
+    先锁行再读取版本号，避免 identity map 复用旧属性导致并发发布版本号重复 / 唯一冲突。
+    跨阶段源资产在当前项目 RLS 下不可见时，按需使用受控 bypass 重试锁行。
+    """
+    assert spec.model is not None
+    stmt = (
+        select(spec.model)
+        .where(spec.model.id == int(asset_id))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    row = (await db.execute(stmt)).scalar_one_or_none()
+    if row is None and allow_bypass:
+        from agent_eval.db.session import temporary_bypass_rls
+
+        async with temporary_bypass_rls(db):
+            row = (await db.execute(stmt)).scalar_one_or_none()
+    if row is None and required:
+        raise NotFoundError(f"{spec.label}不存在")
+    return row
+
+
+async def bump_asset_version_atomic(
+    db: AsyncSession,
+    spec: AssetSpec,
+    asset: Any,
+    *,
+    extra_values: dict[str, Any] | None = None,
+) -> int:
+    """R2-A16：在已持行锁的资产行上执行 ``version = version + 1 RETURNING`` 原子取号。"""
+    assert spec.model is not None
+    version_col = getattr(spec.model, spec.version_attr)
+    values: dict[str, Any] = {spec.version_attr: version_col + 1}
+    if hasattr(spec.model, "updated_at"):
+        values["updated_at"] = now()
+    for key, value in (extra_values or {}).items():
+        if hasattr(spec.model, key):
+            values[key] = value
+    stmt = (
+        update(spec.model)
+        .where(spec.model.id == int(asset.id))
+        .values(**values)
+        .returning(version_col)
+        .execution_options(synchronize_session=False)
+    )
+    try:
+        new_version = int((await db.execute(stmt)).scalar_one())
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError("资产并发版本冲突，请刷新后重试") from exc
+    set_committed_value(asset, spec.version_attr, new_version)
+    for key, value in values.items():
+        if key == spec.version_attr:
+            continue
+        set_committed_value(asset, key, value)
+    return new_version
 
 
 async def _lock_pending_asset_approvals(
@@ -805,6 +897,22 @@ async def publish_asset_to_domain(
     if source.project_id is None:
         raise AppError(f"仅本阶段私有{spec.label}可发布至业务域共享", code="INVALID_PUBLISH_SOURCE", status_code=400)
     target_scope = await resolve_scope_target(db, "DOMAIN", user)
+    if complete_pending:
+        # R2-P2-04：先锁审批行，再写目标资产，统一与审批执行路径的加锁顺序。
+        await _lock_pending_asset_approvals(
+            db,
+            kind="ASSET_PUBLISH",
+            resource_type=spec.resource,
+            resource_id=int(source.id),
+            target_domain_id=int(info.domain_id),
+            exclude_approval_id=current_approval_id,
+        )
+    # R2-A16：源资产与目标资产均使用 FOR UPDATE + populate_existing 读取最新版本，
+    # 并在目标行上原子递增版本号；并发唯一冲突统一映射为 409。
+    source = await lock_asset_row(db, spec, int(source.id), allow_bypass=True)
+    assert source is not None
+    if source.project_id is None:
+        raise AppError(f"仅本阶段私有{spec.label}可发布至业务域共享", code="INVALID_PUBLISH_SOURCE", status_code=400)
     code = _code_of(source, spec)
     existing = (
         await db.execute(
@@ -817,6 +925,12 @@ async def publish_asset_to_domain(
     ).scalar_one_or_none()
     if existing is not None and not overwrite:
         raise ConflictError(f"业务域已存在同编码共享{spec.label}，请显式 overwrite_existing=true 后发布新版本")
+    if existing is not None:
+        existing = await lock_asset_row(
+            db, spec, int(existing.id), allow_bypass=True, required=False
+        )
+        if existing is None:
+            raise ConflictError(f"业务域共享{spec.label}并发变更，请刷新后重试")
     data = _copy_columns(source)
     # R2-P2-01：is_active 由目标作用域凭据状态决定，复制源后再显式剔除。
     data.pop("is_active", None)
@@ -834,111 +948,111 @@ async def publish_asset_to_domain(
         if bound_code:
             data["source_code"] = bound_code
             data["source_id"] = None
-    if complete_pending:
-        # R2-P2-04：先锁审批行，再写目标资产，统一与审批执行路径的加锁顺序。
-        await _lock_pending_asset_approvals(
-            db,
-            kind="ASSET_PUBLISH",
-            resource_type=spec.resource,
-            resource_id=int(source.id),
-            target_domain_id=int(info.domain_id),
-            exclude_approval_id=current_approval_id,
-        )
     async with scope_write_context(db, target_scope):
-        if existing is None:
-            # ARCH-009 §5.1：首次新建缺密模型 / 底座默认停用，待补密后启用。
-            # source_active 仅作为“源本身可用”的前提，绝不直接复制源 is_active。
-            source_active = bool(getattr(source, "is_active", True))
-            if not _has_required_credentials(spec, data):
-                source_active = bool(
-                    spec.resource == "telemetry_provider" and confirm_no_auth
+        try:
+            if existing is None:
+                # ARCH-009 §5.1：首次新建缺密模型 / 底座默认停用，待补密后启用。
+                # source_active 仅作为“源本身可用”的前提，绝不直接复制源 is_active。
+                source_active = bool(getattr(source, "is_active", True))
+                if not _has_required_credentials(spec, data):
+                    source_active = bool(
+                        spec.resource == "telemetry_provider" and confirm_no_auth
+                    )
+                if _is_model_spec(spec) and await _target_has_live_model(
+                    db, spec, data, project_id=None, domain_id=info.domain_id
+                ):
+                    source_active = False
+                if hasattr(spec.model, "is_active"):
+                    data["is_active"] = source_active
+                target = spec.model(**data, project_id=None, domain_id=info.domain_id)  # type: ignore[call-arg]
+                setattr(target, spec.version_attr, 1)
+                target.forked_from_id = source.forked_from_id or source.id  # type: ignore[attr-defined]
+                db.add(target)
+                # 先 flush 拿到 target.id，再写本地派生基线与审计（避免引用未生成的标识符）
+                await _flush_or_conflict(db, message=f"业务域共享{spec.label}并发创建冲突，请刷新后重试")
+                action = "created"
+            else:
+                target = existing
+                # 覆盖更新必须保留目标既有 is_active / 密文；data 已不含 is_active。
+                # AUDIT-012：仅审批人实际补入有效凭据（或底座显式 confirm_no_auth）且目标最终
+                # 满足所需凭据时才允许重新启用；占位符 / 无关 patch 不得绕过「缺密强制停用」。
+                for key, value in data.items():
+                    setattr(target, key, value)
+                no_auth_confirmed = spec.resource == "telemetry_provider" and confirm_no_auth
+                if (
+                    (provided_credentials or no_auth_confirmed)
+                    and _has_required_credentials(spec, data)
+                    and hasattr(target, "is_active")
+                ):
+                    target.is_active = True
+                if getattr(source, "deprecated_at", None) is None:
+                    # 覆盖发布未废弃的新版本时解除目标原有的下线停用标记，避免后续补密启用后仍无法解析
+                    clear_deprecated_if_reactivated(target, is_active=True)
+                await bump_asset_version_atomic(
+                    db, spec, target, extra_values={"updated_by": user.username}
                 )
-            if _is_model_spec(spec) and await _target_has_live_model(
-                db, spec, data, project_id=None, domain_id=info.domain_id
-            ):
-                source_active = False
-            if hasattr(spec.model, "is_active"):
-                data["is_active"] = source_active
-            target = spec.model(**data, project_id=None, domain_id=info.domain_id)  # type: ignore[call-arg]
-            setattr(target, spec.version_attr, 1)
-            target.forked_from_id = source.forked_from_id or source.id  # type: ignore[attr-defined]
-            db.add(target)
-            # 先 flush 拿到 target.id，再写本地派生基线与审计（避免引用未生成的标识符）
-            await db.flush()
-            action = "created"
-        else:
-            target = existing
-            # 覆盖更新必须保留目标既有 is_active / 密文；data 已不含 is_active。
-            # AUDIT-012：仅审批人实际补入有效凭据（或底座显式 confirm_no_auth）且目标最终
-            # 满足所需凭据时才允许重新启用；占位符 / 无关 patch 不得绕过「缺密强制停用」。
-            for key, value in data.items():
-                setattr(target, key, value)
-            no_auth_confirmed = spec.resource == "telemetry_provider" and confirm_no_auth
-            if (
-                (provided_credentials or no_auth_confirmed)
-                and _has_required_credentials(spec, data)
-                and hasattr(target, "is_active")
-            ):
-                target.is_active = True
-            if getattr(source, "deprecated_at", None) is None:
-                # 覆盖发布未废弃的新版本时解除目标原有的下线停用标记，避免后续补密启用后仍无法解析
-                clear_deprecated_if_reactivated(target, is_active=True)
-            setattr(target, spec.version_attr, _version_of(target, spec) + 1)
-            action = "version_added"
-        if _is_prompt_spec(spec):
-            await _materialize_prompt_version(
-                db,
-                template=target,
-                version_no=_version_of(target, spec),
-                source_template=source,
-                changelog=f"发布自 {_code_of(source, spec)} v{_version_of(source, spec)}",
-                username=user.username,
-                project_id=None,
-                domain_id=info.domain_id,
-            )
-        # 本地派生基线对齐到最新域版本，消除「上游已更新」遮蔽（源副本可能在对端阶段，需受控 bypass）
-        from agent_eval.db.session import temporary_bypass_rls
+                action = "version_added"
+            if _is_prompt_spec(spec):
+                await _materialize_prompt_version(
+                    db,
+                    template=target,
+                    version_no=_version_of(target, spec),
+                    source_template=source,
+                    changelog=f"发布自 {_code_of(source, spec)} v{_version_of(source, spec)}",
+                    username=user.username,
+                    project_id=None,
+                    domain_id=info.domain_id,
+                )
+            # 本地派生基线对齐到最新域版本，消除「上游已更新」遮蔽（源副本可能在对端阶段，需受控 bypass）
+            from agent_eval.db.session import temporary_bypass_rls
 
-        async with temporary_bypass_rls(db):
-            local_row = await db.get(spec.model, int(source.id))  # type: ignore[arg-type]
-            if local_row is not None:
-                local_row.forked_from_id = target.id  # type: ignore[attr-defined]
-                local_row.forked_from_version = _version_of(target, spec)  # type: ignore[attr-defined]
-                await db.flush()
-        write_audit(
-            db,
-            project_id=info.id,
-            domain_id=info.domain_id,
-            user=user,
-            action=f"asset:publish_domain_{spec.resource}",
-            resource=spec.resource,
-            resource_id=target.id,
-            detail={"source_id": source.id, "source_code": code, "target_version": _version_of(target, spec), "action": action},
-        )
-        completed: list[Any] = []
-        if complete_pending:
-            completed = await complete_pending_asset_approvals(
+            async with temporary_bypass_rls(db):
+                local_row = await db.get(spec.model, int(source.id))  # type: ignore[arg-type]
+                if local_row is not None:
+                    local_row.forked_from_id = target.id  # type: ignore[attr-defined]
+                    local_row.forked_from_version = _version_of(target, spec)  # type: ignore[attr-defined]
+                    await _flush_or_conflict(db)
+            write_audit(
                 db,
-                kind="ASSET_PUBLISH",
-                resource_type=spec.resource,
-                resource_id=int(source.id),
-                reviewer=user,
-                result_resource_id=int(target.id),
-                target_domain_id=int(info.domain_id),
-                exclude_approval_id=current_approval_id,
+                project_id=info.id,
+                domain_id=info.domain_id,
+                user=user,
+                action=f"asset:publish_domain_{spec.resource}",
+                resource=spec.resource,
+                resource_id=target.id,
+                detail={"source_id": source.id, "source_code": code, "target_version": _version_of(target, spec), "action": action},
             )
-        await db.flush()
-        event_info = _domain_publish_event_info(
-            spec,
-            action=action,
-            target=target,
-            source=source,
-            info=info,
-            code=code,
-        )
-        if commit:
-            await _commit_with_deadlock_guard(db)
-            await db.refresh(target)
+            completed: list[Any] = []
+            if complete_pending:
+                completed = await complete_pending_asset_approvals(
+                    db,
+                    kind="ASSET_PUBLISH",
+                    resource_type=spec.resource,
+                    resource_id=int(source.id),
+                    reviewer=user,
+                    result_resource_id=int(target.id),
+                    target_domain_id=int(info.domain_id),
+                    exclude_approval_id=current_approval_id,
+                )
+            await _flush_or_conflict(db)
+            event_info = _domain_publish_event_info(
+                spec,
+                action=action,
+                target=target,
+                source=source,
+                info=info,
+                code=code,
+            )
+            if commit:
+                await _commit_with_deadlock_guard(
+                    db, message=f"业务域共享{spec.label}发布冲突，请刷新后重试"
+                )
+                await db.refresh(target)
+        except IntegrityError as exc:
+            await db.rollback()
+            raise ConflictError(
+                f"业务域共享{spec.label}发布冲突，请刷新后重试"
+            ) from exc
     await notify_completed_asset_approvals(completed, user)
     if not commit:
         # 审批路径：资产变更随审批单终态在同一事务提交，由 ApprovalService 在提交后
@@ -1037,7 +1151,15 @@ async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, 
     asset = await _load_visible(db, spec, asset_id)
     if asset.project_id is None or asset.forked_from_id is None:  # type: ignore[attr-defined]
         raise AppError("仅派生自业务域标准的阶段私有资产可以吸收上游更新", code="INVALID_SYNC_SOURCE", status_code=400)
-    upstream = await db.get(spec.model, int(asset.forked_from_id))  # type: ignore[attr-defined]
+    # R2-A16：本地派生副本与上游均按 FOR UPDATE + populate_existing 读取最新状态，
+    # 本地版本号用原子递增避免并发 sync/publish 丢版本。
+    asset = await lock_asset_row(db, spec, int(asset.id), allow_bypass=False)
+    assert asset is not None
+    if asset.project_id is None or asset.forked_from_id is None:  # type: ignore[attr-defined]
+        raise AppError("仅派生自业务域标准的阶段私有资产可以吸收上游更新", code="INVALID_SYNC_SOURCE", status_code=400)
+    upstream = await lock_asset_row(
+        db, spec, int(asset.forked_from_id), allow_bypass=True, required=False  # type: ignore[attr-defined]
+    )
     if upstream is None:
         raise NotFoundError("上游资产已不存在")
     if _version_of(upstream, spec) <= int(asset.forked_from_version or 0):  # type: ignore[attr-defined]
@@ -1052,14 +1174,16 @@ async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, 
         if getattr(asset, key, None) != value:
             setattr(asset, key, value)
             changed.append(key)
-    setattr(asset, spec.version_attr, _version_of(asset, spec) + 1)
+    new_version = await bump_asset_version_atomic(
+        db, spec, asset, extra_values={"updated_by": user.username}
+    )
     asset.forked_from_version = _version_of(upstream, spec)  # type: ignore[attr-defined]
     if _is_prompt_spec(spec):
         # P0-10：吸收上游必须读取上游最新 PromptTemplateVersion 并为本地模板写入新版本行
         await _materialize_prompt_version(
             db,
             template=asset,
-            version_no=_version_of(asset, spec),
+            version_no=new_version,
             source_template=upstream,
             changelog=f"吸收上游 {_code_of(upstream, spec)} v{_version_of(upstream, spec)}",
             username=user.username,
@@ -1076,7 +1200,9 @@ async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, 
         resource_id=asset.id,
         detail={"upstream_id": upstream.id, "upstream_version": _version_of(upstream, spec), "changed_fields": changed},
     )
-    await db.commit()
+    await _commit_with_deadlock_guard(
+        db, message=f"{spec.label}同步上游并发冲突，请刷新后重试"
+    )
     await db.refresh(asset)
     await _invalidate_asset_cache(spec, project_id=info.id, platform=False)
     return {"asset": asset, "changed_fields": changed, "upstream_version": _version_of(upstream, spec)}

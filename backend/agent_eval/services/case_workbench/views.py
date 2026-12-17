@@ -372,8 +372,10 @@ async def normalize_views_for_removed_field(
             if operator:
                 view.updated_by = operator
             changed_count += 1
-    if changed_count:
-        await db.flush()
+        # R2-A10：他人 PERSONAL 视图在 bypass 内读改后，必须在同一 bypass 上下文内
+        # flush，否则退出上下文后 ORM UPDATE 会受 RLS 限制匹配 0 行并抛 StaleDataError。
+        if changed_count:
+            await db.flush()
     return changed_count
 
 

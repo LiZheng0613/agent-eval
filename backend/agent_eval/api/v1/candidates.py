@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from agent_eval.api.v1.cases import (
     _add_revision,
     _enforce_case_workflow_rbac,
+    _ensure_case_code_available,
+    _normalize_custom_fields,
     _validate_references,
     _validate_strategy,
 )
@@ -21,7 +23,7 @@ from agent_eval.core.context import CurrentUser, current_project_stage_var
 from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationError
 from agent_eval.core.search import keyword_condition
 from agent_eval.core.security import get_current_operator, get_current_user
-from agent_eval.db.session import get_db
+from agent_eval.db.session import current_project_id, get_db
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import CaseCandidate
 from agent_eval.models.enums import RevisionChangeType
@@ -35,6 +37,7 @@ from agent_eval.schemas.ops import (
     CandidatePromoteRequest,
     CandidateUpdate,
 )
+from agent_eval.services.case_workbench import fields as field_service
 from agent_eval.services.facts import ensure_review_gate
 from agent_eval.services.revision.refs import refresh_template_refs
 
@@ -247,22 +250,43 @@ async def promote_candidate(
     if not data.get("name"):
         raise ValidationError("转正用例必须提供名称")
 
-    exists = (
-        await db.execute(select(TestCase.id).where(TestCase.code == data["code"]))
-    ).scalar_one_or_none()
-    if exists:
-        raise ConflictError(f"用例编号 {data['code']} 已存在")
+    await _ensure_case_code_available(db, data["code"])
 
+    # R2-A11：与 create_case 共用自定义字段归一（默认值 + 未知键/必填/类型/选项校验）
+    # 与引用归属校验，避免候选转正绕过闸门写入不可编辑用例。
+    field_defs = await field_service.list_field_definitions(
+        db, include_deleted=True, project_id=current_project_id()
+    )
+    active_field_keys = {
+        field.key for field in field_defs if field.deleted_at is None
+    }
+    raw_custom_fields = data.get("custom_fields")
+    if raw_custom_fields is not None and not isinstance(raw_custom_fields, dict):
+        raise ValidationError("custom_fields 必须是对象")
+    incoming_custom_keys = {
+        key for key in (raw_custom_fields or {}) if key in active_field_keys
+    }
+    data["custom_fields"] = await _normalize_custom_fields(
+        db,
+        raw_custom_fields,
+        case_type=str(data.get("case_type") or "SINGLE"),
+        apply_defaults=True,
+        field_defs=field_defs,
+        incoming_keys=incoming_custom_keys,
+    )
     try:
         validated = CaseCreate(**data)
     except PydanticValidationError as exc:
         raise ValidationError(f"转正用例字段校验失败: {exc.errors()[0].get('msg', exc)}") from exc
     case_data = validated.model_dump()
     _enforce_case_workflow_rbac(user, case_data)
-    await _validate_references(db, case_data)
+    await _validate_references(db, case_data, user=user)
     _validate_strategy(case_data)
     ensure_review_gate(case_data)
     case = TestCase(**case_data)
+    current_pid = current_project_id()
+    if current_pid is not None:
+        case.project_id = int(current_pid)
     case.current_version = 1
     case.created_by = operator
     case.updated_by = operator

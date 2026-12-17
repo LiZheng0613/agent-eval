@@ -878,14 +878,16 @@ async def test_fix04_prompt_sync_promote_fork_publish_materialize_versions(world
                 assert await _prompt_versions(db, fork_id) == [1, 2]
                 fork = await db.get(PromptTemplate, fork_id)
                 assert fork.forked_from_version == 2
-            # publish-to-domain：域版本递增到 v3 且源副本基线对齐（forked_from_id / forked_from_version）
+            # R2-D05：同步后内容与域 v2 完全一致，publish-to-domain 幂等跳过，
+            # 不生成重复内容版本；源副本血缘基线仍对齐到目标父模板 v2。
             resp = await client.post(f"/prompts/{fork_id}/publish-to-domain", headers=qa_maint, json={"overwrite_existing": True})
             assert resp.status_code == 200, resp.text
-            assert resp.json()["current_version"] == 3
+            assert resp.json()["current_version"] == 2
+            assert resp.json()["id"] == domain_prompt_id
             async with open_bypass_session() as db:
-                assert await _prompt_versions(db, domain_prompt_id) == [1, 2, 3]
+                assert await _prompt_versions(db, domain_prompt_id) == [1, 2]
                 fork = await db.get(PromptTemplate, fork_id)
-                assert fork.forked_from_id == domain_prompt_id and fork.forked_from_version == 3
+                assert fork.forked_from_id == domain_prompt_id and fork.forked_from_version == 2
             # promote-platform：PLATFORM 副本带 v1 版本行
             resp = await client.post(f"/prompts/{domain_prompt_id}/promote-platform", headers=admin)
             assert resp.status_code == 200, resp.text
@@ -894,7 +896,7 @@ async def test_fix04_prompt_sync_promote_fork_publish_materialize_versions(world
             async with open_bypass_session() as db:
                 assert await _prompt_versions(db, platform_copy_id) == [1]
                 copy = await db.get(PromptTemplate, platform_copy_id)
-                assert copy.project_id is None and copy.domain_id is None and copy.forked_from_version == 3
+                assert copy.project_id is None and copy.domain_id is None and copy.forked_from_version == 2
         finally:
             async with open_bypass_session() as db:
                 ids = [x for x in (domain_prompt_id, fork_id, platform_copy_id) if x is not None]

@@ -2661,8 +2661,10 @@ async def _approve_qa_to_dev(
     if promotion.source_candidate_id is not None:
         candidate = await db.get(CaseCandidate, promotion.source_candidate_id)
         if candidate is not None:
-            # 候选坏例转交审批通过后，源候选池同步转正，避免永久停留 TRIAGED。
+            # 候选坏例转交审批通过后，源候选池同步转正并回写目标 DEV 用例 ID
+            #（R2-D08），维持 promoted_case_id 非空不变量与跨项目血缘可追溯。
             candidate.status = "PROMOTED"
+            candidate.promoted_case_id = int(target_case.id)
             candidate.reviewed_by = reviewer.username
 
     promotion.target_case_id = target_case.id

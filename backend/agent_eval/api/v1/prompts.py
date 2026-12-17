@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload, selectinload
 
@@ -61,6 +62,7 @@ from agent_eval.schemas.prompt import (
     PromptListItem,
     PromptOut,
     PromptPublishRequest,
+    PromptRollbackRequest,
     PromptUpdate,
     PromptUsage,
     PromptUsageCase,
@@ -70,7 +72,15 @@ from agent_eval.schemas.prompt import (
     SandboxResponse,
 )
 from agent_eval.services.adapter.renderer import format_history, render_text
-from agent_eval.services.asset_collaboration import AssetSpec, ensure_deletable_or_deprecate
+from agent_eval.services.asset_collaboration import (
+    AssetSpec,
+    _commit_with_deadlock_guard,
+    _domain_publish_event_info,
+    bump_asset_version_atomic,
+    emit_domain_publish_event,
+    ensure_deletable_or_deprecate,
+    lock_asset_row,
+)
 from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.engine.judge import build_judge_variables
 from agent_eval.services.engine.self_check import build_self_check_variables
@@ -365,7 +375,8 @@ async def list_templates(
             select(PromptTemplate)
             .options(noload(PromptTemplate.versions))
             .where(*conditions)
-            .order_by(PromptTemplate.id.asc())
+            # R2-A50：稳定倒序（最近更新优先，id 兜底），配合分页完整覆盖 >200 模板。
+            .order_by(PromptTemplate.updated_at.desc(), PromptTemplate.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -615,6 +626,26 @@ async def publish_template_to_domain(
     await resolve_scope_target(db, "DOMAIN", user)
     overwrite = bool(payload.overwrite_existing) if payload else False
 
+    # R2-P2-04 / R2-A16：直办发布与审批执行必须共用同一加锁顺序（approval_request →
+    # 源/目标资产），随后以 FOR UPDATE + populate_existing 读取最新行。
+    from agent_eval.services.asset_collaboration import _lock_pending_asset_approvals
+
+    await _lock_pending_asset_approvals(
+        db,
+        kind="ASSET_PUBLISH",
+        resource_type="prompt_template",
+        resource_id=int(source.id),
+        target_domain_id=int(project.domain_id),
+    )
+    source = await lock_asset_row(db, PROMPT_SPEC, int(source.id), allow_bypass=True)
+    assert source is not None
+    if source.project_id is None:
+        raise AppError(
+            "仅本团队私有 STAGE 模板可发布至业务域共享",
+            code="INVALID_PUBLISH_SOURCE",
+            status_code=400,
+        )
+
     parent = (
         await db.get(PromptTemplate, source.forked_from_id)
         if source.forked_from_id is not None
@@ -637,114 +668,158 @@ async def publish_template_to_domain(
                 )
             )
         ).scalar_one_or_none()
-    if target is not None and target.id != (parent.id if parent else None) and not overwrite:
-        raise ConflictError(
-            "业务域已存在同编码共享模板，请显式 overwrite_existing=true 后发布新版本"
+    if target is not None:
+        target = await lock_asset_row(
+            db, PROMPT_SPEC, int(target.id), allow_bypass=True, required=False
         )
-
-    # R2-P2-04：直办发布与审批执行必须共用同一加锁顺序（approval_request → 目标资产），
-    # 否则“直办自动完结”与“审批人点通过”并发时会形成 PostgreSQL 40P01 死锁窗口。
-    from agent_eval.services.asset_collaboration import _lock_pending_asset_approvals
-
-    await _lock_pending_asset_approvals(
-        db,
-        kind="ASSET_PUBLISH",
-        resource_type="prompt_template",
-        resource_id=int(source.id),
-        target_domain_id=int(project.domain_id),
-    )
+        if target is None:
+            raise ConflictError("业务域共享 Prompt 并发变更，请刷新后重试")
 
     source_ver = await _get_publish_version(
         db, source, source.current_version, project, user
     )
-    if target is None:
-        target = PromptTemplate(
-            code=source.code,
-            name=source.name,
-            template_type=source.template_type,
-            description=source.description,
-            current_version=1,
-            ref_count=0,
-            is_builtin=False,
-            is_active=True,
-            project_id=None,
-            domain_id=project.domain_id,
-            forked_from_id=source.forked_from_id or source.id,
-            created_by=user.username,
-            updated_by=user.username,
+
+    no_change = False
+    if target is not None:
+        target_latest = (
+            await db.execute(
+                select(PromptTemplateVersion).where(
+                    PromptTemplateVersion.template_id == int(target.id),
+                    PromptTemplateVersion.version == int(target.current_version),
+                )
+            )
+        ).scalar_one_or_none()
+        # R2-D05：内容完全相同的重复发布幂等跳过，不生成冗余版本号。
+        no_change = (
+            target_latest is not None
+            and target_latest.content == source_ver.content
         )
-        db.add(target)
-        await db.flush()
-        next_version = 1
-        action = "created"
-    else:
-        next_version = int(target.current_version) + 1
-        target.current_version = next_version
-        target.updated_by = user.username
-        if getattr(source, "deprecated_at", None) is None:
-            clear_deprecated_if_reactivated(target, is_active=True)
-        action = "version_added"
-    # 本地派生基线对齐到最新域版本（消除「上游已更新」遮蔽）；源副本可能位于对端阶段项目，
-    # 需在受控 bypass 中修改，避免触发当前项目的租户一致性校验。
+    if (
+        target is not None
+        and not no_change
+        and target.id != (parent.id if parent else None)
+        and not overwrite
+    ):
+        raise ConflictError(
+            "业务域已存在同编码共享模板，请显式 overwrite_existing=true 后发布新版本"
+        )
+
     from agent_eval.db.session import temporary_bypass_rls
 
-    async with temporary_bypass_rls(db):
-        source.forked_from_id = target.id
-        source.forked_from_version = next_version
-        await db.flush()
+    try:
+        if target is None:
+            target = PromptTemplate(
+                code=source.code,
+                name=source.name,
+                template_type=source.template_type,
+                description=source.description,
+                current_version=1,
+                ref_count=0,
+                is_builtin=False,
+                is_active=True,
+                project_id=None,
+                domain_id=project.domain_id,
+                forked_from_id=source.forked_from_id or source.id,
+                created_by=user.username,
+                updated_by=user.username,
+            )
+            db.add(target)
+            await db.flush()
+            next_version = 1
+            action = "created"
+        elif no_change:
+            next_version = int(target.current_version)
+            action = "skipped"
+        else:
+            if getattr(source, "deprecated_at", None) is None:
+                clear_deprecated_if_reactivated(target, is_active=True)
+            next_version = await bump_asset_version_atomic(
+                db,
+                PROMPT_SPEC,
+                target,
+                extra_values={"updated_by": user.username},
+            )
+            action = "version_added"
 
-    db.add(
-        PromptTemplateVersion(
-            template_id=target.id,
-            version=next_version,
-            content=source_ver.content,
-            variables=source_ver.variables,
-            changelog=(
-                payload.changelog
-                if payload and payload.changelog
-                else f"发布自 {source.code} v{source_ver.version}"
-            ),
-            created_by=user.username,
-            project_id=None,
-            domain_id=project.domain_id,
+        # 本地派生基线对齐到最新域版本（消除「上游已更新」遮蔽）；源副本可能位于
+        # 对端阶段项目，需在受控 bypass 中修改，避免触发当前项目的租户一致性校验。
+        async with temporary_bypass_rls(db):
+            source.forked_from_id = target.id
+            source.forked_from_version = next_version
+            await db.flush()
+
+        if not no_change:
+            db.add(
+                PromptTemplateVersion(
+                    template_id=target.id,
+                    version=next_version,
+                    content=source_ver.content,
+                    variables=source_ver.variables,
+                    changelog=(
+                        payload.changelog
+                        if payload and payload.changelog
+                        else f"发布自 {source.code} v{source_ver.version}"
+                    ),
+                    created_by=user.username,
+                    project_id=None,
+                    domain_id=project.domain_id,
+                )
+            )
+        if action != "skipped":
+            write_audit(
+                db,
+                project_id=project.id,
+                domain_id=project.domain_id,
+                user=user,
+                action="prompt:publish_domain",
+                resource="prompt_template",
+                resource_id=target.id,
+                method="POST",
+                path=f"/api/v1/prompts/{template_id}/publish-to-domain",
+                detail={
+                    "source_template_id": source.id,
+                    "source_code": source.code,
+                    "source_version": source_ver.version,
+                    "source_project_id": source.project_id,
+                    "target_code": target.code,
+                    "target_version": next_version,
+                    "action": action,
+                },
+            )
+        from agent_eval.services.asset_collaboration import (
+            complete_pending_asset_approvals,
+            notify_completed_asset_approvals,
         )
-    )
-    write_audit(
-        db,
-        project_id=project.id,
-        domain_id=project.domain_id,
-        user=user,
-        action="prompt:publish_domain",
-        resource="prompt_template",
-        resource_id=target.id,
-        method="POST",
-        path=f"/api/v1/prompts/{template_id}/publish-to-domain",
-        detail={
-            "source_template_id": source.id,
-            "source_code": source.code,
-            "source_version": source_ver.version,
-            "source_project_id": source.project_id,
-            "target_code": target.code,
-            "target_version": next_version,
-            "action": action,
-        },
-    )
-    from agent_eval.services.asset_collaboration import (
-        complete_pending_asset_approvals,
-        notify_completed_asset_approvals,
-    )
 
-    completed = await complete_pending_asset_approvals(
-        db,
-        kind="ASSET_PUBLISH",
-        resource_type="prompt_template",
-        resource_id=int(source.id),
-        reviewer=user,
-        result_resource_id=int(target.id),
-        target_domain_id=int(project.domain_id),
-    )
-    await db.commit()
+        completed = await complete_pending_asset_approvals(
+            db,
+            kind="ASSET_PUBLISH",
+            resource_type="prompt_template",
+            resource_id=int(source.id),
+            reviewer=user,
+            result_resource_id=int(target.id),
+            target_domain_id=int(project.domain_id),
+        )
+        await db.flush()
+        event_info = _domain_publish_event_info(
+            PROMPT_SPEC,
+            action=action,
+            target=target,
+            source=source,
+            info=project,
+            code=target.code,
+        )
+        await _commit_with_deadlock_guard(
+            db, message="Prompt 发布并发冲突，请刷新后重试"
+        )
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError("Prompt 发布并发冲突，请刷新后重试") from exc
     await notify_completed_asset_approvals(completed, user)
+    try:
+        await emit_domain_publish_event(event_info, actor=user)
+    except Exception:
+        logger.exception("Prompt 发布通知埋点异常（已忽略）")
     await bump_l2_cache_epochs(
         project_id=int(project.id),
         domain_id=int(project.domain_id),
@@ -875,50 +950,145 @@ async def create_version(
         db, template.scope_type, user, existing_scope=template.scope_type
     )
     async with scope_write_context(db, target):
-        locked = (
-            await db.execute(
-                select(PromptTemplate)
-                .where(PromptTemplate.id == template_id)
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
+        # R2-A16：单次 FOR UPDATE + populate_existing 锁行读取最新版本号，再以
+        # UPDATE ... RETURNING 原子递增；并发唯一冲突统一映射为 409。
+        locked = await lock_asset_row(db, PROMPT_SPEC, template_id, allow_bypass=False)
         if locked is None:
             raise NotFoundError("Prompt 模板不存在")
-        next_version = locked.current_version + 1
-        db.add(
-            PromptTemplateVersion(
-                template_id=locked.id,
-                version=next_version,
-                content=payload.content,
-                variables=find_variables(payload.content),
-                changelog=payload.changelog,
-                created_by=operator,
-                project_id=locked.project_id,
-                domain_id=locked.domain_id,
+        try:
+            next_version = await bump_asset_version_atomic(
+                db,
+                PROMPT_SPEC,
+                locked,
+                extra_values={"updated_by": operator},
             )
-        )
-        locked.current_version = next_version
-        locked.updated_by = operator
-        if target.scope == "DOMAIN":
+            db.add(
+                PromptTemplateVersion(
+                    template_id=locked.id,
+                    version=next_version,
+                    content=payload.content,
+                    variables=find_variables(payload.content),
+                    changelog=payload.changelog,
+                    created_by=operator,
+                    project_id=locked.project_id,
+                    domain_id=locked.domain_id,
+                )
+            )
+            if target.scope == "DOMAIN":
+                info = current_project_var.get()
+                write_audit(
+                    db,
+                    project_id=info.id if info is not None else None,
+                    domain_id=target.domain_id,
+                    user=user,
+                    action="prompt:version_created",
+                    resource="prompt_template",
+                    resource_id=locked.id,
+                    method="POST",
+                    path=f"/api/v1/prompts/{template_id}/versions",
+                    detail={
+                        "code": locked.code,
+                        "scope": target.scope,
+                        "version": next_version,
+                    },
+                )
+            await _commit_with_deadlock_guard(
+                db, message="Prompt 版本并发冲突，请刷新后重试"
+            )
+        except IntegrityError as exc:
+            await db.rollback()
+            raise ConflictError("Prompt 版本并发冲突，请刷新后重试") from exc
+    # versions 关系在插入新版本前已随模板加载，需强制重新查询以带回最新版本列表
+    return PromptOut.model_validate(await _reload_template(db, template_id))
+
+
+@router.post(
+    "/{template_id}/rollback",
+    response_model=PromptOut,
+    summary="回滚模板到指定历史版本",
+    dependencies=[Depends(require_permission("prompt:rollback"))],
+)
+async def rollback_template(
+    template_id: int,
+    payload: PromptRollbackRequest,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> PromptOut:
+    """R2-D06：以历史版本内容生成新的递增版本号，保留完整版本历史并写审计。"""
+    template = await _get_template(db, template_id)
+    target = await resolve_scope_target(
+        db, template.scope_type, user, existing_scope=template.scope_type
+    )
+    target_version_no = payload.resolved_version
+    async with scope_write_context(db, target):
+        locked = await lock_asset_row(db, PROMPT_SPEC, template_id, allow_bypass=False)
+        if locked is None:
+            raise NotFoundError("Prompt 模板不存在")
+        try:
+            source_version = (
+                await db.execute(
+                    select(PromptTemplateVersion).where(
+                        PromptTemplateVersion.template_id == int(locked.id),
+                        PromptTemplateVersion.version == int(target_version_no),
+                    )
+                )
+            ).scalar_one_or_none()
+            if source_version is None:
+                raise NotFoundError(f"模板版本 v{target_version_no} 不存在")
+            next_version = await bump_asset_version_atomic(
+                db,
+                PROMPT_SPEC,
+                locked,
+                extra_values={"updated_by": user.username},
+            )
+            db.add(
+                PromptTemplateVersion(
+                    template_id=locked.id,
+                    version=next_version,
+                    content=source_version.content,
+                    variables=source_version.variables,
+                    changelog=(
+                        payload.changelog
+                        or f"回滚到 v{target_version_no}"
+                    ),
+                    created_by=user.username,
+                    project_id=locked.project_id,
+                    domain_id=locked.domain_id,
+                )
+            )
             info = current_project_var.get()
             write_audit(
                 db,
-                project_id=info.id if info is not None else None,
-                domain_id=target.domain_id,
+                project_id=locked.project_id or (info.id if info is not None else None),
+                domain_id=locked.domain_id or (
+                    info.domain_id if info is not None else None
+                ),
                 user=user,
-                action="prompt:version_created",
+                action="prompt:rollback",
                 resource="prompt_template",
                 resource_id=locked.id,
                 method="POST",
-                path=f"/api/v1/prompts/{template_id}/versions",
+                path=f"/api/v1/prompts/{template_id}/rollback",
                 detail={
                     "code": locked.code,
                     "scope": target.scope,
+                    "target_version": target_version_no,
                     "version": next_version,
                 },
             )
-        await db.commit()
-    # versions 关系在插入新版本前已随模板加载，需强制重新查询以带回最新版本列表
+            await _commit_with_deadlock_guard(
+                db, message="Prompt 回滚并发冲突，请刷新后重试"
+            )
+        except IntegrityError as exc:
+            await db.rollback()
+            raise ConflictError("Prompt 回滚并发冲突，请刷新后重试") from exc
+    await bump_l2_cache_epochs(
+        project_id=locked.project_id or (info.id if info is not None else None),
+        domain_id=locked.domain_id or (
+            info.domain_id if info is not None else None
+        ),
+        platform=(locked.project_id is None and locked.domain_id is None),
+    )
     return PromptOut.model_validate(await _reload_template(db, template_id))
 
 

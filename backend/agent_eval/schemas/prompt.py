@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from agent_eval.models.enums import TemplateType
 from agent_eval.schemas.common import CollaborationOutMixin, ORMModel
@@ -15,6 +15,26 @@ from agent_eval.schemas.ops import AssetScope
 class PromptVersionCreate(BaseModel):
     content: str = Field(min_length=10)
     changelog: str | None = Field(default=None, max_length=512)
+
+
+class PromptRollbackRequest(BaseModel):
+    """R2-D06：回滚 Prompt 到指定历史版本（生成新的递增版本号）。"""
+
+    target_version: int | None = Field(default=None, ge=1)
+    version: int | None = Field(default=None, ge=1)
+    changelog: str | None = Field(default=None, max_length=512)
+
+    @model_validator(mode="after")
+    def _require_target_version(self) -> PromptRollbackRequest:
+        if self.target_version is None and self.version is None:
+            raise ValueError("必须指定目标版本 target_version")
+        return self
+
+    @property
+    def resolved_version(self) -> int:
+        target = self.target_version if self.target_version is not None else self.version
+        assert target is not None
+        return int(target)
 
 
 class PromptCreate(BaseModel):
