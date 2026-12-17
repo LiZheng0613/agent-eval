@@ -2136,7 +2136,8 @@ const selfTriggerValue = computed(() => {
 }
 .dtable td { padding: 5px 9px; border-bottom: 1px solid #f3f3f7; color: #374151; vertical-align: top; word-break: break-word; overflow-wrap: anywhere; }
 .dtable tr:last-child td { border-bottom: 0; }
-.dtable td.mono { font-family: Consolas, monospace; font-size: 9.5px; color: #6b7280; width: 34%; }
+.dtable th:first-child { width: 34%; }
+.dtable td.mono { font-family: Consolas, monospace; font-size: 9.5px; color: #6b7280; }
 
 .rulelist { display: flex; flex-direction: column; gap: 4px; }
 .ruleline {

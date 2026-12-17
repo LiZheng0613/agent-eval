@@ -1241,10 +1241,10 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
 
     <section v-else-if="view === 'table'" class="card overflow-hidden">
       <div class="overflow-x-auto">
-        <table class="table-shell">
+        <table class="table-shell min-w-[820px]">
           <thead>
             <tr>
-              <th class="th w-9">
+              <th class="th w-[4%]">
                 <input
                   type="checkbox"
                   class="h-3 w-3 accent-indigo-600"
@@ -1253,14 +1253,14 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
                   @change="allLoadedSelected ? resetSelection() : selectAllLoaded()"
                 />
               </th>
-              <th class="th">用例</th>
-              <th class="th">得分</th>
-              <th class="th">处理阶段</th>
-              <th class="th">问题归属</th>
-              <th class="th">处理人</th>
-              <th class="th">优先级</th>
-              <th class="th">SLA</th>
-              <th class="th" />
+              <th class="th w-[28%]">用例</th>
+              <th class="th w-[9%]">得分</th>
+              <th class="th w-[14%]">处理阶段</th>
+              <th class="th w-[12%]">问题归属</th>
+              <th class="th w-[8%]">处理人</th>
+              <th class="th w-[8%]">优先级</th>
+              <th class="th w-[8%]">SLA</th>
+              <th class="th w-[9%]" />
             </tr>
           </thead>
           <tbody>
@@ -1278,7 +1278,7 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
               <td class="td">
                 <div class="flex flex-col gap-0.5">
                   <span class="font-mono text-[10px] text-slate-500">{{ item.execution.case_code }}</span>
-                  <button type="button" class="max-w-[260px] truncate text-left text-xs font-semibold text-slate-800 hover:text-brand" @click.stop="openDrawer(item)">
+                  <button type="button" class="block w-full truncate text-left text-xs font-semibold text-slate-800 hover:text-brand" @click.stop="openDrawer(item)">
                     {{ item.execution.case_name }}
                   </button>
                   <span class="flex gap-1">

@@ -499,19 +499,19 @@ async function submitAddProject(): Promise<void> {
         </div>
 
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[680px]">
             <thead>
               <tr>
-                <th class="th">成员</th>
-                <th class="th">角色</th>
-                <th class="th text-right">操作</th>
+                <th class="th w-[50%]">成员</th>
+                <th class="th w-[26%]">角色</th>
+                <th class="th w-[24%] text-right">操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="m in members" :key="m.id">
                 <td class="td text-xs">{{ m.display_name }} <span class="font-mono text-[11px] text-slate-500">{{ m.username }}{{ m.email_masked ? ` · ${m.email_masked}` : '' }}</span></td>
                 <td class="td">
-                  <select v-if="m.can_manage !== false" class="input !w-44 !py-1 text-xs" :value="m.role_id" @change="changeMemberRole(m, Number(($event.target as HTMLSelectElement).value))">
+                  <select v-if="m.can_manage !== false" class="input w-full max-w-[240px] !py-1 text-xs" :value="m.role_id" @change="changeMemberRole(m, Number(($event.target as HTMLSelectElement).value))">
                     <SelectButton />
                     <option v-for="role in grantableMemberRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
                   </select>

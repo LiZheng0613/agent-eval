@@ -124,7 +124,7 @@ function cases(): TestCase[] {
 }
 
 describe('ARCH-010 v2 工作台组件', () => {
-  it('CaseDataTable 多固定列按累计宽度计算 left，点击行跳详情且复选框不冒泡', async () => {
+  it('CaseDataTable 多固定列按列权重计算列宽与 left，点击行跳详情且复选框不冒泡', async () => {
     const columns = [
       descriptor({ key: 'code', width: 132, pinned: true }),
       descriptor({ key: 'name', label: '用例名称', width: 260, pinned: true }),
@@ -138,9 +138,14 @@ describe('ARCH-010 v2 工作台组件', () => {
       selectedIds: [],
     })
 
+    const colgroup = wrapper.findAll('colgroup col')
+    expect(colgroup).toHaveLength(5)
+    expect(colgroup[0].attributes('style')).toContain('width: 36px')
+    expect(colgroup[1].attributes('style')).toContain('width: 161px')
+
     const pinnedCells = wrapper.findAll('tbody tr').at(0)!.findAll('td.is-pinned')
     expect(pinnedCells[0].attributes('style')).toContain('left: 36px')
-    expect(pinnedCells[1].attributes('style')).toContain('left: 168px')
+    expect(pinnedCells[1].attributes('style')).toContain('left: 197px')
 
     await wrapper.findAll('tbody tr').at(0)!.trigger('click')
     expect(wrapper.emitted('open')?.[0]?.[0]).toMatchObject({ id: 101 })

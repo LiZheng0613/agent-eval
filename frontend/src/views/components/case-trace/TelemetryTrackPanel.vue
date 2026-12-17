@@ -274,8 +274,8 @@ watch(() => props.track, resetPanelState)
 .tp-query-meta { display: flex; gap: 12px; flex-wrap: wrap; color: #6b7280; font-size: 9.5px; }
 .tp-query-meta code { font-family: Consolas, monospace; color: #374151; }
 .tp-table-wrap { max-width: 100%; overflow: auto; margin-top: 7px; border: 1px solid #e5e7eb; border-radius: 8px; }
-.tp-table { border-collapse: collapse; font-size: 10.5px; min-width: 100%; }
-.tp-table th, .tp-table td { border-bottom: 1px solid #f1f5f9; padding: 4px 9px; text-align: left; white-space: nowrap; }
+.tp-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 10.5px; }
+.tp-table th, .tp-table td { border-bottom: 1px solid #f1f5f9; padding: 4px 9px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .tp-table th { background: #f8fafc; color: #475569; font-weight: 600; position: sticky; top: 0; }
 .tp-error { background: #fff1f2; border: 1px solid #fecdd3; color: #be123c; border-radius: 8px; padding: 7px 9px; font-size: 10.5px; margin-top: 6px; }
 .tp-node { border-bottom: 1px dashed #eef0f4; padding: 6px 0; }

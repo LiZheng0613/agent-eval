@@ -2022,8 +2022,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="max-h-72 overflow-auto rounded-xl border border-line">
-            <table class="table-shell">
-              <thead><tr><th class="th w-16">序号</th><th class="th">用例编号</th><th class="th w-20">动作</th><th class="th">说明</th></tr></thead>
+            <table class="table-shell min-w-[520px]">
+              <thead><tr><th class="th w-[10%]">序号</th><th class="th w-[28%]">用例编号</th><th class="th w-[14%]">动作</th><th class="th w-[48%]">说明</th></tr></thead>
               <tbody>
                 <tr v-for="item in importPreview.items" :key="`${item.row}-${item.code ?? ''}`">
                   <td class="td text-xs">{{ item.row }}</td>
@@ -2070,13 +2070,13 @@ onBeforeUnmount(() => {
       <div v-if="diffLoading" class="py-10 text-center text-sm text-slate-500">正在比对上游版本…</div>
       <EmptyState v-else-if="!diffData || diffData.changes.length === 0" title="没有字段差异" description="本地用例已与 QA 最新版本一致。" />
       <div v-else class="max-h-[480px] overflow-auto rounded-xl border border-line">
-        <table class="table-shell">
-          <thead><tr><th class="th w-48">字段</th><th class="th">本地当前值</th><th class="th">QA 最新值</th></tr></thead>
+        <table class="table-shell min-w-[560px]">
+          <thead><tr><th class="th w-[20%]">字段</th><th class="th w-[40%]">本地当前值</th><th class="th w-[40%]">QA 最新值</th></tr></thead>
           <tbody>
             <tr v-for="change in diffData.changes" :key="change.path">
               <td class="td text-xs"><p class="font-medium text-slate-700">{{ change.label }}</p><p class="font-mono text-[10px] text-slate-400">{{ change.path }}</p></td>
-              <td class="td max-w-[260px] whitespace-pre-wrap break-all text-xs text-rose-700">{{ change.old == null ? '—' : JSON.stringify(change.old, null, 2) }}</td>
-              <td class="td max-w-[260px] whitespace-pre-wrap break-all text-xs text-emerald-700">{{ change.new == null ? '—' : JSON.stringify(change.new, null, 2) }}</td>
+              <td class="td whitespace-pre-wrap break-all text-xs text-rose-700">{{ change.old == null ? '—' : JSON.stringify(change.old, null, 2) }}</td>
+              <td class="td whitespace-pre-wrap break-all text-xs text-emerald-700">{{ change.new == null ? '—' : JSON.stringify(change.new, null, 2) }}</td>
             </tr>
           </tbody>
         </table>

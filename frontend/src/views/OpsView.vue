@@ -1855,14 +1855,14 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           团队级 Trace 磁盘与留存策略
         </div>
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[560px]">
             <thead>
               <tr>
-                <th class="th">项目 / 团队</th>
-                <th class="th">类型</th>
-                <th class="th">留存天数</th>
-                <th class="th">文件数</th>
-                <th class="th">占用</th>
+                <th class="th w-[34%]">项目 / 团队</th>
+                <th class="th w-[14%]">类型</th>
+                <th class="th w-[16%]">留存天数</th>
+                <th class="th w-[16%]">文件数</th>
+                <th class="th w-[20%]">占用</th>
               </tr>
             </thead>
             <tbody>
@@ -1886,20 +1886,20 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           在线 Worker 列表
         </div>
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[820px]">
             <thead>
               <tr>
-                <th class="th">Worker</th>
-                <th class="th">状态</th>
-                <th class="th">算力池</th>
-                <th class="th">版本</th>
-                <th class="th">容量</th>
-                <th class="th">在途任务</th>
-                <th class="th">利用率</th>
-                <th class="th">来源</th>
-                <th class="th">Trace 写入</th>
-                <th class="th">最后心跳</th>
-                <th class="th text-right">操作</th>
+                <th class="th w-[13%]">Worker</th>
+                <th class="th w-[8%]">状态</th>
+                <th class="th w-[8%]">算力池</th>
+                <th class="th w-[9%]">版本</th>
+                <th class="th w-[9%]">容量</th>
+                <th class="th w-[8%]">在途任务</th>
+                <th class="th w-[8%]">利用率</th>
+                <th class="th w-[9%]">来源</th>
+                <th class="th w-[9%]">Trace 写入</th>
+                <th class="th w-[11%]">最后心跳</th>
+                <th class="th w-[8%] text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -2002,12 +2002,12 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             失败最多的事实
           </div>
           <div class="overflow-x-auto">
-            <table class="table-shell">
+            <table class="table-shell min-w-[420px]">
               <thead>
                 <tr>
-                  <th class="th">事实</th>
-                  <th class="th">通过 / 总数</th>
-                  <th class="th">通过率</th>
+                  <th class="th w-[50%]">事实</th>
+                  <th class="th w-[25%]">通过 / 总数</th>
+                  <th class="th w-[25%]">通过率</th>
                 </tr>
               </thead>
               <tbody>
@@ -2032,13 +2032,13 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             数据集分布
           </div>
           <div class="overflow-x-auto">
-            <table class="table-shell">
+            <table class="table-shell min-w-[420px]">
               <thead>
                 <tr>
-                  <th class="th">版本</th>
-                  <th class="th">判分方式</th>
-                  <th class="th">评审状态</th>
-                  <th class="th">用例数</th>
+                  <th class="th w-[28%]">版本</th>
+                  <th class="th w-[26%]">判分方式</th>
+                  <th class="th w-[26%]">评审状态</th>
+                  <th class="th w-[20%]">用例数</th>
                 </tr>
               </thead>
               <tbody>
@@ -2098,16 +2098,16 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
 
       <div class="card overflow-hidden">
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[780px]">
           <thead>
             <tr>
-              <th class="th">分区</th>
-              <th class="th">事实</th>
-              <th class="th">期望值</th>
-              <th class="th">取证状态</th>
-              <th class="th">证据 / 备注</th>
-              <th class="th">操作人 / 时间</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[9%]">分区</th>
+              <th class="th w-[22%]">事实</th>
+              <th class="th w-[21%]">期望值</th>
+              <th class="th w-[11%]">取证状态</th>
+              <th class="th w-[16%]">证据 / 备注</th>
+              <th class="th w-[11%]">操作人 / 时间</th>
+              <th class="th w-[10%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -2120,11 +2120,11 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   {{ factSectionMeta(item.section).label }}
                 </span>
               </td>
-              <td class="td max-w-[240px]">
+              <td class="td">
                 <p class="text-sm text-slate-800">{{ item.label || item.id }}</p>
-                <p class="font-mono text-[11px] text-slate-500">{{ item.id }}</p>
+                <p class="break-all font-mono text-[11px] text-slate-500">{{ item.id }}</p>
               </td>
-              <td class="td max-w-[220px] text-xs text-slate-700">
+              <td class="td text-xs text-slate-700">
                 {{ factExpected(item) }}
               </td>
               <td class="td">
@@ -2135,7 +2135,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   {{ factStatusMeta(factStatus(item)).label }}
                 </span>
               </td>
-              <td class="td max-w-[260px] text-[11px] text-slate-600">
+              <td class="td text-[11px] text-slate-600">
                 <p class="truncate" :title="item.evidence_ref ?? ''">
                   {{ item.evidence_ref || '无证据引用' }}
                 </p>
@@ -2205,19 +2205,19 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
 
       <div class="card overflow-hidden">
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[640px]">
           <thead>
             <tr>
-              <th class="th">候选问题</th>
-              <th class="th">来源</th>
-              <th class="th">状态</th>
-              <th class="th">关联用例</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[44%]">候选问题</th>
+              <th class="th w-[12%]">来源</th>
+              <th class="th w-[12%]">状态</th>
+              <th class="th w-[12%]">关联用例</th>
+              <th class="th w-[20%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in candidates" :key="item.id">
-              <td class="td max-w-[420px]">
+              <td class="td">
                 <p class="truncate text-sm text-slate-800" :title="item.raw_question">
                   {{ item.raw_question }}
                 </p>
@@ -2302,13 +2302,13 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
 
       <div class="card overflow-hidden">
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[520px]">
           <thead>
             <tr>
-              <th class="th">运行时间</th>
-              <th class="th">版本</th>
-              <th class="th">识别 / 总数</th>
-              <th class="th">误杀</th>
+              <th class="th w-[30%]">运行时间</th>
+              <th class="th w-[26%]">版本</th>
+              <th class="th w-[22%]">识别 / 总数</th>
+              <th class="th w-[22%]">误杀</th>
             </tr>
           </thead>
           <tbody>
@@ -2381,13 +2381,13 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
 
       <div class="card overflow-hidden">
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[640px]">
           <thead>
             <tr>
-              <th class="th">口径</th>
-              <th class="th">基准来源</th>
-              <th class="th">责任人</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[46%]">口径</th>
+              <th class="th w-[18%]">基准来源</th>
+              <th class="th w-[14%]">责任人</th>
+              <th class="th w-[22%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -2511,18 +2511,18 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
 
       <div class="card overflow-hidden">
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[640px]">
           <thead>
             <tr>
-              <th class="th">数据源</th>
-              <th class="th">类型</th>
-              <th class="th">探活</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[48%]">数据源</th>
+              <th class="th w-[14%]">类型</th>
+              <th class="th w-[16%]">探活</th>
+              <th class="th w-[22%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in sources" :key="item.id">
-              <td class="td max-w-[360px]">
+              <td class="td">
                 <p class="text-sm text-slate-800">{{ item.name }}</p>
                 <p class="font-mono text-[11px] text-slate-500">{{ item.code }}</p>
                 <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
@@ -2633,18 +2633,18 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           </label>
         </div>
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[640px]">
           <thead>
             <tr>
-              <th class="th">能力</th>
-              <th class="th">版本</th>
-              <th class="th">状态</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[50%]">能力</th>
+              <th class="th w-[10%]">版本</th>
+              <th class="th w-[14%]">状态</th>
+              <th class="th w-[26%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in capabilities" :key="item.id">
-              <td class="td max-w-[420px]">
+              <td class="td">
                 <p class="text-sm text-slate-800">{{ item.name }}</p>
                 <p class="font-mono text-[11px] text-slate-500">{{ item.key }}</p>
                 <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
@@ -2737,14 +2737,14 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           <button class="btn-ghost btn-xs" :disabled="loading" @click="refreshGoldQueries">刷新</button>
         </div>
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[640px]">
             <thead>
               <tr>
-                <th class="th">用例</th>
-                <th class="th">能力</th>
-                <th class="th">来源</th>
-                <th class="th">行数</th>
-                <th class="th">执行时间</th>
+                <th class="th w-[10%]">用例</th>
+                <th class="th w-[34%]">能力</th>
+                <th class="th w-[18%]">来源</th>
+                <th class="th w-[14%]">行数</th>
+                <th class="th w-[24%]">执行时间</th>
               </tr>
             </thead>
             <tbody>
@@ -2754,7 +2754,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   @click="expandedGoldId = expandedGoldId === item.id ? null : item.id"
                 >
                   <td class="td text-xs text-slate-700">#{{ item.case_id }}</td>
-                  <td class="td max-w-[260px] text-xs">
+                  <td class="td text-xs">
                     <p class="truncate text-slate-800" :title="capabilityName(item.capability_id)">
                       {{ capabilityName(item.capability_id) }}
                     </p>

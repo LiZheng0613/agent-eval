@@ -1005,7 +1005,7 @@ function switchProject(code: string): void {
         </div>
 
         <main
-          class="mx-auto w-full max-w-[1460px] flex-1 px-6 max-md:px-4"
+          class="w-full min-w-0 flex-1 px-6 max-md:px-4"
           :class="isWorkbench ? 'min-h-0 overflow-hidden pb-0' : 'pb-8'"
         >
           <!-- 调试工作台缓存：从执行详情返回时保留草稿、试运行结果与展开状态。 -->

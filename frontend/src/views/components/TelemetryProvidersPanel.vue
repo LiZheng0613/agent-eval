@@ -573,16 +573,16 @@ onMounted(load)
       description="新建底座后即可在执行环境中绑定，用于采集模型思考与底层查询轨道。"
     />
     <div v-else class="overflow-x-auto">
-      <table class="table-shell min-w-[780px]">
+      <table class="table-shell min-w-[720px]">
         <thead>
           <tr>
-            <th class="th">编码 / 名称</th>
-            <th class="th">作用域</th>
-            <th class="th">插件类型</th>
-            <th class="th">服务地址</th>
-            <th class="th">状态</th>
-            <th class="th">探活</th>
-            <th class="th text-right">操作</th>
+            <th class="th w-[20%]">编码 / 名称</th>
+            <th class="th w-[10%]">作用域</th>
+            <th class="th w-[14%]">插件类型</th>
+            <th class="th w-[22%]">服务地址</th>
+            <th class="th w-[12%]">状态</th>
+            <th class="th w-[12%]">探活</th>
+            <th class="th w-[10%] text-right">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -598,7 +598,7 @@ onMounted(load)
               {{ providerTypeName(provider.provider_type) }}
               <p class="mt-0.5 text-[11px] text-slate-500">并发 {{ provider.max_concurrency }}</p>
             </td>
-            <td class="td max-w-[260px] truncate font-mono text-xs text-slate-600" :title="provider.base_url">
+            <td class="td truncate font-mono text-xs text-slate-600" :title="provider.base_url">
               {{ provider.base_url }}
             </td>
             <td class="td">

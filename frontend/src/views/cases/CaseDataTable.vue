@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { CaseColumnDescriptor, CaseDensity, TestCase } from '../../types'
 import { formatCustomFieldValue } from '../../utils/caseWorkbench'
 
@@ -37,24 +37,95 @@ defineSlots<{
 }>()
 
 const CHECK_COLUMN_WIDTH = 36
+const ACTIONS_COLUMN_WIDTH = 144
+const CODE_COLUMN_MIN_WIDTH = 180
+const CODE_CHAR_WIDTH = 7.5
+const CODE_COLUMN_PADDING = 56
+
+const wrapRef = ref<HTMLElement | null>(null)
+const containerWidth = ref(0)
+let resizeObserver: ResizeObserver | null = null
+
+function measureContainer(): void {
+  const el = wrapRef.value
+  if (!el) return
+  const width = el.clientWidth || el.getBoundingClientRect().width
+  if (width > 0) containerWidth.value = width
+}
+
+onMounted(() => {
+  measureContainer()
+  if (typeof ResizeObserver !== 'undefined' && wrapRef.value) {
+    resizeObserver = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? wrapRef.value?.clientWidth ?? 0
+      if (width > 0) containerWidth.value = width
+    })
+    resizeObserver.observe(wrapRef.value)
+  }
+})
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+})
 
 const orderedColumns = computed(() => [
   ...props.columns.filter((column) => column.pinned),
   ...props.columns.filter((column) => !column.pinned),
 ])
 
+const widestCodeLength = computed(() =>
+  props.cases.reduce((max, item) => Math.max(max, (item.code || '').length), 0),
+)
+
+function columnWeight(column: CaseColumnDescriptor): number {
+  if (column.key === 'code') {
+    const contentWidth = Math.ceil(widestCodeLength.value * CODE_CHAR_WIDTH) + CODE_COLUMN_PADDING
+    return Math.max(column.width || CODE_COLUMN_MIN_WIDTH, contentWidth)
+  }
+  return Math.max(40, column.width || 120)
+}
+
+const baseTableWidth = computed(() => {
+  const columnsWeight = orderedColumns.value.reduce((sum, column) => sum + columnWeight(column), 0)
+  return CHECK_COLUMN_WIDTH + columnsWeight + (props.showActions ? ACTIONS_COLUMN_WIDTH : 0)
+})
+
+/**
+ * 列宽按权重比例分配：
+ * - 容器比基准宽度更宽时，整体等比放大铺满容器；
+ * - 列多或容器较窄时，保持基准列宽并交给表格容器横向滚动，避免把固定列和操作列压扁。
+ */
+const layoutScale = computed(() =>
+  containerWidth.value > 0 ? Math.max(1, containerWidth.value / baseTableWidth.value) : 1,
+)
+
+function actualWidth(weight: number): number {
+  return weight * layoutScale.value
+}
+
+function widthStyle(weight: number): Record<string, string> {
+  return { width: `${actualWidth(weight).toFixed(2)}px` }
+}
+
+const tableWidth = computed(() => baseTableWidth.value * layoutScale.value)
+const tableStyle = computed(() => ({ width: `${tableWidth.value.toFixed(2)}px` }))
+
+function columnWidthStyle(column: CaseColumnDescriptor): Record<string, string> {
+  return widthStyle(columnWeight(column))
+}
+
+const checkColumnStyle = computed(() => widthStyle(CHECK_COLUMN_WIDTH))
+const actionsColumnStyle = computed(() => widthStyle(ACTIONS_COLUMN_WIDTH))
+
 function pinStyle(column: CaseColumnDescriptor, index: number): Record<string, string> | undefined {
   if (!column.pinned) return undefined
-  let left = CHECK_COLUMN_WIDTH
+  let width = CHECK_COLUMN_WIDTH
   for (let cursor = 0; cursor < index; cursor += 1) {
     const previous = orderedColumns.value[cursor]
-    if (previous?.pinned) left += previous.width
+    if (previous?.pinned) width += columnWeight(previous)
   }
-  return {
-    left: `${left}px`,
-    width: `${column.width}px`,
-    minWidth: `${column.width}px`,
-  }
+  return { left: `${actualWidth(width).toFixed(2)}px` }
 }
 
 const groups = computed(() => {
@@ -181,8 +252,13 @@ function allChecked(rows: TestCase[]): boolean {
 </script>
 
 <template>
-  <div class="case-table-wrap" :class="`is-${density.toLowerCase()}`">
-    <table class="case-data-table">
+  <div ref="wrapRef" class="case-table-wrap" :class="`is-${density.toLowerCase()}`">
+    <table class="case-data-table" :style="tableStyle">
+      <colgroup>
+        <col :style="checkColumnStyle" />
+        <col v-for="column in orderedColumns" :key="column.key" :style="columnWidthStyle(column)" />
+        <col v-if="showActions" :style="actionsColumnStyle" />
+      </colgroup>
       <thead>
         <tr>
           <th class="case-col-check is-check-pinned">
@@ -265,7 +341,7 @@ function allChecked(rows: TestCase[]): boolean {
                 </span>
               </template>
               <template v-else-if="column.key === 'code'">
-                <span class="case-code-mono">{{ item.code }}</span>
+                <span class="case-code-mono" :title="item.code">{{ item.code }}</span>
               </template>
               <template v-else-if="column.key === 'name'">
                 <span class="case-name-text" :title="item.name">{{ item.name }}</span>

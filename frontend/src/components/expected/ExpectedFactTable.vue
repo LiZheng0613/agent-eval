@@ -15,15 +15,15 @@ withDefaults(
   <div v-if="facts.length">
     <h4 class="text-[11px] font-semibold text-slate-600">{{ title }}</h4>
     <div class="mt-1.5 overflow-x-auto rounded-xl border border-line">
-      <table class="table-shell">
+      <table class="table-shell min-w-[720px]">
         <thead>
           <tr>
-            <th class="th">事实</th>
-            <th class="th">类型</th>
-            <th class="th">期望</th>
-            <th class="th">实际</th>
-            <th class="th">闸门</th>
-            <th class="th">结果</th>
+            <th class="th w-[28%]">事实</th>
+            <th class="th w-[10%]">类型</th>
+            <th class="th w-[20%]">期望</th>
+            <th class="th w-[20%]">实际</th>
+            <th class="th w-[8%]">闸门</th>
+            <th class="th w-[14%]">结果</th>
           </tr>
         </thead>
         <tbody>
@@ -37,8 +37,8 @@ withDefaults(
               </p>
             </td>
             <td class="td text-xs">{{ factKindLabel(fact.kind) }}</td>
-            <td class="td max-w-[220px] break-words text-xs">{{ fact.expectedText }}</td>
-            <td class="td max-w-[220px] break-words text-xs">{{ fact.actualText }}</td>
+            <td class="td break-words text-xs">{{ fact.expectedText }}</td>
+            <td class="td break-words text-xs">{{ fact.actualText }}</td>
             <td class="td text-[11px] text-slate-500">
               {{ fact.section === 'must' ? 'Must' : 'May' }}
             </td>

@@ -33,7 +33,7 @@ const SYSTEM_COLUMNS: CaseColumnDescriptor[] = [
     supportsFacet: false,
     supportsColumn: true,
     system: true,
-    width: 132,
+    width: 180,
     defaultVisible: true,
     defaultPinned: true,
   },

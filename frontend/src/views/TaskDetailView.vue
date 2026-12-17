@@ -1706,15 +1706,15 @@ onBeforeUnmount(() => {
           <span v-if="runsLoading" class="text-[11px] text-slate-500">加载中…</span>
         </header>
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[700px]">
             <thead>
               <tr>
-                <th class="th">执行批次</th>
-                <th class="th">状态</th>
-                <th class="th">进度</th>
-                <th class="th">通过率</th>
-                <th class="th">开始时间</th>
-                <th class="th">结束时间</th>
+                <th class="th w-[28%]">执行批次</th>
+                <th class="th w-[12%]">状态</th>
+                <th class="th w-[16%]">进度</th>
+                <th class="th w-[11%]">通过率</th>
+                <th class="th w-[16%]">开始时间</th>
+                <th class="th w-[17%]">结束时间</th>
               </tr>
             </thead>
             <TransitionGroup tag="tbody" name="run-list">
@@ -1727,7 +1727,7 @@ onBeforeUnmount(() => {
               >
                 <td class="td">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <p class="max-w-[240px] truncate text-sm font-medium text-slate-800">
+                    <p class="min-w-0 truncate text-sm font-medium text-slate-800">
                       {{ stripRoundSuffix(run.name) }}
                     </p>
                     <span

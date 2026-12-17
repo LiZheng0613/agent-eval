@@ -193,15 +193,15 @@ watch(
           <button class="btn-ghost btn-xs" @click="emit('view-all')">查看全部历史</button>
         </div>
         <div class="overflow-x-auto rounded-xl border border-slate-200">
-          <table class="table-shell">
+          <table class="table-shell min-w-[620px]">
             <thead>
               <tr>
-                <th class="th">#</th>
-                <th class="th">状态</th>
-                <th class="th">得分</th>
-                <th class="th">时延</th>
-                <th class="th">轮次</th>
-                <th class="th">开始时间</th>
+                <th class="th w-[10%]">#</th>
+                <th class="th w-[17%]">状态</th>
+                <th class="th w-[12%]">得分</th>
+                <th class="th w-[14%]">时延</th>
+                <th class="th w-[11%]">轮次</th>
+                <th class="th w-[36%]">开始时间</th>
               </tr>
             </thead>
             <tbody>

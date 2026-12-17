@@ -1401,7 +1401,7 @@ onBeforeUnmount(() => {
           v-for="task in bandTasks"
           :key="task.id"
           type="button"
-          class="grid w-full grid-cols-[minmax(0,1.55fr)_minmax(64px,1fr)_42px_minmax(0,1.3fr)_96px] items-center gap-3.5 border-t border-dashed border-line-soft py-2 text-left first:border-t-0 max-[1240px]:grid-cols-[minmax(0,1.5fr)_minmax(56px,1fr)_40px_86px] max-[900px]:grid-cols-[minmax(0,1fr)_76px_40px]"
+          class="grid w-full grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)_minmax(40px,0.4fr)_minmax(0,1.3fr)_minmax(72px,0.85fr)] items-center gap-3.5 border-t border-dashed border-line-soft py-2 text-left first:border-t-0 max-[1240px]:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(40px,0.4fr)_minmax(72px,0.8fr)] max-[900px]:grid-cols-[minmax(0,1fr)_minmax(0,0.75fr)_minmax(40px,0.4fr)]"
           @click="openTask(task)"
         >
           <span class="min-w-0">
@@ -1473,7 +1473,7 @@ onBeforeUnmount(() => {
     <!-- 主体：主列 + 右栏运营三卡 -->
     <div
       class="grid items-stretch gap-4"
-      :class="canExecution ? 'xl:grid-cols-[minmax(0,1fr)_340px]' : 'xl:grid-cols-1'"
+      :class="canExecution ? 'xl:grid-cols-[minmax(0,1fr)_clamp(300px,22vw,400px)]' : 'xl:grid-cols-1'"
     >
       <div v-if="canExecution" class="flex min-w-0 flex-col gap-4">
         <!-- ④ 通过率趋势 -->
@@ -1673,7 +1673,7 @@ onBeforeUnmount(() => {
             <div
               v-for="row in sourceRows"
               :key="row.source"
-              class="grid grid-cols-[52px_minmax(0,1fr)_44px_34px] items-center gap-2 border-t border-line-soft py-2 text-[10.5px] text-slate-600 first:border-t-0 first:pt-0"
+              class="grid grid-cols-[minmax(48px,0.5fr)_minmax(0,2fr)_minmax(40px,0.45fr)_minmax(32px,0.35fr)] items-center gap-2 border-t border-line-soft py-2 text-[10.5px] text-slate-600 first:border-t-0 first:pt-0"
             >
               <span>{{ row.label }}</span>
               <span class="h-1.5 overflow-hidden rounded-full bg-slate-100">
@@ -1933,16 +1933,16 @@ onBeforeUnmount(() => {
           </RouterLink>
         </header>
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[720px]">
             <thead>
               <tr>
-                <th class="th">任务</th>
-                <th class="th w-[104px] max-[1240px]:!w-auto">状态</th>
-                <th class="th w-[68px] max-[1240px]:!w-auto max-[900px]:hidden">失败</th>
-                <th class="th w-[90px] max-[1240px]:!w-auto">通过率</th>
-                <th class="th w-[76px] max-[1240px]:!w-auto max-[900px]:hidden">用例</th>
-                <th class="th w-[88px] max-[1240px]:!w-auto max-[900px]:hidden">耗时</th>
-                <th class="th w-[116px]">结束时间</th>
+                <th class="th w-[28%]">任务</th>
+                <th class="th w-[14%]">状态</th>
+                <th class="th w-[8%] max-[900px]:hidden">失败</th>
+                <th class="th w-[12%]">通过率</th>
+                <th class="th w-[10%] max-[900px]:hidden">用例</th>
+                <th class="th w-[11%] max-[900px]:hidden">耗时</th>
+                <th class="th w-[17%]">结束时间</th>
               </tr>
             </thead>
             <tbody>
@@ -2013,36 +2013,36 @@ onBeforeUnmount(() => {
           </div>
         </header>
 
-        <div class="flex items-center gap-2.5 bg-[#fbfcfe] px-4 py-1.5 text-[9px] uppercase tracking-[0.06em] text-ink-faint">
-          <span class="w-1.5 flex-none" />
-          <span class="flex-1">用例</span>
-          <span class="w-[50px] flex-none text-right">得分</span>
-          <span class="w-[52px] flex-none text-right max-[900px]:hidden">耗时</span>
-          <span class="w-[62px] flex-none text-right">时间</span>
+        <div class="grid grid-cols-[10px_minmax(0,1fr)_minmax(44px,0.5fr)_minmax(48px,0.55fr)_minmax(56px,0.7fr)] items-center gap-2.5 bg-[#fbfcfe] px-4 py-1.5 text-[9px] uppercase tracking-[0.06em] text-ink-faint max-[900px]:grid-cols-[10px_minmax(0,1fr)_minmax(44px,0.5fr)_minmax(56px,0.7fr)]">
+          <span />
+          <span>用例</span>
+          <span class="text-right">得分</span>
+          <span class="text-right max-[900px]:hidden">耗时</span>
+          <span class="text-right">时间</span>
         </div>
 
         <button
           v-for="item in recentRunList"
           :key="item.id"
           type="button"
-          class="flex w-full items-center gap-2.5 border-t border-line-soft px-4 py-2 text-left transition hover:bg-[#fafbff]"
+          class="grid w-full grid-cols-[10px_minmax(0,1fr)_minmax(44px,0.5fr)_minmax(48px,0.55fr)_minmax(56px,0.7fr)] items-center gap-2.5 border-t border-line-soft px-4 py-2 text-left transition hover:bg-[#fafbff] max-[900px]:grid-cols-[10px_minmax(0,1fr)_minmax(44px,0.5fr)_minmax(56px,0.7fr)]"
           @click="openExecution(item.id)"
         >
-          <span class="h-1.5 w-1.5 flex-none rounded-full" :class="runDot(item)" />
-          <span class="min-w-0 flex-1">
+          <span class="h-1.5 w-1.5 rounded-full" :class="runDot(item)" />
+          <span class="min-w-0">
             <span class="block truncate text-[11px] font-semibold leading-snug text-ink-soft">
               <span class="mr-1 inline font-mono text-[9.5px] font-medium text-slate-400">{{ item.case_code || '—' }}</span>
               {{ item.case_name || '未命名用例' }}
             </span>
             <span class="mt-0.5 block truncate text-[9px] text-ink-faint">{{ runSubtitle(item) }}</span>
           </span>
-          <span class="w-[50px] flex-none text-right text-[11px] font-semibold tabular-nums" :class="scoreTone(item)">
+          <span class="text-right text-[11px] font-semibold tabular-nums" :class="scoreTone(item)">
             {{ item.total_score === null ? '—' : formatScore(item.total_score) }}
           </span>
-          <span class="w-[52px] flex-none text-right text-[9.5px] tabular-nums text-slate-400 max-[900px]:hidden">
+          <span class="text-right text-[9.5px] tabular-nums text-slate-400 max-[900px]:hidden">
             {{ formatMs(item.latency_ms) }}
           </span>
-          <span class="w-[62px] flex-none text-right text-[9.5px] text-slate-400">
+          <span class="text-right text-[9.5px] text-slate-400">
             {{ relativeTime(item.started_at) }}
           </span>
         </button>
@@ -2136,14 +2136,14 @@ onBeforeUnmount(() => {
           </header>
 
           <div class="overflow-x-auto">
-            <table class="table-shell">
+            <table class="table-shell min-w-[760px]">
               <thead>
                 <tr>
-                  <th class="th">执行环境</th>
-                  <th class="th w-[224px] max-[1240px]:!w-auto">正确率</th>
-                  <th class="th w-[230px] max-[1240px]:!w-auto max-[900px]:hidden">稳定性</th>
-                  <th class="th w-[178px] max-[1240px]:hidden">效率</th>
-                  <th class="th w-[152px] max-[900px]:hidden">用例覆盖</th>
+                  <th class="th w-[30%]">执行环境</th>
+                  <th class="th w-[22%]">正确率</th>
+                  <th class="th w-[20%] max-[900px]:hidden">稳定性</th>
+                  <th class="th w-[16%] max-[1240px]:hidden">效率</th>
+                  <th class="th w-[12%] max-[900px]:hidden">用例覆盖</th>
                 </tr>
               </thead>
               <tbody>
@@ -2156,7 +2156,7 @@ onBeforeUnmount(() => {
                       />
                       <div class="min-w-0">
                         <p class="flex flex-wrap items-center gap-1.5 text-[11.5px] font-semibold leading-snug text-ink-soft">
-                          <span class="max-w-[260px] break-words">{{ env.name }}</span>
+                          <span class="min-w-0 break-words">{{ env.name }}</span>
                           <span
                             v-if="envWithData.length > 1 && envBestPassKey === env.code"
                             class="rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-px text-[9px] font-semibold text-emerald-700"
@@ -2294,7 +2294,7 @@ onBeforeUnmount(() => {
         </section>
 
         <!-- 趋势对比 + 失败构成 -->
-        <div class="grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+        <div class="grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_clamp(300px,22vw,400px)]">
           <section class="card min-w-0">
             <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3">
               <div class="min-w-0">

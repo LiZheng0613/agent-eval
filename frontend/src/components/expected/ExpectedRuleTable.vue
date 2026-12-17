@@ -12,13 +12,13 @@ defineProps<{
   <div v-if="rows.length">
     <h4 class="text-[11px] font-semibold text-slate-600">{{ title ?? '规则校验' }}</h4>
     <div class="mt-1.5 overflow-x-auto rounded-xl border border-line">
-      <table class="table-shell">
+      <table class="table-shell min-w-[560px]">
         <thead>
           <tr>
-            <th class="th">校验项</th>
-            <th class="th">期望</th>
-            <th class="th">实际</th>
-            <th class="th">结果</th>
+            <th class="th w-[34%]">校验项</th>
+            <th class="th w-[24%]">期望</th>
+            <th class="th w-[24%]">实际</th>
+            <th class="th w-[18%]">结果</th>
           </tr>
         </thead>
         <tbody>
@@ -33,8 +33,8 @@ defineProps<{
                 {{ row.evidence }}
               </p>
             </td>
-            <td class="td max-w-[220px] break-words text-xs">{{ row.expectedText }}</td>
-            <td class="td max-w-[220px] break-words text-xs">{{ row.actualText }}</td>
+            <td class="td break-words text-xs">{{ row.expectedText }}</td>
+            <td class="td break-words text-xs">{{ row.actualText }}</td>
             <td class="td">
               <StatusPill
                 v-if="row.passed !== null"

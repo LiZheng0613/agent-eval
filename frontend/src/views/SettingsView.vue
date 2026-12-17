@@ -2127,23 +2127,23 @@ onMounted(() => {
         </label>
       </div>
       <div class="overflow-x-auto">
-        <table class="table-shell">
+        <table class="table-shell min-w-[900px]">
           <thead>
             <tr>
-              <th class="th">环境</th>
-              <th class="th">接入配置</th>
-              <th class="th">流式</th>
-              <th class="th">变量</th>
-              <th class="th">健康状态</th>
-              <th class="th">启用</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[20%]">环境</th>
+              <th class="th w-[25%]">接入配置</th>
+              <th class="th w-[8%]">流式</th>
+              <th class="th w-[7%]">变量</th>
+              <th class="th w-[12%]">健康状态</th>
+              <th class="th w-[11%]">启用</th>
+              <th class="th w-[17%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in environments" :key="item.id">
-              <td class="td max-w-[240px]">
+              <td class="td">
                 <p class="text-sm font-medium text-slate-900">{{ item.name }}</p>
-                <p class="mt-0.5 font-mono text-[11px] text-indigo-600">{{ item.code }}</p>
+                <p class="mt-0.5 truncate font-mono text-[11px] text-indigo-600">{{ item.code }}</p>
                 <p class="mt-0.5 truncate text-[11px] text-slate-500" :title="item.description ?? ''">
                   {{ item.description || '—' }}
                 </p>
@@ -2169,7 +2169,7 @@ onMounted(() => {
                   </span>
                 </p>
               </td>
-              <td class="td max-w-[260px] text-[11px] text-slate-600">
+              <td class="td text-[11px] text-slate-600">
                 <p class="truncate font-mono">{{ item.api_method }} {{ item.base_url }}{{ item.api_path }}</p>
                 <p class="mt-0.5 truncate font-mono text-slate-500">探活 {{ item.health_path }}</p>
                 <p class="mt-0.5 text-slate-500">
@@ -2254,21 +2254,21 @@ onMounted(() => {
     <!-- ---------------------------------------------------------- 模型 -->
     <section v-else-if="activeTab === 'models'" class="card overflow-hidden">
       <div class="overflow-x-auto">
-        <table class="table-shell">
+        <table class="table-shell min-w-[900px]">
           <thead>
             <tr>
-              <th class="th">模型</th>
-              <th class="th">角色</th>
-              <th class="th">接入配置</th>
-              <th class="th">参数</th>
-              <th class="th">最近测试</th>
-              <th class="th">启用</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[15%]">模型</th>
+              <th class="th w-[8%]">角色</th>
+              <th class="th w-[23%]">接入配置</th>
+              <th class="th w-[14%]">参数</th>
+              <th class="th w-[12%]">最近测试</th>
+              <th class="th w-[12%]">启用</th>
+              <th class="th w-[16%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in models" :key="item.id">
-              <td class="td max-w-[220px]">
+              <td class="td">
                 <p class="text-sm font-medium text-slate-900">{{ item.name }}</p>
                 <p class="mt-0.5 font-mono text-[11px] text-indigo-600">{{ item.code }}</p>
                 <div class="mt-1 flex flex-wrap items-center gap-1">
@@ -2307,7 +2307,7 @@ onMounted(() => {
                   {{ roleLabel(item.role) }}
                 </span>
               </td>
-              <td class="td max-w-[260px] text-[11px] text-slate-600">
+              <td class="td text-[11px] text-slate-600">
                 <template v-if="item.connection_type === 'OPENCODE_SERVE'">
                   <p class="truncate font-mono">
                     {{
@@ -2518,16 +2518,16 @@ onMounted(() => {
           <span class="text-[11px] text-slate-500">共 {{ maintenanceRunTotal }} 条</span>
         </div>
         <div class="overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[760px]">
             <thead>
               <tr>
-                <th class="th">ID</th>
-                <th class="th">触发方式</th>
-                <th class="th">模式</th>
-                <th class="th">状态</th>
-                <th class="th">统计</th>
-                <th class="th">操作人</th>
-                <th class="th">开始 / 结束</th>
+                <th class="th w-[8%]">ID</th>
+                <th class="th w-[11%]">触发方式</th>
+                <th class="th w-[8%]">模式</th>
+                <th class="th w-[14%]">状态</th>
+                <th class="th w-[26%]">统计</th>
+                <th class="th w-[11%]">操作人</th>
+                <th class="th w-[22%]">开始 / 结束</th>
               </tr>
             </thead>
             <tbody>
@@ -2545,7 +2545,7 @@ onMounted(() => {
                 <td class="td">
                   <StatusPill :status="run.status" size="sm" />
                 </td>
-                <td class="td max-w-[300px] font-mono text-[11px] text-slate-600">
+                <td class="td font-mono text-[11px] text-slate-600">
                   <p class="truncate" :title="formatCleanupStats(run.stats)">
                     {{ formatCleanupStats(run.stats) }}
                   </p>

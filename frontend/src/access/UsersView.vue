@@ -761,10 +761,10 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="overflow-x-auto">
-      <table class="table-shell min-w-[760px]">
+      <table class="table-shell min-w-[680px]">
         <thead>
           <tr>
-            <th class="th w-8">
+            <th class="th w-[4%]">
               <input
                 type="checkbox"
                 class="h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
@@ -772,12 +772,12 @@ onBeforeUnmount(() => {
                 @change="toggleAll"
               />
             </th>
-            <th class="th">用户</th>
-            <th class="th">角色</th>
-            <th class="th max-xl:hidden">项目 / 团队</th>
-            <th class="th">状态</th>
-            <th class="th max-lg:hidden">最近登录</th>
-            <th class="th max-xl:hidden">创建时间</th>
+            <th class="th w-[24%]">用户</th>
+            <th class="th w-[15%]">角色</th>
+            <th class="th w-[12%] max-xl:hidden">项目 / 团队</th>
+            <th class="th w-[11%]">状态</th>
+            <th class="th w-[17%] max-lg:hidden">最近登录</th>
+            <th class="th w-[17%] max-xl:hidden">创建时间</th>
           </tr>
         </thead>
         <tbody>

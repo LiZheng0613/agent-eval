@@ -508,7 +508,7 @@ watch(
     <template v-else>
       <div class="flex min-h-0 flex-1 flex-col gap-3">
         <div class="min-h-0 flex-1 overflow-y-auto pr-1 pb-2">
-          <div class="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_440px]">
+          <div class="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_clamp(360px,30vw,520px)]">
             <!-- 编辑区：所有分区常驻展开，不再折叠 -->
             <section class="card overflow-hidden">
               <TestCaseDrawer
@@ -732,13 +732,13 @@ watch(
                           事实判定 · {{ factSummary(run.detail) }}
                         </p>
                         <div class="overflow-x-auto rounded-xl border border-line-soft">
-                          <table class="table-shell">
+                          <table class="table-shell min-w-[400px]">
                             <thead>
                               <tr>
-                                <th class="th">事实</th>
-                                <th class="th">期望</th>
-                                <th class="th">实际</th>
-                                <th class="th w-16">结果</th>
+                                <th class="th w-[26%]">事实</th>
+                                <th class="th w-[28%]">期望</th>
+                                <th class="th w-[28%]">实际</th>
+                                <th class="th w-[18%]">结果</th>
                               </tr>
                             </thead>
                             <tbody>

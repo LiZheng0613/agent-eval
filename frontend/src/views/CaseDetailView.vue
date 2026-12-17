@@ -1133,7 +1133,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+      <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_clamp(300px,22vw,400px)]">
         <div class="space-y-4">
           <!-- 用例内容 -->
           <section class="card">
@@ -1292,9 +1292,9 @@ onBeforeUnmount(() => {
                   <table class="table-shell">
                     <thead>
                       <tr>
-                        <th class="th">事实</th>
-                        <th class="th">取值</th>
-                        <th class="th w-24">取证状态</th>
+                        <th class="th w-[38%]">事实</th>
+                        <th class="th w-[40%]">取值</th>
+                        <th class="th w-[22%]">取证状态</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1391,17 +1391,17 @@ onBeforeUnmount(() => {
               </div>
             </header>
             <div v-if="executions.length" class="overflow-x-auto">
-              <table class="table-shell min-w-[980px]">
+              <table class="table-shell min-w-[860px]">
                 <thead>
                   <tr>
-                    <th class="th">执行</th>
-                    <th class="th">状态</th>
-                    <th class="th">得分</th>
-                    <th class="th">追问自检</th>
-                    <th class="th">版本</th>
-                    <th class="th">来源</th>
-                    <th class="th">耗时</th>
-                    <th class="th">开始时间</th>
+                    <th class="th w-[13%]">执行</th>
+                    <th class="th w-[12%]">状态</th>
+                    <th class="th w-[8%]">得分</th>
+                    <th class="th w-[13%]">追问自检</th>
+                    <th class="th w-[9%]">版本</th>
+                    <th class="th w-[11%]">来源</th>
+                    <th class="th w-[11%]">耗时</th>
+                    <th class="th w-[23%]">开始时间</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1429,7 +1429,7 @@ onBeforeUnmount(() => {
                           已标记
                         </span>
                       </div>
-                      <p v-if="run.task_name" class="mt-0.5 max-w-[160px] truncate text-[11px] text-slate-500">
+                      <p v-if="run.task_name" class="mt-0.5 truncate text-[11px] text-slate-500">
                         {{ truncate(run.task_name, 20) }}
                       </p>
                     </td>
@@ -1753,9 +1753,9 @@ onBeforeUnmount(() => {
         <table class="table-shell">
           <thead>
             <tr>
-              <th class="th w-48">字段</th>
-              <th class="th">本地当前值</th>
-              <th class="th">QA 最新值</th>
+              <th class="th w-[20%]">字段</th>
+              <th class="th w-[40%]">本地当前值</th>
+              <th class="th w-[40%]">QA 最新值</th>
             </tr>
           </thead>
           <tbody>
@@ -1764,10 +1764,10 @@ onBeforeUnmount(() => {
                 <p class="font-medium text-slate-700">{{ change.label }}</p>
                 <p class="font-mono text-[10px] text-slate-400">{{ change.path }}</p>
               </td>
-              <td class="td max-w-[260px] whitespace-pre-wrap break-all text-xs text-rose-700">
+              <td class="td whitespace-pre-wrap break-all text-xs text-rose-700">
                 {{ change.old == null ? '—' : JSON.stringify(change.old, null, 2) }}
               </td>
-              <td class="td max-w-[260px] whitespace-pre-wrap break-all text-xs text-emerald-700">
+              <td class="td whitespace-pre-wrap break-all text-xs text-emerald-700">
                 {{ change.new == null ? '—' : JSON.stringify(change.new, null, 2) }}
               </td>
             </tr>

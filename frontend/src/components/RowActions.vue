@@ -66,7 +66,7 @@ function buttonClass(item: RowActionItem): string {
 <template>
   <div
     v-if="items.length"
-    class="inline-flex items-center gap-1 whitespace-nowrap"
+    class="flex flex-wrap items-center gap-1"
     :class="align === 'left' ? 'justify-start' : 'justify-end'"
     @click.stop
   >

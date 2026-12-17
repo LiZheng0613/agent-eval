@@ -533,7 +533,7 @@ onMounted(async () => {
 
   <AccessTabs class="mb-3" />
 
-  <div class="roles-workspace grid items-stretch gap-3 max-lg:gap-2 lg:grid-cols-[286px_minmax(0,1fr)]">
+  <div class="roles-workspace grid items-stretch gap-3 max-lg:gap-2 lg:grid-cols-[clamp(250px,24vw,320px)_minmax(0,1fr)]">
     <!-- 角色清单 -->
     <aside class="card flex min-h-0 flex-col overflow-hidden bg-[#fcfcfe]">
       <div class="flex flex-none flex-col gap-2 border-b border-line-soft p-3">
@@ -860,11 +860,11 @@ onMounted(async () => {
 }
 
 .perm-col-state {
-  width: 68px;
+  width: 16%;
 }
 
 .perm-col-switch {
-  width: 58px;
+  width: 12%;
 }
 
 @media (max-width: 767px) {

@@ -1676,18 +1676,18 @@ async function copyTraceUid(): Promise<void> {
                   <span class="rounded-sm bg-white px-1 font-mono text-[10px] text-slate-500">{{ toolStats.length }}</span>
                 </p>
                 <div class="mt-2 overflow-x-auto">
-                  <table class="w-full text-left text-[11px]">
+                  <table class="w-full table-fixed text-left text-[11px]">
                     <thead>
                       <tr class="text-slate-400">
-                        <th class="py-1 font-medium">工具</th>
-                        <th class="py-1 text-right font-medium">调用</th>
-                        <th class="py-1 text-right font-medium">失败</th>
-                        <th class="py-1 text-right font-medium">平均耗时</th>
+                        <th class="w-[38%] py-1 font-medium">工具</th>
+                        <th class="w-[18%] py-1 text-right font-medium">调用</th>
+                        <th class="w-[18%] py-1 text-right font-medium">失败</th>
+                        <th class="w-[26%] py-1 text-right font-medium">平均耗时</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr v-for="row in visibleToolStats" :key="row.tool" class="border-t border-slate-200/70">
-                        <td class="max-w-[220px] truncate py-1 font-mono text-slate-600" :title="row.tool">{{ row.tool }}</td>
+                        <td class="truncate py-1 font-mono text-slate-600" :title="row.tool">{{ row.tool }}</td>
                         <td class="py-1 text-right font-mono text-slate-700">{{ row.calls }}</td>
                         <td class="py-1 text-right font-mono" :class="row.fail ? 'text-rose-600' : 'text-slate-500'">{{ row.fail }}</td>
                         <td class="py-1 text-right font-mono text-slate-500">{{ row.avg === null ? '—' : `${row.avg}ms` }}</td>

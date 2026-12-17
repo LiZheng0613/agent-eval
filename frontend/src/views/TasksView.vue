@@ -862,10 +862,10 @@ onBeforeUnmount(() => {
         </div>
       </header>
       <div class="overflow-x-auto">
-        <table class="table-shell">
+        <table class="table-shell min-w-[760px]">
           <thead>
             <tr>
-              <th class="th w-10">
+              <th class="th w-[4%]">
                 <input
                   type="checkbox"
                   class="h-4 w-4 rounded-sm border-slate-300 bg-white"
@@ -875,13 +875,13 @@ onBeforeUnmount(() => {
                   @change="togglePageSelection"
                 />
               </th>
-              <th class="th">任务</th>
-              <th class="th">执行方式</th>
-              <th class="th">状态</th>
-              <th class="th">进度</th>
-              <th class="th">触发 / 执行时间</th>
-              <th class="th">创建时间</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[20%]">任务</th>
+              <th class="th w-[12%]">执行方式</th>
+              <th class="th w-[13%]">状态</th>
+              <th class="th w-[14%]">进度</th>
+              <th class="th w-[15%]">触发 / 执行时间</th>
+              <th class="th w-[11%]">创建时间</th>
+              <th class="th w-[11%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -896,11 +896,11 @@ onBeforeUnmount(() => {
                 />
               </td>
               <td class="td">
-                <p class="max-w-[260px] truncate text-sm font-medium text-slate-800">
+                <p class="truncate text-sm font-medium text-slate-800">
                   {{ item.name }}
                 </p>
-                <p class="mt-0.5 font-mono text-[11px] text-slate-500">{{ item.code }}</p>
-                <p class="mt-0.5 max-w-[260px] truncate text-[10px] text-slate-500">
+                <p class="mt-0.5 truncate font-mono text-[11px] text-slate-500">{{ item.code }}</p>
+                <p class="mt-0.5 truncate text-[10px] text-slate-500">
                   {{ item.environment_name || '未绑定环境' }} · {{ item.total_cases }} 条用例
                 </p>
               </td>
@@ -917,7 +917,7 @@ onBeforeUnmount(() => {
                 </span>
                 <p
                   v-if="isPlanTask(item)"
-                  class="mt-1 max-w-[200px] truncate text-[10px] text-slate-500"
+                  class="mt-1 truncate text-[10px] text-slate-500"
                 >
                   {{ taskScheduleLabel(item) }}
                 </p>
@@ -943,7 +943,7 @@ onBeforeUnmount(() => {
                         : null
                   "
                 />
-                <p v-if="item.error_message" class="mt-1 max-w-[200px] truncate text-[10px] text-rose-600">
+                <p v-if="item.error_message" class="mt-1 truncate text-[10px] text-rose-600">
                   {{ item.error_message }}
                 </p>
               </td>
@@ -969,13 +969,13 @@ onBeforeUnmount(() => {
                 </template>
                 <template v-else>
                   <div class="flex items-center gap-2">
-                    <div class="h-1.5 w-20 overflow-hidden rounded-full bg-slate-100">
+                    <div class="h-1.5 min-w-[36px] max-w-[80px] flex-1 overflow-hidden rounded-full bg-slate-100">
                       <div
                         class="h-full rounded-full bg-indigo-500"
                         :style="{ width: `${progressOf(item)}%` }"
                       />
                     </div>
-                    <span class="text-[11px] tabular-nums text-slate-600">
+                    <span class="shrink-0 text-[11px] tabular-nums text-slate-600">
                       {{ item.finished_cases }}/{{ item.total_cases }}
                     </span>
                   </div>

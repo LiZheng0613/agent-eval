@@ -871,13 +871,13 @@ function copyConclusion(turn: TurnVM): void {
             <th rowspan="2" class="tags" title="此列只列轮次级归因；会话级归因见上方结论区">
               错误归因<span class="dimmax">轮次级</span>
             </th>
-            <th rowspan="2" :title="scoreHeadingHint">{{ scoreHeading }}</th>
+            <th rowspan="2" class="sc" :title="scoreHeadingHint">{{ scoreHeading }}</th>
             <th rowspan="2" class="chev" />
           </tr>
           <tr>
-            <th>规则</th>
-            <th>契约</th>
-            <th v-for="dim in DIMENSIONS" :key="dim.key">
+            <th class="gate-col">规则</th>
+            <th class="gate-col">契约</th>
+            <th v-for="dim in DIMENSIONS" :key="dim.key" class="dim-col">
               {{ dim.label }}<span class="dimmax">/{{ dim.max }}</span>
             </th>
           </tr>
@@ -1397,17 +1397,20 @@ function copyConclusion(turn: TurnVM): void {
 .jm-h .sp { flex: 1; }
 .jm-h .hint { font-size: 9px; color: var(--faint); }
 
-.heat { width: 100%; border-collapse: collapse; font-size: 10px; }
-.heat th { font-size: 8.5px; letter-spacing: 0.04em; color: var(--faint); font-weight: 600; text-align: center; padding: 8px 4px 6px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; }
-.heat th.q { text-align: left; padding-left: 12px; width: 30%; }
-.heat th.n { text-align: left; padding-left: 10px; width: 38px; }
-.heat th.vd { width: 64px; }
+.heat { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 10px; }
+.heat th { overflow: hidden; text-overflow: ellipsis; font-size: 8.5px; letter-spacing: 0.04em; color: var(--faint); font-weight: 600; text-align: center; padding: 8px 4px 6px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; }
+.heat th.q { text-align: left; padding-left: 12px; width: 24%; }
+.heat th.n { text-align: left; padding-left: 10px; width: 5%; }
+.heat th.vd { width: 7%; }
+.heat th.gate-col { width: 8%; }
+.heat th.dim-col { width: 7%; }
 .heat th.grp { font-size: 7.5px; letter-spacing: 0.08em; text-transform: uppercase; padding: 5px 4px 3px; border-bottom: 1px solid var(--line-soft); }
 .heat th.grp.gate { background: #fffdf5; color: #92400e; }
 .heat th.grp.llm { background: #f7f8ff; color: var(--brand-deep); }
-.heat th.tags { text-align: left; padding-left: 8px; width: 196px; white-space: nowrap; }
+.heat th.tags { text-align: left; padding-left: 8px; width: 14%; white-space: nowrap; }
+.heat th.sc { width: 4%; }
 .heat th .dimmax { font-size: 7px; font-weight: 400; color: #b9bfca; margin-left: 3px; }
-.heat th.chev, .heat td.chev { width: 26px; padding: 0 8px 0 0; text-align: right; }
+.heat th.chev, .heat td.chev { width: 2%; padding: 0 8px 0 0; text-align: right; }
 .heat td { padding: 5px 4px; border-bottom: 1px solid var(--line-soft); text-align: center; vertical-align: middle; }
 .heat tr:last-child td { border-bottom: 0; }
 .heat td.gate { background: #fffdf9; padding: 5px 3px; }
@@ -1419,7 +1422,7 @@ function copyConclusion(turn: TurnVM): void {
 .heat tbody tr.heat-row.sel td { background: #f4f5ff; }
 .heat td.vd { padding: 5px 2px; }
 .heat td.vd .stat-pill { font-size: 8.5px; padding: 1px 5px; }
-.heat td.tags { text-align: left; padding-left: 8px; max-width: 196px; }
+.heat td.tags { text-align: left; padding-left: 8px; overflow-wrap: anywhere; }
 .etag-cell { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; }
 .heat td.chev { color: #cbd5e1; }
 .heat td.chev svg { transition: transform 0.15s; }
@@ -1548,7 +1551,7 @@ function copyConclusion(turn: TurnVM): void {
   .heat th.q,
   .heat td.q { display: none; }
   .heat th.tags,
-  .heat td.tags { width: 150px; max-width: 150px; }
+  .heat td.tags { width: 14%; max-width: none; }
   .heat td.q .qline { -webkit-line-clamp: 3; }
 }
 @media (max-width: 820px) {

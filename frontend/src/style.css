@@ -413,15 +413,16 @@
   }
 
   .th {
-    @apply whitespace-nowrap border-b border-line px-3 py-2.5 text-left text-[10.5px] font-semibold uppercase tracking-[0.08em] text-slate-500;
+    @apply overflow-hidden text-ellipsis whitespace-nowrap border-b border-line px-3 py-2.5 text-left text-[10.5px] font-semibold uppercase tracking-[0.08em] text-slate-500;
   }
 
   .td {
     @apply px-3 py-3 align-middle text-sm text-ink-soft;
+    overflow-wrap: anywhere;
   }
 
   .table-shell {
-    @apply w-full border-collapse;
+    @apply w-full table-fixed border-collapse;
   }
 
   .table-shell tbody tr {
@@ -669,7 +670,7 @@
 
 .case-workbench-workspace { display: flex; align-items: stretch; gap: 14px; min-height: calc(100vh - 16rem); }
 .case-explorer {
-  width: 232px; flex: 0 0 232px; background: #fff; border: 1px solid var(--color-line); border-radius: 14px;
+  width: clamp(220px, 18vw, 300px); flex: 0 0 clamp(220px, 18vw, 300px); background: #fff; border: 1px solid var(--color-line); border-radius: 14px;
   box-shadow: 0 1px 2px rgba(17,24,39,.04), 0 12px 28px -24px rgba(17,24,39,.35);
   display: flex; flex-direction: column; overflow: hidden; min-height: 0;
 }
@@ -774,18 +775,18 @@
 .case-content-card__body { flex: 1 1 auto; min-height: 0; display: flex; overflow: hidden; }
 
 .case-table-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; background: #fff; font-variant-numeric: tabular-nums; }
-.case-data-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
+.case-data-table { table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
 .case-data-table th {
   position: sticky; top: 0; z-index: 5; background: #fafafc; color: var(--color-ink-muted); font-weight: 600;
   font-size: 11.5px; text-align: left; border-bottom: 1px solid var(--color-line); white-space: nowrap; padding: 10px 12px;
 }
-.case-data-table td { border-bottom: 1px solid var(--color-line-soft); color: var(--color-ink-soft); vertical-align: middle; white-space: nowrap; padding: 10px 12px; }
+.case-data-table td { border-bottom: 1px solid var(--color-line-soft); color: var(--color-ink-soft); vertical-align: middle; white-space: nowrap; padding: 10px 12px; overflow: hidden; text-overflow: ellipsis; }
 .case-data-table tr:hover td { background: #f8f9fc; }
 .case-table-wrap.is-compact th, .case-table-wrap.is-compact td { padding: 6px 10px; }
 .case-table-wrap.is-loose th, .case-table-wrap.is-loose td { padding: 14px 14px; }
 .case-data-table tbody tr { cursor: pointer; }
 .case-data-table tbody tr.is-selected td { background: #f5f7ff; }
-.case-col-check { width: 36px; text-align: center; }
+.case-col-check { text-align: center; }
 .case-col-check.is-check-pinned { position: sticky; left: 0; z-index: 4; background: #fff; }
 .case-data-table th.case-col-check.is-check-pinned { background: #fafafc; z-index: 8; }
 .case-data-table tbody tr:hover .case-col-check.is-check-pinned { background: #f8f9fc; }
@@ -796,18 +797,17 @@
 .case-data-table tbody tr:hover td.is-pinned { background: #f8f9fc; }
 .case-col-actions {
   position: sticky; right: 0; z-index: 4;
-  /* 收缩到按钮实际宽度（含内边距）：避免 100% 宽表格把剩余空间摊给操作列，出现大片空档 */
-  width: 1px;
   white-space: nowrap;
   background: #fff; text-align: right; box-shadow: inset 1px 0 0 var(--color-line-soft);
 }
+.case-col-actions > * { flex-wrap: nowrap; }
 .case-data-table th.case-col-actions { z-index: 8; background: #fafafc; text-align: right; }
 .case-group-row td { background: #f8fafc; color: var(--color-ink); font-weight: 600; font-size: 12px; padding: 7px 12px; }
 .case-skeleton-row td { background: #fff; }
 .case-skeleton-bar { display: block; height: 10px; width: 72%; border-radius: 999px; background: var(--color-line); animation: case-pulse 1.4s ease-in-out infinite; }
 @keyframes case-pulse { 0%,100% { opacity: .55; } 50% { opacity: .95; } }
 .case-code-mono { font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace; font-size: 11.5px; color: var(--color-brand); font-weight: 600; }
-.case-name-text { font-weight: 500; color: var(--color-ink); display: inline-block; max-width: 260px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+.case-name-text { font-weight: 500; color: var(--color-ink); display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .case-pin-mark {
   display: inline-flex; align-items: center; justify-content: center;
   width: 12px; height: 12px; margin-left: 3px; vertical-align: -1px; color: var(--color-ink-faint);

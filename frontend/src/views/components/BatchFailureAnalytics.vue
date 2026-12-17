@@ -503,15 +503,15 @@ onBeforeUnmount(() => {
             <span class="tag">{{ filteredClusters.length }} 组</span>
           </header>
           <div class="flex-1 overflow-x-auto">
-            <table class="table-shell">
+            <table class="table-shell min-w-[540px]">
               <thead>
                 <tr>
-                  <th class="th">失败特征</th>
-                  <th class="th">影响</th>
-                  <th class="th">趋势</th>
-                  <th class="th">未闭环</th>
-                  <th class="th">负责人</th>
-                  <th class="th" />
+                  <th class="th w-[34%]">失败特征</th>
+                  <th class="th w-[19%]">影响</th>
+                  <th class="th w-[14%]">趋势</th>
+                  <th class="th w-[14%]">未闭环</th>
+                  <th class="th w-[13%]">负责人</th>
+                  <th class="th w-[6%]" />
                 </tr>
               </thead>
               <tbody>
@@ -624,15 +624,15 @@ onBeforeUnmount(() => {
           <span class="tag">{{ taskTotal }} 个任务</span>
         </header>
         <div class="flex-1 overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[720px]">
             <thead>
               <tr>
-                <th class="th">任务</th>
-                <th class="th">失败 / 执行</th>
-                <th class="th">失败率</th>
-                <th class="th">主要问题</th>
-                <th class="th">最近失败</th>
-                <th class="th text-right">操作</th>
+                <th class="th w-[26%]">任务</th>
+                <th class="th w-[13%]">失败 / 执行</th>
+                <th class="th w-[16%]">失败率</th>
+                <th class="th w-[13%]">主要问题</th>
+                <th class="th w-[14%]">最近失败</th>
+                <th class="th w-[18%] text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -724,23 +724,23 @@ onBeforeUnmount(() => {
               <h3 class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">受影响用例</h3>
               <span class="text-[9px] text-slate-500">Top {{ drawerCluster.samples.length }}</span>
             </div>
-            <table class="table-shell">
+            <table class="table-shell min-w-[560px]">
               <thead>
                 <tr>
-                  <th class="th">用例</th>
-                  <th class="th">任务</th>
-                  <th class="th">负责人</th>
-                  <th class="th">最近失败</th>
-                  <th class="th">状态</th>
+                  <th class="th w-[34%]">用例</th>
+                  <th class="th w-[24%]">任务</th>
+                  <th class="th w-[12%]">负责人</th>
+                  <th class="th w-[20%]">最近失败</th>
+                  <th class="th w-[10%]">状态</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="sample in drawerCluster.samples" :key="`${sample.case_id}-${sample.execution_id}`">
                   <td class="td">
                     <span class="font-mono text-[9px] text-slate-500">{{ sample.case_code || `#${sample.case_id}` }}</span>
-                    <span class="block max-w-[190px] truncate text-[10px] text-slate-700">{{ sample.case_name || '未命名用例' }}</span>
+                    <span class="block truncate text-[10px] text-slate-700">{{ sample.case_name || '未命名用例' }}</span>
                   </td>
-                  <td class="td text-[10px] text-slate-500"><span class="block max-w-[130px] truncate">{{ sample.task_name || '—' }}</span></td>
+                  <td class="td text-[10px] text-slate-500"><span class="block truncate">{{ sample.task_name || '—' }}</span></td>
                   <td class="td whitespace-nowrap text-[10px] text-slate-500">{{ sample.owner || '未分派' }}</td>
                   <td class="td whitespace-nowrap text-[10px] text-slate-500">{{ sample.last_failed_at ? formatDateTime(sample.last_failed_at) : '—' }}</td>
                   <td class="td whitespace-nowrap text-[9px]" :class="sample.stage === 'DONE' ? 'text-emerald-600' : sample.stage === 'PENDING_VERIFY' ? 'text-sky-600' : 'text-amber-600'">{{ sample.stage === 'DONE' ? '已关闭' : sample.stage === 'PENDING_VERIFY' ? '待复核' : sample.stage === 'IN_PROGRESS' ? '处理中' : '待分派' }}</td>

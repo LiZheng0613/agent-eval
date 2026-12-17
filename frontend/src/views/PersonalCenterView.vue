@@ -1332,15 +1332,15 @@ onMounted(async () => {
         </div>
 
         <div class="max-h-[62vh] overflow-auto">
-          <table class="table-shell min-w-[800px]">
+          <table class="table-shell min-w-[720px]">
             <thead class="sticky top-0 z-20 bg-white shadow-[0_1px_0_#e8e8ed]">
               <tr>
-                <th class="th sticky left-0 z-30 min-w-[220px] bg-white">消息类型</th>
-                <th class="th w-16 text-center">站内</th>
-                <th class="th w-20 text-center">实时</th>
-                <th v-for="channel in channelList" :key="channel.id" class="th min-w-[92px] text-center">{{ channel.name }}</th>
-                <th class="th w-52">作用域</th>
-                <th class="th w-28">条件阈值</th>
+                <th class="th sticky left-0 z-30 w-[28%] bg-white">消息类型</th>
+                <th class="th w-[7%] text-center">站内</th>
+                <th class="th w-[7%] text-center">实时</th>
+                <th v-for="channel in channelList" :key="channel.id" class="th text-center" :style="{ width: `${28 / Math.max(1, channelList.length)}%` }">{{ channel.name }}</th>
+                <th class="th w-[18%]">作用域</th>
+                <th class="th w-[12%]">条件阈值</th>
               </tr>
             </thead>
             <tbody>
@@ -1401,7 +1401,7 @@ onMounted(async () => {
                   <td class="td">
                     <div class="flex flex-col gap-1.5">
                       <select
-                        class="input !h-8 !w-44 !py-0 text-xs"
+                        class="input !h-8 w-full !py-0 text-xs"
                         :value="ensureCell(event.event_type).scope"
                         :aria-label="`${event.display_name} 作用域`"
                         @change="ensureCell(event.event_type).scope = ($event.target as HTMLSelectElement).value as NotificationScopeType"
@@ -1414,7 +1414,7 @@ onMounted(async () => {
                       </select>
                       <select
                         v-if="ensureCell(event.event_type).scope === 'DOMAIN'"
-                        class="input !h-8 !w-44 !py-0 text-xs"
+                        class="input !h-8 w-full !py-0 text-xs"
                         :value="ensureCell(event.event_type).domainId ?? ''"
                         :aria-label="`${event.display_name} 指定项目`"
                         @change="ensureCell(event.event_type).domainId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
@@ -1425,7 +1425,7 @@ onMounted(async () => {
                       </select>
                       <select
                         v-if="ensureCell(event.event_type).scope === 'PROJECT'"
-                        class="input !h-8 !w-44 !py-0 text-xs"
+                        class="input !h-8 w-full !py-0 text-xs"
                         :value="ensureCell(event.event_type).projectId ?? ''"
                         :aria-label="`${event.display_name} 指定团队`"
                         @change="ensureCell(event.event_type).projectId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
@@ -1439,7 +1439,7 @@ onMounted(async () => {
                   <td class="td">
                     <input
                       v-if="supportsThreshold(event)"
-                      class="input !h-8 !w-24 !py-1 text-xs"
+                      class="input !h-8 w-full !py-1 text-xs"
                       type="number"
                       min="0"
                       max="100"
@@ -1688,16 +1688,16 @@ onMounted(async () => {
       </header>
 
       <div v-if="deliveries.length" class="overflow-x-auto">
-        <table class="table-shell min-w-[820px]">
+        <table class="table-shell min-w-[720px]">
           <thead>
             <tr>
-              <th class="th">事件</th>
-              <th class="th w-[92px]">状态</th>
-              <th class="th w-[140px]">通道</th>
-              <th class="th w-[74px]">HTTP</th>
-              <th class="th w-[64px]">重试</th>
-              <th class="th">错误信息</th>
-              <th class="th w-[150px]">时间</th>
+              <th class="th w-[25%]">事件</th>
+              <th class="th w-[11%]">状态</th>
+              <th class="th w-[15%]">通道</th>
+              <th class="th w-[9%]">HTTP</th>
+              <th class="th w-[8%]">重试</th>
+              <th class="th w-[20%]">错误信息</th>
+              <th class="th w-[12%]">时间</th>
             </tr>
           </thead>
           <tbody>
@@ -1711,10 +1711,10 @@ onMounted(async () => {
                   {{ deliveryStatusLabel(item.status) }}
                 </span>
               </td>
-              <td class="td max-w-[140px] truncate text-xs text-slate-600" :title="channelName(item.channel_id)">{{ channelName(item.channel_id) }}</td>
+              <td class="td truncate text-xs text-slate-600" :title="channelName(item.channel_id)">{{ channelName(item.channel_id) }}</td>
               <td class="td font-mono text-xs" :class="httpTone(item.http_status)">{{ item.http_status ?? '—' }}</td>
               <td class="td text-xs tabular-nums text-slate-600">{{ item.attempts }}</td>
-              <td class="td max-w-xs truncate text-xs text-rose-500" :title="item.error_message ?? ''">{{ item.error_message ?? '—' }}</td>
+              <td class="td truncate text-xs text-rose-500" :title="item.error_message ?? ''">{{ item.error_message ?? '—' }}</td>
               <td class="td whitespace-nowrap text-xs tabular-nums text-slate-500">{{ formatDateTime(item.created_at) }}</td>
             </tr>
           </tbody>

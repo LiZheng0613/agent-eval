@@ -478,19 +478,19 @@ const canShowPreserveGolden = computed(
               <div v-if="!targetDiffRows.length" class="mt-2 text-xs text-slate-500">
                 与源资产一致，无字段差异。
               </div>
-              <table v-else class="mt-2 w-full text-xs">
+              <table v-else class="mt-2 w-full table-fixed text-xs">
                 <thead class="text-left text-slate-500">
                   <tr>
-                    <th class="py-1 font-medium">字段</th>
-                    <th class="py-1 font-medium">源</th>
-                    <th class="py-1 font-medium">目标现有</th>
+                    <th class="w-[24%] py-1 font-medium">字段</th>
+                    <th class="w-[38%] py-1 font-medium">源</th>
+                    <th class="w-[38%] py-1 font-medium">目标现有</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="row in targetDiffRows" :key="row.key" class="border-t border-line-soft">
-                    <td class="py-1 font-mono">{{ row.key }}</td>
-                    <td class="max-w-[220px] break-all py-1">{{ pretty(row.source) }}</td>
-                    <td class="max-w-[220px] break-all py-1">{{ pretty(row.target) }}</td>
+                    <td class="break-all py-1 font-mono">{{ row.key }}</td>
+                    <td class="break-all py-1">{{ pretty(row.source) }}</td>
+                    <td class="break-all py-1">{{ pretty(row.target) }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -677,24 +677,24 @@ const canShowPreserveGolden = computed(
                 与目标空间当前版本完全一致。
               </p>
               <div v-else class="max-h-64 overflow-auto rounded-xl border border-line bg-white">
-                <table class="w-full text-xs">
+                <table class="w-full table-fixed text-xs">
                   <thead class="bg-slate-50 text-left text-slate-500">
                     <tr>
-                      <th class="px-2.5 py-1.5 font-medium">字段</th>
-                      <th class="px-2.5 py-1.5 font-medium">目标当前值</th>
-                      <th class="px-2.5 py-1.5 font-medium">本次流转新值</th>
+                      <th class="w-[24%] px-2.5 py-1.5 font-medium">字段</th>
+                      <th class="w-[38%] px-2.5 py-1.5 font-medium">目标当前值</th>
+                      <th class="w-[38%] px-2.5 py-1.5 font-medium">本次流转新值</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr v-for="change in caseDiffs" :key="change.path" class="border-t border-line-soft">
                       <td class="px-2.5 py-1.5 align-top">
                         <div class="font-medium text-slate-700">{{ change.label }}</div>
-                        <div class="font-mono text-[10px] text-slate-400">{{ change.path }}</div>
+                        <div class="break-all font-mono text-[10px] text-slate-400">{{ change.path }}</div>
                       </td>
-                      <td class="max-w-[200px] whitespace-pre-wrap break-all px-2.5 py-1.5 text-rose-700">
+                      <td class="whitespace-pre-wrap break-all px-2.5 py-1.5 text-rose-700">
                         {{ pretty(change.old) }}
                       </td>
-                      <td class="max-w-[200px] whitespace-pre-wrap break-all px-2.5 py-1.5 text-emerald-700">
+                      <td class="whitespace-pre-wrap break-all px-2.5 py-1.5 text-emerald-700">
                         {{ pretty(change.new) }}
                       </td>
                     </tr>

@@ -66,7 +66,7 @@ function logout(): void {
   <AppShell v-if="useWorkbenchShell" />
   <div v-else class="flex min-h-screen flex-col bg-canvas">
     <header class="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur">
-      <div class="mx-auto flex h-14 w-full max-w-[1460px] items-center gap-4 px-6 max-md:px-4">
+      <div class="flex h-14 w-full items-center gap-4 px-6 max-md:px-4">
         <div class="flex items-center gap-2.5">
           <AgentEvalMark :size="32" class="shrink-0" />
           <div class="leading-tight">
@@ -116,14 +116,14 @@ function logout(): void {
     </header>
     <div
       v-if="auth.mustChangePassword"
-      class="mx-auto mt-3 flex w-full max-w-[1460px] flex-wrap items-center justify-between gap-2 px-6 max-md:px-4"
+      class="mt-3 flex w-full flex-wrap items-center justify-between gap-2 px-6 max-md:px-4"
     >
       <div class="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
         <span>当前账号正在使用初始或重置临时密码，请尽快修改密码以保障账号安全。</span>
         <RouterLink to="/me?tab=security" class="btn-primary btn-xs">立即修改密码</RouterLink>
       </div>
     </div>
-    <main class="mx-auto w-full max-w-[1460px] flex-1 px-6 py-6 max-md:px-4">
+    <main class="w-full min-w-0 flex-1 px-6 py-6 max-md:px-4">
       <RouterView />
     </main>
     <MyMcpTokensModal :open="tokensOpen" @close="tokensOpen = false" />

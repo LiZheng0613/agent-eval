@@ -144,13 +144,13 @@ watch(
           </span>
           <span class="text-[11px] text-slate-500">字段级快照对比</span>
         </div>
-        <table v-if="diff.changes.length" class="table-shell">
+        <table v-if="diff.changes.length" class="table-shell min-w-[520px]">
           <thead>
             <tr>
-              <th class="th">字段</th>
-              <th class="th">变更类型</th>
-              <th class="th">旧值</th>
-              <th class="th">新值</th>
+              <th class="th w-[22%]">字段</th>
+              <th class="th w-[12%]">变更类型</th>
+              <th class="th w-[33%]">旧值</th>
+              <th class="th w-[33%]">新值</th>
             </tr>
           </thead>
           <tbody>
@@ -171,8 +171,8 @@ watch(
                   {{ change.change_type === 'added' ? '新增' : change.change_type === 'removed' ? '删除' : '修改' }}
                 </span>
               </td>
-              <td class="td max-w-[240px] break-all text-xs text-slate-500">{{ display(change.old) }}</td>
-              <td class="td max-w-[240px] break-all text-xs text-slate-800">{{ display(change.new) }}</td>
+              <td class="td break-all text-xs text-slate-500">{{ display(change.old) }}</td>
+              <td class="td break-all text-xs text-slate-800">{{ display(change.new) }}</td>
             </tr>
           </tbody>
         </table>

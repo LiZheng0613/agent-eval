@@ -718,12 +718,12 @@ onMounted(load)
         </div>
 
         <div class="overflow-x-auto">
-          <table class="table-shell">
-            <thead>
-              <tr>
-                <th class="th">成员</th>
-                <th class="th w-[170px]">团队角色</th>
-                <th class="th w-[88px] text-right">操作</th>
+        <table class="table-shell min-w-[520px]">
+          <thead>
+            <tr>
+              <th class="th w-[50%]">成员</th>
+                <th class="th w-[32%]">团队角色</th>
+                <th class="th w-[18%] text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -855,14 +855,14 @@ onMounted(load)
       </header>
 
       <div class="overflow-x-auto">
-        <table class="table-shell">
+        <table class="table-shell min-w-[720px]">
           <thead>
             <tr>
-              <th class="th">申请人</th>
-              <th class="th">申请内容</th>
-              <th class="th w-[180px]">审批角色</th>
-              <th class="th w-[100px]">状态</th>
-              <th class="th w-[120px] text-right">操作</th>
+              <th class="th w-[20%]">申请人</th>
+              <th class="th w-[32%]">申请内容</th>
+              <th class="th w-[20%]">审批角色</th>
+              <th class="th w-[12%]">状态</th>
+              <th class="th w-[16%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -959,15 +959,15 @@ onMounted(load)
       </div>
 
       <div class="mt-4 overflow-x-auto">
-        <table class="table-shell">
+        <table class="table-shell min-w-[720px]">
           <thead>
             <tr>
-              <th class="th">邀请码</th>
-              <th class="th w-[130px]">角色</th>
-              <th class="th w-[165px]">使用情况</th>
-              <th class="th w-[170px]">有效期至</th>
-              <th class="th w-[92px]">状态</th>
-              <th class="th w-[80px] text-right">操作</th>
+              <th class="th w-[24%]">邀请码</th>
+              <th class="th w-[14%]">角色</th>
+              <th class="th w-[20%]">使用情况</th>
+              <th class="th w-[22%]">有效期至</th>
+              <th class="th w-[10%]">状态</th>
+              <th class="th w-[10%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -1135,15 +1135,15 @@ onMounted(load)
       </div>
 
       <div class="overflow-x-auto">
-        <table class="table-shell">
+        <table class="table-shell min-w-[720px]">
           <thead>
             <tr>
-              <th class="th">令牌</th>
-              <th class="th w-[110px]">权限</th>
-              <th class="th w-[165px]">最近使用</th>
-              <th class="th w-[165px]">有效期至</th>
-              <th class="th w-[92px]">状态</th>
-              <th class="th w-[80px] text-right">操作</th>
+              <th class="th w-[24%]">令牌</th>
+              <th class="th w-[10%]">权限</th>
+              <th class="th w-[22%]">最近使用</th>
+              <th class="th w-[22%]">有效期至</th>
+              <th class="th w-[10%]">状态</th>
+              <th class="th w-[12%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>

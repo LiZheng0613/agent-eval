@@ -714,7 +714,7 @@ onMounted(() => {
       </template>
     </PageHeader>
 
-    <div class="grid gap-5 lg:grid-cols-[320px_minmax(0,1fr)]">
+    <div class="grid gap-5 lg:grid-cols-[clamp(260px,26vw,340px)_minmax(0,1fr)]">
       <section class="card flex max-h-[720px] flex-col overflow-hidden">
         <div class="space-y-2 border-b border-slate-200 p-3">
           <input v-model="keyword" class="input !py-1.5 text-xs" placeholder="搜索编码 / 名称（分号分隔多词）" @keyup.enter="loadTemplates" />
@@ -936,10 +936,10 @@ onMounted(() => {
           <table class="table-shell">
             <thead>
               <tr>
-                <th class="th">模板</th>
-                <th class="th w-32">来源阶段</th>
-                <th class="th w-24">版本</th>
-                <th class="th w-32">操作</th>
+                <th class="th w-[46%]">模板</th>
+                <th class="th w-[18%]">来源阶段</th>
+                <th class="th w-[10%]">版本</th>
+                <th class="th w-[26%]">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -1041,9 +1041,9 @@ onMounted(() => {
           <table class="table-shell">
             <thead>
               <tr>
-                <th class="th">用例</th>
-                <th class="th">引用方式</th>
-                <th class="th">锁定版本</th>
+                <th class="th w-[56%]">用例</th>
+                <th class="th w-[22%]">引用方式</th>
+                <th class="th w-[22%]">锁定版本</th>
               </tr>
             </thead>
             <tbody>

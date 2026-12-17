@@ -1160,8 +1160,13 @@ function summaryClass(): string {
 .hidden-table {
   width: 100%;
   border-collapse: collapse;
+  table-layout: fixed;
   margin-top: 4px;
 }
+.hidden-table th:nth-child(1) { width: 18%; }
+.hidden-table th:nth-child(2) { width: 34%; }
+.hidden-table th:nth-child(3) { width: 28%; }
+.hidden-table th:nth-child(4) { width: 20%; }
 .hidden-table th {
   text-align: left;
   padding: 0 0 3px;
@@ -1177,6 +1182,7 @@ function summaryClass(): string {
   font-size: 10.5px;
   color: #334155;
   vertical-align: top;
+  overflow-wrap: anywhere;
 }
 .release {
   display: inline-flex;

@@ -292,7 +292,7 @@ watch(
     width="xl"
     @update:model-value="emit('update:modelValue', $event)"
   >
-    <div class="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
+    <div class="grid gap-5 lg:grid-cols-[minmax(0,1fr)_clamp(260px,30%,340px)]">
       <div class="space-y-4">
         <div class="grid gap-3 sm:grid-cols-2">
           <div>
@@ -397,7 +397,7 @@ watch(
         </label>
       </div>
 
-      <div class="flex min-h-0 flex-col rounded-xl border border-slate-200 bg-slate-50/80">
+      <div class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-slate-50/80">
         <div class="space-y-2 border-b border-slate-200 p-3">
           <div class="flex items-center justify-between">
             <span class="text-xs font-medium text-slate-700">执行范围</span>
@@ -455,35 +455,37 @@ watch(
             </div>
           </template>
         </div>
-        <div
-          class="max-h-[320px] flex-1 overflow-y-auto p-2"
-          :class="form.case_scope === 'ALL_ACTIVE' ? 'pointer-events-none opacity-40' : ''"
-        >
-          <div v-if="loadingOptions" class="px-3 py-6 text-center text-xs text-slate-500">
-            正在加载用例…
-          </div>
-          <label
-            v-for="item in filteredCases"
-            :key="item.id"
-            class="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-2 transition hover:bg-slate-100"
+        <div class="relative min-h-0 lg:flex-1">
+          <div
+            class="max-h-[320px] overflow-y-auto p-2 lg:absolute lg:inset-0 lg:max-h-none"
+            :class="form.case_scope === 'ALL_ACTIVE' ? 'pointer-events-none opacity-40' : ''"
           >
-            <input
-              type="checkbox"
-              class="mt-0.5 h-4 w-4 rounded-sm border-slate-300 bg-white"
-              :checked="selectedCaseIdSet.has(item.id)"
-              :disabled="item.status !== 'ACTIVE'"
-              :title="item.status === 'ACTIVE' ? '选择该用例' : '仅启用用例可批量执行'"
-              @change="toggleCase(item)"
-            />
-            <span class="min-w-0">
-              <span class="block truncate font-mono text-[11px] text-slate-700">{{ item.code }}</span>
-              <span class="block truncate text-[11px] text-slate-600">{{ item.name }}</span>
-              <span class="mt-0.5 inline-flex items-center gap-1 text-[10px] text-slate-500">
-                {{ caseTypeLabel(item.case_type) }} · v{{ item.current_version }}
+            <div v-if="loadingOptions" class="px-3 py-6 text-center text-xs text-slate-500">
+              正在加载用例…
+            </div>
+            <label
+              v-for="item in filteredCases"
+              :key="item.id"
+              class="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-2 transition hover:bg-slate-100"
+            >
+              <input
+                type="checkbox"
+                class="mt-0.5 h-4 w-4 rounded-sm border-slate-300 bg-white"
+                :checked="selectedCaseIdSet.has(item.id)"
+                :disabled="item.status !== 'ACTIVE'"
+                :title="item.status === 'ACTIVE' ? '选择该用例' : '仅启用用例可批量执行'"
+                @change="toggleCase(item)"
+              />
+              <span class="min-w-0">
+                <span class="block truncate font-mono text-[11px] text-slate-700">{{ item.code }}</span>
+                <span class="block truncate text-[11px] text-slate-600">{{ item.name }}</span>
+                <span class="mt-0.5 inline-flex items-center gap-1 text-[10px] text-slate-500">
+                  {{ caseTypeLabel(item.case_type) }} · v{{ item.current_version }}
+                </span>
               </span>
-            </span>
-          </label>
-          <EmptyState v-if="!loadingOptions && filteredCases.length === 0" compact title="没有匹配的用例" />
+            </label>
+            <EmptyState v-if="!loadingOptions && filteredCases.length === 0" compact title="没有匹配的用例" />
+          </div>
         </div>
       </div>
     </div>

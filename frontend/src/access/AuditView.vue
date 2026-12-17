@@ -250,15 +250,15 @@ onMounted(() => {
     </div>
 
     <div class="overflow-x-auto">
-      <table class="table-shell min-w-[780px]">
+      <table class="table-shell min-w-[840px]">
         <thead>
           <tr>
-            <th class="th w-36">时间</th>
-            <th class="th w-40">操作人</th>
-            <th class="th w-48">动作</th>
-            <th class="th">对象</th>
-            <th class="th w-20">结果</th>
-            <th class="th w-32 max-lg:hidden">IP</th>
+            <th class="th w-[16%]">时间</th>
+            <th class="th w-[17%]">操作人</th>
+            <th class="th w-[17%]">动作</th>
+            <th class="th w-[30%]">对象</th>
+            <th class="th w-[10%]">结果</th>
+            <th class="th w-[10%] max-lg:hidden">IP</th>
           </tr>
         </thead>
         <tbody>
@@ -277,7 +277,7 @@ onMounted(() => {
                   </span>
                 </div>
               </td>
-              <td class="td max-w-[200px] overflow-hidden">
+              <td class="td overflow-hidden">
                 <span
                   class="inline-flex max-w-full truncate rounded-md px-2 py-0.5 text-[11px] font-semibold"
                   :title="log.action"
@@ -291,7 +291,7 @@ onMounted(() => {
                   {{ actionLabel(log.action) }}
                 </span>
               </td>
-              <td class="td max-w-[320px] truncate text-xs text-slate-600" :title="`${log.resource}${log.resource_id ? ` #${log.resource_id}` : ''} ${log.path || ''}`">
+              <td class="td truncate text-xs text-slate-600" :title="`${log.resource}${log.resource_id ? ` #${log.resource_id}` : ''} ${log.path || ''}`">
                 {{ log.resource }}<span v-if="log.resource_id" class="font-mono text-slate-400"> #{{ log.resource_id }}</span>
                 <span v-if="log.path" class="ml-1.5 text-[11px] text-slate-400">{{ log.path }}</span>
               </td>

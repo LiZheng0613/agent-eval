@@ -239,14 +239,14 @@ defineExpose({ reload: load })
       </header>
 
       <div class="overflow-x-auto">
-        <table class="table-shell min-w-[760px]">
+        <table class="table-shell min-w-[720px]">
           <thead>
             <tr>
-              <th class="th">审批单</th>
-              <th class="th">申请人</th>
-              <th class="th">状态</th>
-              <th class="th">提交时间</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[34%]">审批单</th>
+              <th class="th w-[16%]">申请人</th>
+              <th class="th w-[18%]">状态</th>
+              <th class="th w-[18%]">提交时间</th>
+              <th class="th w-[14%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -263,10 +263,10 @@ defineExpose({ reload: load })
                     {{ approvalScopeLabel(row.target_scope) }}
                   </span>
                 </div>
-                <p class="mt-1 max-w-[340px] truncate text-sm font-medium text-slate-800">
+                <p class="mt-1 truncate text-sm font-medium text-slate-800">
                   {{ row.title }}
                 </p>
-                <p class="mt-0.5 max-w-[340px] truncate font-mono text-[10.5px] text-slate-500">
+                <p class="mt-0.5 truncate font-mono text-[10.5px] text-slate-500">
                   {{ row.resource_code || '—' }}
                 </p>
               </td>
@@ -280,7 +280,7 @@ defineExpose({ reload: load })
                 <ApprovalStatusPill :status="row.status" size="sm" />
                 <p
                   v-if="row.last_error"
-                  class="mt-1 max-w-[180px] truncate text-[10px] text-rose-600"
+                  class="mt-1 truncate text-[10px] text-rose-600"
                   :title="row.last_error"
                 >
                   {{ row.last_error }}

@@ -1234,10 +1234,10 @@ onBeforeUnmount(clearFilterTimer)
           </div>
         </div>
         <div class="mt-2 overflow-x-auto">
-          <table class="table-shell">
+          <table class="table-shell min-w-[960px]">
           <thead>
             <tr>
-              <th v-if="selectionAvailable" class="th w-8">
+              <th v-if="selectionAvailable" class="th w-[5%]">
                 <input
                   type="checkbox"
                   class="h-3.5 w-3.5 rounded-sm border-slate-300 text-indigo-600 focus:ring-indigo-500"
@@ -1248,12 +1248,12 @@ onBeforeUnmount(clearFilterTimer)
                   @change="togglePageSelection"
                 />
               </th>
-              <th class="th">执行号</th>
-              <th class="th">用例</th>
-              <th class="th">责任人</th>
-              <th class="th">分析</th>
-              <th class="th">状态</th>
-              <th class="th">
+              <th class="th w-[7%]">执行号</th>
+              <th class="th w-[17%]">用例</th>
+              <th class="th w-[8%]">责任人</th>
+              <th class="th w-[7%]">分析</th>
+              <th class="th w-[11%]">状态</th>
+              <th class="th w-[9%]">
                 <button
                   class="inline-flex items-center gap-1 transition"
                   :class="
@@ -1270,9 +1270,9 @@ onBeforeUnmount(clearFilterTimer)
                   </span>
                 </button>
               </th>
-              <th class="th">轮次</th>
-              <th class="th">尝试</th>
-              <th class="th">
+              <th class="th w-[5%]">轮次</th>
+              <th class="th w-[5%]">尝试</th>
+              <th class="th w-[7%]">
                 <button
                   class="inline-flex items-center gap-1 transition"
                   :class="
@@ -1295,8 +1295,8 @@ onBeforeUnmount(clearFilterTimer)
                   </span>
                 </button>
               </th>
-              <th class="th">开始时间</th>
-              <th class="th text-right">操作</th>
+              <th class="th w-[11%]">开始时间</th>
+              <th class="th w-[8%] text-right">操作</th>
             </tr>
           </thead>
           <TransitionGroup tag="tbody" name="exec-list">
@@ -1325,16 +1325,16 @@ onBeforeUnmount(clearFilterTimer)
                 <button
                   v-if="item.case_id !== null && item.case_id !== undefined"
                   type="button"
-                  class="max-w-[240px] truncate font-mono text-xs text-slate-800 underline decoration-dotted underline-offset-2 transition hover:text-indigo-600"
+                  class="block w-full truncate text-left font-mono text-xs text-slate-800 underline decoration-dotted underline-offset-2 transition hover:text-indigo-600"
                   :title="`查看用例详情：${item.case_code || `用例 #${item.case_id}`}`"
                   @click.stop="emit('open-case', item.case_id)"
                 >
                   {{ item.case_code || `用例 #${item.case_id}` }}
                 </button>
-                <p v-else class="max-w-[240px] truncate font-mono text-xs text-slate-800">
+                <p v-else class="truncate font-mono text-xs text-slate-800">
                   {{ item.case_code || '—' }}
                 </p>
-                <p class="mt-0.5 flex max-w-[240px] items-center gap-1 truncate text-[11px] text-slate-500">
+                <p class="mt-0.5 flex min-w-0 items-center gap-1 truncate text-[11px] text-slate-500">
                   <span class="truncate">{{ item.case_name || '—' }} · v{{ item.case_version }}</span>
                   <span
                     v-if="item.manual_issue_type || item.manual_root_cause || item.marked_at"
@@ -1346,7 +1346,7 @@ onBeforeUnmount(clearFilterTimer)
                   <span v-if="item.attempt_no > 1" class="flex-none text-amber-700">· 第 <SwapText :text="item.attempt_no" /> 次尝试</span>
                 </p>
               </td>
-              <td class="td max-w-[120px] text-xs">
+              <td class="td text-xs">
                 <span v-if="item.owner" class="block truncate text-slate-700" :title="item.owner">
                   {{ item.owner }}
                 </span>

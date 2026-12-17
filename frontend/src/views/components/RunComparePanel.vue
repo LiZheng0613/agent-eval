@@ -214,12 +214,12 @@ watch([runA, runB], () => {
         <div>
           <h3 class="panel-title mb-2">关键差异（{{ result.diffs.length }}）</h3>
           <div class="overflow-x-auto rounded-xl border border-slate-200">
-            <table v-if="result.diffs.length" class="table-shell">
+            <table v-if="result.diffs.length" class="table-shell min-w-[520px]">
               <thead>
                 <tr>
-                  <th class="th">字段</th>
-                  <th class="th">基线 A</th>
-                  <th class="th">对比 B</th>
+                  <th class="th w-[22%]">字段</th>
+                  <th class="th w-[39%]">基线 A</th>
+                  <th class="th w-[39%]">对比 B</th>
                 </tr>
               </thead>
               <tbody>
@@ -228,10 +228,10 @@ watch([runA, runB], () => {
                     <p class="text-slate-800">{{ change.label }}</p>
                     <p class="font-mono text-[10px] text-slate-500">{{ change.path }}</p>
                   </td>
-                  <td class="td max-w-[260px] break-all text-xs text-slate-500">
+                  <td class="td break-all text-xs text-slate-500">
                     {{ formatChangeValue(change.old) }}
                   </td>
-                  <td class="td max-w-[260px] break-all text-xs text-emerald-700">
+                  <td class="td break-all text-xs text-emerald-700">
                     {{ formatChangeValue(change.new) }}
                   </td>
                 </tr>
