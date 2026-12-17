@@ -17,7 +17,7 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 
 ## 1. 准备工作：签发用户绑定 MCP 令牌
 
-平台统一使用 **MCP Streamable HTTP**（`POST /mcp`）暴露 **42 Tools / 11 Resources / 6 Prompts**。生产环境强制使用绑定真实账号的个人访问令牌，所有操作均以签发者身份记录实时 RBAC 与审计日志。
+平台统一使用 **MCP Streamable HTTP**（`POST /mcp`）暴露 **42 Tools / 12 Resources / 6 Prompts**。生产环境强制使用绑定真实账号的个人访问令牌，所有操作均以签发者身份记录实时 RBAC 与审计日志。
 
 ### 1.1 在界面签发令牌
 
@@ -110,8 +110,8 @@ get_my_context()
 返回结果包含当前用户基本信息、`token_scope`、`scopes` 以及可切换的项目列表 `projects`（每项含 `id`、`code`、`name`、`stage`、`domain_id`、`domain_code`、`role`）。后续调用业务工具时：
 
 - **使用 `PROJECT` 令牌（推荐）**：复制出的 `mcpServers` JSON 已自带 `X-Project-Id`，所有工具调用固定在该项目内执行；传入其他项目的 `project_id` / `project_code` 会触发 `MCP_PROJECT_LOCKED`。
-- **使用 `USER` 令牌**：必须显式指定项目，二选一——① 在连接头配置 `X-Project-Id` / `X-Project-Code`（须在令牌白名单内），之后与 `PROJECT` 令牌一样锁定该项目；② 不配置连接头，每次调用项目级工具时传入白名单内的 `project_id=<id>` 或 `project_code="<code>"`，不传会返回 `400 MCP_PROJECT_REQUIRED`（不会回退到默认项目）。
-- **使用 `GLOBAL` 令牌**：可通过参数 `project_id` / `project_code` 指定目标项目；连接头未绑定项目时必须显式指定，否则项目级工具返回 `400 MCP_PROJECT_REQUIRED`（不会回退默认项目）。可先调用 `get_my_context` 获取可访问项目清单。
+- **使用 `USER` 令牌**：必须显式指定项目，二选一——① 在连接头配置 `X-Project-Id` / `X-Project-Code`（须在令牌白名单内），之后与 `PROJECT` 令牌一样锁定该项目；② 不配置连接头，每次调用项目级工具时传入白名单内的 `project_id=<id>` 或 `project_code="<code>"`，不传会返回 `400 MCP_PROJECT_REQUIRED`（不会回退到默认项目）。项目级 Resources（如 `agent-eval://environments`、`agent-eval://cases/{id}`）没有工具参数，必须通过连接头 `X-Project-Id` / `X-Project-Code` 绑定项目，否则同样返回 `MCP_PROJECT_REQUIRED`。
+- **使用 `GLOBAL` 令牌**：可通过参数 `project_id` / `project_code` 指定目标项目；连接头未绑定项目时必须显式指定，否则项目级工具返回 `400 MCP_PROJECT_REQUIRED`（不会回退默认项目）。项目级 Resources 同样需要先在连接头配置 `X-Project-Id` / `X-Project-Code` 绑定项目（`agent-eval://me/*` 用户级自服务资源不受限）。可先调用 `get_my_context` 获取可访问项目清单。
 
 每次工具返回都会带 `project`（`id` / `code` / `name`），表示本次调用实际生效的项目；二次确认结果的文案以 `[项目: 名称 (code)]` 开头，请在确认前核对目标项目。
 
@@ -249,17 +249,24 @@ get_my_context()
 如果希望外部 Agent / 小助手在无公网回调地址的前提下 **秒级收通知**，可使用同一枚具有 `notification:read` scope 的 `ae_pat_*` 建立 WebSocket 长连接：
 
 1. **连接地址与鉴权**：
-   - `wss://<你的平台地址>/api/v1/ws/notifications?since_id=<上次收到的最大delivery_id>`
+   - `wss://<你的平台地址>/api/v1/ws/notifications?since_id=<上次收到的最大 inbox_delivery_id>`
    - 请求头携带：`Authorization: Bearer ae_pat_...`
    - PAT（`ae_pat_*` / `ae_adm_*`）不支持调用 `POST /auth/ws-ticket`（返回 `403 PAT_WS_TICKET_UNSUPPORTED`）；ws-ticket 仅用于浏览器 JWT 会话，外部 Agent 直接使用 Authorization 头连接。
-2. **建连初始帧**：连接成功后先收到一条就绪帧，随后按 `since_id` 自动补推最多 200 条未读站内消息：
+2. **建连初始帧**：连接成功后先收到一条就绪帧，随后按 `since_id`（统一使用 `inbox_delivery_id` 游标）补推 `id > since_id` 的**最新 200 条**未读站内消息（按 `inbox_delivery_id` 升序下发）：
    ```json
    {
      "type": "ready",
-     "data": { "user_id": 7, "unread_count": 3, "since_id": 1085 }
+     "data": {
+       "user_id": 7,
+       "unread_count": 3,
+       "since_id": 1085,
+       "replay_truncated": false,
+       "missed_count": 0
+     }
    }
    ```
-3. **事件推送帧（`notification.created`）**：消息体内包含 `agent_hint`（含 `project_id`、`project_code`、`resource_type`、`resource_id`、`suggested_tools`、`suggested_prompt`），Agent 可据此调用对应 MCP 工具排查。后续工具调用只能落在令牌可访问的项目内：使用带 `X-Project-Id` 的单项目配置时固定在该项目；使用多项目令牌且未绑定连接时，需显式传入白名单内的 `project_id`。
+   若未读超过 200 条，`ready` 中 `replay_truncated=true` 并额外下发一条 `{"type": "replay_truncated", "data": {"replay_truncated": true, "missed_count": 123, "since_id": 1085, "unread_count": 323}}`；客户端收到后应调用 REST `GET /notifications` 刷新收件箱与未读数（避免漏掉更早未读）。
+3. **事件推送帧（`notification.created`）**：消息体内包含 `agent_hint`（含 `project_id`、`project_code`、`resource_type`、`resource_id`、`suggested_tools`、`suggested_prompt`）与 `inbox_delivery_id`（游标优先使用它，缺失时回退 `delivery_id`）。Agent 可据此调用对应 MCP 工具排查。后续工具调用只能落在令牌可访问的项目内：使用带 `X-Project-Id` 的单项目配置时固定在该项目；使用多项目令牌且未绑定连接时，需显式传入白名单内的 `project_id`。
 4. **心跳与上行回执**：
    - 服务端在 20 秒无事件时发送 `{"type": "ping", "timestamp": "..."}`；客户端可发送 `{"type": "ping"}` 获取 `pong`。
    - 客户端处理完成后发送 `{"type": "ack", "delivery_id": 1088}` 即可标记已读，服务端会向该用户所有在线连接同步广播 `notification.read` 帧更新未读数。
@@ -303,6 +310,6 @@ get_my_context()
 | `403 MCP_TOOL_FORBIDDEN` | 调用了 `tools/list` 中不可见（令牌无对应写权限）的工具 | 按 §1.2 为令牌补充对应 scope，或改用 `tools/list` 返回的工具 |
 | `CONFIRM_REQUIRED`（`status_code=428`） | 高危动作缺少有效 `confirm_token`（未确认、已过期、参数或目标项目发生变化，或由另一枚令牌签发） | 先不带 `confirm_token` 调用获取新的预览与 `confirm_token`，核对文案中的目标项目后在 120 秒内携带相同参数重新调用 |
 | `MCP_PROJECT_LOCKED` | 连接已绑定项目（`PROJECT` 令牌，或带 `X-Project-Id` 的 `USER` 令牌）却尝试通过请求头或参数切换到其他项目；或目标项目不在 `USER` 令牌白名单内 | 移除冲突的项目参数，使其与连接绑定项目 / 令牌白名单保持一致；确需操作其他项目请另行签发对应项目的令牌 |
-| `400 MCP_PROJECT_REQUIRED` | `USER` / `GLOBAL` 令牌的连接未绑定项目，调用项目级工具时也没有传入 `project_id` / `project_code`（不会回退默认项目） | 在工具参数中传入目标项目（`USER` 须在白名单内），或在连接头配置 `X-Project-Id` / `X-Project-Code`；可先调用 `get_my_context` 获取项目清单 |
+| `400 MCP_PROJECT_REQUIRED` | `USER` / `GLOBAL` 令牌的连接未绑定项目，调用项目级工具（或项目级 MCP Resource）时没有传入 `project_id` / `project_code` 且连接头未绑定（不会回退默认项目） | 在工具参数中传入目标项目（`USER` 须在白名单内），或在连接头配置 `X-Project-Id` / `X-Project-Code`（项目级 Resources 必须使用连接头）；可先调用 `get_my_context` 获取项目清单 |
 | `422`（保存矩阵时） | `rows` 引用了不存在或不属于本人的 `channel_id`、`domain_id`、`project_id` | 先用 `list_channels` / `get_my_context` 核对真实 ID 后重试 |
 | `WS close 4401 / 4403` | PAT 吊销或缺少 `notification:read` | 检查 PAT 有效期与 scope，勿对 `4401`/`4403` 死循环重试 |

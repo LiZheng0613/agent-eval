@@ -2580,39 +2580,40 @@ async def restore_case(
 async def list_revisions(
     case_id: int,
     include_snapshot: bool = False,
+    limit: int | None = Query(
+        default=None, ge=1, le=200, description="仅返回最近 N 条修改记录"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> list[RevisionOut]:
     await _ensure_case_exists(db, case_id)
     # 默认不取 snapshot（完整用例配置快照，随编辑次数线性增大的 JSON 列），
     # 只查 RevisionOut 的标量列；显式请求快照时才整行加载。
     if not include_snapshot:
-        rows = (
-            await db.execute(
-                select(
-                    TestCaseRevision.id,
-                    TestCaseRevision.case_id,
-                    TestCaseRevision.version,
-                    TestCaseRevision.change_type,
-                    TestCaseRevision.operator,
-                    TestCaseRevision.summary,
-                    TestCaseRevision.created_at,
-                )
-                .where(TestCaseRevision.case_id == case_id)
-                .order_by(TestCaseRevision.version.desc())
+        stmt = (
+            select(
+                TestCaseRevision.id,
+                TestCaseRevision.case_id,
+                TestCaseRevision.version,
+                TestCaseRevision.change_type,
+                TestCaseRevision.operator,
+                TestCaseRevision.summary,
+                TestCaseRevision.created_at,
             )
-        ).all()
-        return [RevisionOut(**row._mapping) for row in rows]
-    rows = (
-        (
-            await db.execute(
-                select(TestCaseRevision)
-                .where(TestCaseRevision.case_id == case_id)
-                .order_by(TestCaseRevision.version.desc())
-            )
+            .where(TestCaseRevision.case_id == case_id)
+            .order_by(TestCaseRevision.version.desc())
         )
-        .scalars()
-        .all()
+        if limit is not None:
+            stmt = stmt.limit(int(limit))
+        rows = (await db.execute(stmt)).all()
+        return [RevisionOut(**row._mapping) for row in rows]
+    stmt = (
+        select(TestCaseRevision)
+        .where(TestCaseRevision.case_id == case_id)
+        .order_by(TestCaseRevision.version.desc())
     )
+    if limit is not None:
+        stmt = stmt.limit(int(limit))
+    rows = (await db.execute(stmt)).scalars().all()
     items: list[RevisionOut] = []
     for row in rows:
         item = RevisionOut.model_validate(row)

@@ -82,11 +82,11 @@ def page_params(
     return safe_page, safe_size
 
 
-#: D6-05：删除 / 覆盖类动作自带独立的两阶段确认（ensure_confirmed），且响应不含密钥；
-#: 若再叠加 unmask 指纹，同一个 ``confirm_token`` 需同时匹配两种指纹且首个校验会无条件消费
-#: token，导致删除永远无法执行。这类动作忽略 ``mask_secrets=False``。
+#: D6-05：仅豁免自身即覆盖 / 销毁上下文且响应绝不回显密钥的动作（delete /
+#: publish_to_domain / create_version），避免与 unmask 指纹叠加消费同一 token。
+#: R2-A38：replace_variables 响应可返回 value_plain 明文，不再豁免。
 UNMASK_EXEMPT_ACTIONS: frozenset[str] = frozenset(
-    {"delete", "publish_to_domain", "replace_variables", "create_version"}
+    {"delete", "publish_to_domain", "create_version"}
 )
 
 
@@ -101,6 +101,7 @@ async def unmask_confirmation(
     confirm_token: str | None,
     target: dict[str, Any],
     subject: str,
+    extra_params: dict[str, Any] | None = None,
 ) -> McpToolResult | None:
     """MCP-08：调用方传入 ``mask_secrets=False`` 时强制两阶段确认。
 
@@ -115,10 +116,13 @@ async def unmask_confirmation(
             "warning": "确认后返回的密钥 / 凭据为明文，将直接进入外部模型上下文",
         }
 
+    params: dict[str, Any] = {"target": target, "mask_secrets": False}
+    if extra_params:
+        params.update(extra_params)
     return await ensure_confirmed(
         tool_name=tool_name,
         action="unmask_secrets",
-        params={"target": target, "mask_secrets": False},
+        params=params,
         confirm_token=confirm_token,
         preview_factory=_preview,
         summary=f"关闭敏感信息掩码：{subject}的密钥 / 凭据将以明文返回给外部模型",
@@ -278,7 +282,7 @@ async def _resolve_project_id_by_code(project_code: str) -> int | None:
 
 
 _GLOBAL_ONLY_TOOLS = frozenset(
-    {"manage_access_and_audit", "manage_maintenance", "manage_ops_workers"}
+    {"manage_access_and_audit", "manage_ops_workers"}
 )
 
 #: 写 / 破坏性工具 → 所需写作用域（未申请则从 tools/list 动态隐藏）。
@@ -313,7 +317,8 @@ _WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
     "import_or_export_cases": ("case:import", "case:export"),
     # 标注接口允许 execution:annotate 或 execution:retry（R1-A38 口径与后端 require_any 对齐）
     "annotate_execution": ("execution:annotate", "execution:retry"),
-    "refresh_execution_telemetry": "execution:retry",
+    # R2-A34：后端 require_any(execution:retry, execution:annotate)
+    "refresh_execution_telemetry": ("execution:retry", "execution:annotate"),
     "manage_environment": "environment:write",
     "manage_environment_variables_and_debug": "environment:write",
     # test action 需要 model:test，其余写动作需要 model:write
@@ -335,10 +340,13 @@ _WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
         "ops:platform:read",
     ),
     # 用户写/重置密码、角色写/分配与审计日志读取的并集
+    # R2-A35：用户/角色只读查询 scope 同样纳入可见性并集
     "manage_access_and_audit": (
         "audit:read",
+        "user:read",
         "user:write",
         "user:reset_password",
+        "role:read",
         "role:write",
         "role:assign",
     ),
@@ -406,6 +414,7 @@ _RESOURCE_REQUIREMENTS: dict[str, str | None] = {
     "capabilities": "capability:read",
     "case_detail": "case:read",
     "task_progress": "task:read",
+    "task_failure_summary": "task:read",
     "execution_trace": "execution:read",
 }
 

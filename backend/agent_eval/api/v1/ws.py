@@ -546,13 +546,20 @@ async def _notification_quiet_now(user_id: int) -> bool:
         )
 
 
-async def _notification_initial_frames(
+async def _notification_initial_replay(
     user_id: int, since_id: int | None, *, project_id: int | None = None
-) -> tuple[list[dict], int]:
+) -> dict[str, Any]:
+    """R2-A44 / R2-D13：按 INBOX delivery id 游标补推未读站内消息。
+
+    取 ``id > since_id`` 中**最新** 200 条（按 id 升序下发）；若仍有更早的未读
+    未纳入本次补推，显式返回 ``replay_truncated=True`` 与 ``missed_count``，
+    客户端据此调用 REST 收件箱刷新，避免静默丢失历史未读。
+    """
     async with open_bypass_session() as db:
         conditions = [
             NotificationDelivery.user_id == user_id,
             NotificationDelivery.delivery_kind == "INBOX",
+            NotificationDelivery.status != "DEAD",
         ]
         # AUDIT-058：锁定单项目的 PROJECT PAT 只能补推 / 统计本项目内的个人通知
         if project_id is not None:
@@ -569,26 +576,57 @@ async def _notification_initial_frames(
             or 0
         )
         if since_id is None:
-            return [], unread
-        rows = (
+            return {
+                "frames": [],
+                "unread": unread,
+                "replay_truncated": False,
+                "missed_count": 0,
+            }
+        replay_conditions = [
+            *conditions,
+            NotificationDelivery.read_at.is_(None),
+            NotificationDelivery.id > int(since_id),
+        ]
+        total_matching = int(
+            await db.scalar(
+                select(func.count(NotificationDelivery.id))
+                .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
+                .where(*replay_conditions)
+            )
+            or 0
+        )
+        latest_rows = (
             await db.execute(
                 select(NotificationDelivery, NotificationEvent)
                 .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
-                .where(
-                    *conditions,
-                    NotificationDelivery.read_at.is_(None),
-                    NotificationDelivery.id > int(since_id),
-                )
-                .order_by(NotificationDelivery.id.asc())
+                .where(*replay_conditions)
+                .order_by(NotificationDelivery.id.desc())
                 .limit(200)
             )
         ).all()
+        rows = list(reversed(latest_rows))
         # AUDIT-029：补推的是 INBOX 行，帧内同时给出 inbox_delivery_id 以便客户端 ack
         frames = [
             delivery_frame(delivery, event, inbox_delivery_id=int(delivery.id))
             for delivery, event in rows
         ]
-        return frames, unread
+        missed_count = max(0, total_matching - len(rows))
+        return {
+            "frames": frames,
+            "unread": unread,
+            "replay_truncated": missed_count > 0,
+            "missed_count": missed_count,
+        }
+
+
+async def _notification_initial_frames(
+    user_id: int, since_id: int | None, *, project_id: int | None = None
+) -> tuple[list[dict], int]:
+    """兼容旧调用方：返回 ``(frames, unread)``；截断元信息见 ``_notification_initial_replay``。"""
+    replay = await _notification_initial_replay(
+        user_id, since_id, project_id=project_id
+    )
+    return replay["frames"], replay["unread"]
 
 
 async def _notification_ack(
@@ -678,24 +716,51 @@ async def notification_socket(
         int(user.project_id) if user.is_pat and user.project_id is not None else None
     )
     try:
-        frames, unread = await _notification_initial_frames(
+        replay = await _notification_initial_replay(
             user.id,
             since_id,
             project_id=locked_project_id,
         )
+        frames = replay["frames"]
+        unread = replay["unread"]
+        replay_truncated = bool(replay["replay_truncated"])
+        missed_count = int(replay["missed_count"])
         # AUDIT-054：WS 关闭或处于免打扰时段时只发 ready（含未读数），不补推打扰帧。
         if frames and (
             not await _notification_ws_enabled(user.id)
             or await _notification_quiet_now(user.id)
         ):
             frames = []
+            replay_truncated = False
+            missed_count = 0
         await websocket.accept()
         await websocket.send_json(
             {
                 "type": "ready",
-                "data": {"user_id": user.id, "unread_count": unread, "since_id": since_id},
+                "data": {
+                    "user_id": user.id,
+                    "unread_count": unread,
+                    "since_id": since_id,
+                    # R2-D13：补推超过 200 条时显式告知客户端重置 REST 游标。
+                    "replay_truncated": replay_truncated,
+                    "missed_count": missed_count,
+                },
             }
         )
+        if replay_truncated:
+            await websocket.send_json(
+                {
+                    "type": "replay_truncated",
+                    "replay_truncated": True,
+                    "missed_count": missed_count,
+                    "data": {
+                        "replay_truncated": True,
+                        "missed_count": missed_count,
+                        "since_id": since_id,
+                        "unread_count": unread,
+                    },
+                }
+            )
         for frame in frames:
             await websocket.send_json(frame)
 

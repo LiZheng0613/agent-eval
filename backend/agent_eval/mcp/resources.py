@@ -1,4 +1,4 @@
-"""11 个只读 ``agent-eval://`` Resource / Resource Template。
+"""12 个只读 ``agent-eval://`` Resource / Resource Template。
 
 Resource 由客户端 / 用户挂载为上下文，复用工具层同一套取数逻辑，
 默认对密钥做掩码，避免模型在无感知情况下读取明文凭据。
@@ -36,6 +36,7 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
         executions,
         infra,
         ops,
+        project_scope,
         tasks,
     )
 
@@ -78,7 +79,9 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
     async def overview_dashboard() -> str:
         try:
-            return _dump(await dashboard.dashboard_overview(client))
+            # R2-D12：项目级 Resource 与工具共用 project_scope 校验，未绑定项目返回 MCP_PROJECT_REQUIRED。
+            async with project_scope():
+                return _dump(await dashboard.dashboard_overview(client))
         except Exception as exc:
             return _error(exc)
 
@@ -91,11 +94,12 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
     async def environments() -> str:
         try:
-            return _dump(
-                await infra.manage_environment(
-                    client, action="list", page_size=50, mask_secrets=True
+            async with project_scope():
+                return _dump(
+                    await infra.manage_environment(
+                        client, action="list", page_size=50, mask_secrets=True
+                    )
                 )
-            )
         except Exception as exc:
             return _error(exc)
 
@@ -108,11 +112,12 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
     async def models() -> str:
         try:
-            return _dump(
-                await infra.manage_model(
-                    client, action="list", page_size=50, mask_secrets=True
+            async with project_scope():
+                return _dump(
+                    await infra.manage_model(
+                        client, action="list", page_size=50, mask_secrets=True
+                    )
                 )
-            )
         except Exception as exc:
             return _error(exc)
 
@@ -125,9 +130,10 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
     async def prompts() -> str:
         try:
-            return _dump(
-                await infra.manage_prompt(client, action="list", page_size=50)
-            )
+            async with project_scope():
+                return _dump(
+                    await infra.manage_prompt(client, action="list", page_size=50)
+                )
         except Exception as exc:
             return _error(exc)
 
@@ -140,9 +146,10 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
     async def calibers() -> str:
         try:
-            return _dump(
-                await ops.manage_caliber(client, action="list", page_size=50)
-            )
+            async with project_scope():
+                return _dump(
+                    await ops.manage_caliber(client, action="list", page_size=50)
+                )
         except Exception as exc:
             return _error(exc)
 
@@ -155,14 +162,15 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
     async def capabilities() -> str:
         try:
-            return _dump(
-                await ops.capability_and_datasource(
-                    client,
-                    action="list_capabilities",
-                    is_active=True,
-                    page_size=50,
+            async with project_scope():
+                return _dump(
+                    await ops.capability_and_datasource(
+                        client,
+                        action="list_capabilities",
+                        is_active=True,
+                        page_size=50,
+                    )
                 )
-            )
         except Exception as exc:
             return _error(exc)
 
@@ -175,9 +183,28 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
     async def case_detail_resource(case_id: str) -> str:
         try:
-            return _dump(
-                await cases.case_detail(client, case_id=int(case_id))
-            )
+            async with project_scope():
+                return _dump(
+                    await cases.case_detail(client, case_id=int(case_id))
+                )
+        except Exception as exc:
+            return _error(exc)
+
+    @mcp.resource(
+        "agent-eval://tasks/{task_id}/failure-summary",
+        name="task_failure_summary",
+        title="任务失败聚合摘要",
+        description="按任务 ID 读取状态/错误类型计数与 Top 失败用例（轻量聚合，不加载 Trace 原文）。",
+        mime_type="application/json",
+    )
+    async def task_failure_summary_resource(task_id: str) -> str:
+        try:
+            async with project_scope():
+                return _dump(
+                    await executions.task_failure_summary(
+                        client, task_id=int(task_id)
+                    )
+                )
         except Exception as exc:
             return _error(exc)
 
@@ -190,9 +217,10 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
     async def task_progress_resource(task_id: str) -> str:
         try:
-            return _dump(
-                await tasks.task_progress(client, task_id=int(task_id))
-            )
+            async with project_scope():
+                return _dump(
+                    await tasks.task_progress(client, task_id=int(task_id))
+                )
         except Exception as exc:
             return _error(exc)
 
@@ -205,11 +233,12 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
     async def execution_trace_resource(execution_id: str) -> str:
         try:
-            return _dump(
-                await executions.execution_trace(
-                    client, execution_id=int(execution_id)
+            async with project_scope():
+                return _dump(
+                    await executions.execution_trace(
+                        client, execution_id=int(execution_id)
+                    )
                 )
-            )
         except Exception as exc:
             return _error(exc)
 

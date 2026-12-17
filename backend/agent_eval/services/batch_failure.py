@@ -50,6 +50,9 @@ FAILURE_STATUSES = (
 # （EXECUTION_FINISHED_STATUSES，不含人工 / 系统终止的 ABORTED）。
 TERMINAL_STATUSES = tuple(EXECUTION_FINISHED_STATUSES)
 OPEN_STAGES = ("UNASSIGNED", "IN_PROGRESS", "PENDING_VERIFY")
+#: R2-D14：未绑定执行环境的筛选哨兵（接口 environment_id=0）。
+UNBOUND_ENVIRONMENT_ID = 0
+UNBOUND_ENVIRONMENT_NAME = "未绑定环境"
 
 _RANGE_CONFIG: dict[str, tuple[timedelta, str, int]] = {
     "24h": (timedelta(hours=24), "hour", 2),
@@ -114,14 +117,15 @@ def _terminal_cte(
             BatchTask.name.label("task_name"),
             BatchTask.status.label("task_status"),
             BatchTask.created_by.label("task_owner"),
-            BatchTask.environment_id.label("environment_id"),
+            # R2-A33：环境归属取实际执行环境，不使用任务级模板环境。
+            ExecutionRecord.environment_id.label("environment_id"),
             Environment.name.label("environment_name"),
             ExecutionRecord.status.in_(FAILURE_STATUSES).label("is_failure"),
         )
         .join(BatchTask, BatchTask.id == ExecutionRecord.task_id)
         .join(TestCase, TestCase.id == ExecutionRecord.case_id)
         .outerjoin(CaseTriage, CaseTriage.execution_id == ExecutionRecord.id)
-        .outerjoin(Environment, Environment.id == BatchTask.environment_id)
+        .outerjoin(Environment, Environment.id == ExecutionRecord.environment_id)
         .where(
             ExecutionRecord.task_id.is_not(None),
             ExecutionRecord.status.in_(TERMINAL_STATUSES),
@@ -131,8 +135,10 @@ def _terminal_cte(
             ExecutionRecord.finished_at <= until,
         )
     )
-    if environment_id:
-        base = base.where(BatchTask.environment_id == environment_id)
+    if environment_id == UNBOUND_ENVIRONMENT_ID:
+        base = base.where(ExecutionRecord.environment_id.is_(None))
+    elif environment_id is not None:
+        base = base.where(ExecutionRecord.environment_id == environment_id)
     if issue_types:
         base = base.where(issue_expr.in_(issue_types))
     if keyword:
@@ -387,18 +393,26 @@ async def compute_batch_failure_analytics(
                 env_base.c.environment_id,
                 env_base.c.environment_name,
             )
-            .where(
-                env_base.c.is_failure.is_(True),
-                env_base.c.environment_id.is_not(None),
-            )
+            .where(env_base.c.is_failure.is_(True))
             .group_by(env_base.c.environment_id, env_base.c.environment_name)
-            .order_by(env_base.c.environment_name.asc().nulls_last())
+            .order_by(
+                env_base.c.environment_id.is_(None),
+                env_base.c.environment_name.asc().nulls_last(),
+            )
         )
     ).all()
     environments = [
         BatchFailureEnvironmentOption(
-            id=int(row.environment_id),
-            name=str(row.environment_name or f"环境 #{row.environment_id}"),
+            id=(
+                UNBOUND_ENVIRONMENT_ID
+                if row.environment_id is None
+                else int(row.environment_id)
+            ),
+            name=(
+                UNBOUND_ENVIRONMENT_NAME
+                if row.environment_id is None
+                else str(row.environment_name or f"环境 #{row.environment_id}")
+            ),
         )
         for row in environment_rows
     ]

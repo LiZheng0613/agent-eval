@@ -1889,3 +1889,149 @@ async def test_notification_inbox_page_pagination() -> None:
                 assert incremental_ids == sorted(incremental_ids)
     finally:
         await _cleanup([uid], event_ids)
+
+
+# --------------------------------------------------------------------------- #
+# R2-WP04：通知未读过滤口径（A43）与 WS 补推游标/截断协议（A44/D13）
+# --------------------------------------------------------------------------- #
+async def test_r2_a43_inbox_unread_count_reuses_project_and_category_filters() -> None:
+    from agent_eval.main import app
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        user = await _make_user(db)
+        project = await _project(db)
+        other_project = (
+            await db.execute(
+                select(Project).where(Project.id != project.id).limit(1)
+            )
+        ).scalar_one()
+        event_ids: list[int] = []
+        specs = [
+            (project.id, "TASK", 2),
+            (other_project.id, "ALERT", 1),
+        ]
+        for proj_id, category, count in specs:
+            for index in range(count):
+                event = NotificationEvent(
+                    event_uid=f"evt_{uuid.uuid4().hex}",
+                    event_type="task.completed" if category == "TASK" else "quality.alert",
+                    category=category,
+                    level="info",
+                    project_id=proj_id,
+                    title=f"未读过滤 {category} {index}",
+                    message="过滤测试",
+                    dispatch_status="DISPATCHED",
+                )
+                db.add(event)
+                await db.flush()
+                db.add(
+                    NotificationDelivery(
+                        event_id=event.id,
+                        user_id=user.id,
+                        delivery_kind="INBOX",
+                        status="SENT",
+                    )
+                )
+                event_ids.append(event.id)
+        await db.commit()
+        uid, username = int(user.id), user.username
+        dev_id, other_id = int(project.id), int(other_project.id)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                login = await client.post(
+                    "/auth/login", json={"username": username, "password": PASSWORD}
+                )
+                assert login.status_code == 200, login.text
+                headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+                async def inbox(params: dict[str, Any]) -> dict[str, Any]:
+                    response = await client.get(
+                        "/notifications", headers=headers, params=params
+                    )
+                    assert response.status_code == 200, response.text
+                    return response.json()
+
+                all_rows = await inbox({})
+                assert all_rows["total"] == 3
+                assert all_rows["unread_count"] == 3
+                dev_rows = await inbox({"project_id": dev_id})
+                assert dev_rows["total"] == 2
+                assert dev_rows["unread_count"] == 2
+                other_rows = await inbox({"project_id": other_id})
+                assert other_rows["total"] == 1
+                assert other_rows["unread_count"] == 1
+                alert_rows = await inbox({"category": "ALERT"})
+                assert alert_rows["total"] == 1
+                assert alert_rows["unread_count"] == 1
+                empty_rows = await inbox({"project_id": dev_id, "category": "ALERT"})
+                assert empty_rows["total"] == 0
+                assert empty_rows["unread_count"] == 0
+    finally:
+        await _cleanup([uid], event_ids)
+
+
+async def test_r2_a44_d13_ws_replay_latest_200_and_truncated_metadata() -> None:
+    from agent_eval.api.v1.ws import (
+        _notification_initial_frames,
+        _notification_initial_replay,
+    )
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        user = await _make_user(db)
+        project = await _project(db)
+        event_ids: list[int] = []
+        delivery_ids: list[int] = []
+        for index in range(205):
+            event = NotificationEvent(
+                event_uid=f"evt_{uuid.uuid4().hex}",
+                event_type="task.failed",
+                category="TASK",
+                level="error",
+                project_id=project.id,
+                title=f"补推 {index}",
+                message="补推测试",
+                agent_hint_json={},
+                dispatch_status="DISPATCHED",
+            )
+            db.add(event)
+            await db.flush()
+            delivery = NotificationDelivery(
+                event_id=event.id,
+                user_id=user.id,
+                delivery_kind="INBOX",
+                status="SENT",
+            )
+            db.add(delivery)
+            await db.flush()
+            event_ids.append(event.id)
+            delivery_ids.append(int(delivery.id))
+        await db.commit()
+        uid = int(user.id)
+    try:
+        since_id = min(delivery_ids) - 1
+        replay = await _notification_initial_replay(uid, since_id)
+        frames = replay["frames"]
+        assert replay["unread"] == 205
+        assert replay["replay_truncated"] is True
+        assert replay["missed_count"] == 5
+        assert len(frames) == 200
+        assert all(frame["type"] == "notification.created" for frame in frames)
+        cursor_ids = [frame["data"]["inbox_delivery_id"] for frame in frames]
+        assert cursor_ids == sorted(cursor_ids)
+        # 应取 id > since_id 的最新 200 条（即跳过最旧 5 条）
+        assert cursor_ids == sorted(delivery_ids)[5:]
+        assert all(
+            frame["data"]["delivery_id"] == frame["data"]["inbox_delivery_id"]
+            for frame in frames
+        )
+        legacy_frames, unread = await _notification_initial_frames(uid, since_id)
+        assert len(legacy_frames) == 200
+        assert unread == 205
+    finally:
+        await _cleanup([uid], event_ids)

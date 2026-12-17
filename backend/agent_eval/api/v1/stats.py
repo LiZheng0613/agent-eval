@@ -283,7 +283,11 @@ async def batch_failure_analytics(
     range: Literal["24h", "7d", "30d"] = Query(
         default="24h", description="统计时间范围"
     ),
-    environment_id: int | None = Query(default=None, description="按执行环境筛选"),
+    environment_id: int | None = Query(
+        default=None,
+        ge=0,
+        description="按执行环境筛选；0 表示未绑定环境（UNBOUND）",
+    ),
     issue_type: str | None = Query(
         default=None, description="按问题归属筛选，多个用逗号分隔"
     ),

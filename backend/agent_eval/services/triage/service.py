@@ -61,6 +61,50 @@ STAGE_ORDER = {"UNASSIGNED": 0, "IN_PROGRESS": 1, "PENDING_VERIFY": 2, "DONE": 3
 PRIORITY_ORDER = {"P0": 0, "P1": 1, "P2": 2}
 SLA_HOURS = {"P0": 8, "P1": 24, "P2": 72}
 VALID_ISSUE_TYPES = {item.value for item in ExecutionIssueType}
+#: R2-A49：与 BatchFailure 一致的时间窗（按 execution.finished_at 归窗）。
+_RANGE_DELTAS: dict[str, timedelta] = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+}
+
+
+def _stable_triage_timestamp(execution: Any) -> datetime:
+    """R2-A39：虚拟只读视图与物化记录共用的稳定派生时间。
+
+    物化写入与只读派生都取 ``finished_at``（兜底 ``started_at``），避免只读
+    ``updated_at`` 随每次 GET 的 ``now()`` 漂移，也消除 viewer / admin 时间线差异。
+    """
+    return execution.finished_at or execution.started_at
+
+
+def _resolve_time_window(
+    range_key: str | None,
+    since: datetime | None,
+    until: datetime | None,
+) -> tuple[datetime | None, datetime | None]:
+    """解析 range/since/until；显式 since/until 优先于 range 推导的边界。"""
+    if range_key:
+        delta = _RANGE_DELTAS.get(range_key)
+        if delta is not None:
+            if until is None:
+                until = now()
+            if since is None:
+                since = until - delta
+    return since, until
+
+
+def _execution_in_time_window(
+    execution: Any, since: datetime | None, until: datetime | None
+) -> bool:
+    if since is None and until is None:
+        return True
+    finished_at = getattr(execution, "finished_at", None)
+    if finished_at is None:
+        return False
+    if since is not None and finished_at < since:
+        return False
+    return not (until is not None and finished_at > until)
 
 
 def _latest_exec_subquery(task_id: int):
@@ -268,7 +312,12 @@ def _build_virtual_triage(
 
 
 async def _ensure_triage_rows(
-    db: AsyncSession, task: BatchTask, *, allow_write: bool = True
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    allow_write: bool = True,
+    since: datetime | None = None,
+    until: datetime | None = None,
 ) -> None:
     """幂等补齐当前任务最新失败执行的 triage 记录。
 
@@ -280,26 +329,36 @@ async def _ensure_triage_rows(
         return
     task_id = int(task.id)
     latest = _latest_exec_subquery(task_id)
-    executions = (
-        await db.execute(
-            select(
-                ExecutionRecord.id,
-                ExecutionRecord.case_id,
-                ExecutionRecord.status,
-                ExecutionRecord.total_score,
-                ExecutionRecord.manual_issue_type,
-                ExecutionRecord.manual_root_cause,
-                ExecutionRecord.manual_note,
-                ExecutionRecord.finished_at,
-            )
-            .where(
-                ExecutionRecord.task_id == task_id,
-                ExecutionRecord.status.in_(TRIAGE_STATUSES),
-                ExecutionRecord.id.in_(latest),
-            )
-            .order_by(ExecutionRecord.id)
+    stmt = (
+        select(
+            ExecutionRecord.id,
+            ExecutionRecord.case_id,
+            ExecutionRecord.status,
+            ExecutionRecord.total_score,
+            ExecutionRecord.manual_issue_type,
+            ExecutionRecord.manual_root_cause,
+            ExecutionRecord.manual_note,
+            ExecutionRecord.started_at,
+            ExecutionRecord.finished_at,
         )
-    ).all()
+        .where(
+            ExecutionRecord.task_id == task_id,
+            ExecutionRecord.status.in_(TRIAGE_STATUSES),
+            ExecutionRecord.id.in_(latest),
+        )
+        .order_by(ExecutionRecord.id)
+    )
+    if since is not None:
+        stmt = stmt.where(
+            ExecutionRecord.finished_at.is_not(None),
+            ExecutionRecord.finished_at >= since,
+        )
+    if until is not None:
+        stmt = stmt.where(
+            ExecutionRecord.finished_at.is_not(None),
+            ExecutionRecord.finished_at <= until,
+        )
+    executions = (await db.execute(stmt)).all()
     if not executions:
         return
     existing = set(
@@ -320,19 +379,21 @@ async def _ensure_triage_rows(
     ).all()
     owners = {int(case_id): owner for case_id, owner in case_rows}
     members = await _active_members(db, task.project_id)
-    timestamp = now()
     total_created = 0
     for start in range(0, len(pending), 1000):
         chunk = pending[start : start + 1000]
         values: list[dict] = []
         notes: dict[int, str] = {}
+        created_times: dict[int, datetime] = {}
         for row in chunk:
             owner = owners.get(int(row.case_id))
+            row_timestamp = _stable_triage_timestamp(row)
             row_values, note = _derive_initial_triage(
-                task, row, owner, members, timestamp
+                task, row, owner, members, row_timestamp
             )
             values.append(row_values)
             notes[int(row.id)] = note
+            created_times[int(row.id)] = row_timestamp
         inserted = (
             await db.execute(
                 pg_insert(CaseTriage)
@@ -354,6 +415,7 @@ async def _ensure_triage_rows(
                     action="CREATE",
                     actor="system",
                     note=notes.get(int(execution_id)),
+                    created_at=created_times.get(int(execution_id)),
                 )
             )
         total_created += len(inserted)
@@ -415,7 +477,13 @@ def _case_dict(row: Any) -> dict[str, Any]:
 
 
 async def _load_triage_entries(
-    db: AsyncSession, task: BatchTask, *, allow_write: bool = True
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    allow_write: bool = True,
+    range_key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
 ) -> list[_TriageEntry]:
     """加载任务最新失败执行的 triage 视图（只读用户不写库，缺失行动态派生）。
 
@@ -424,7 +492,14 @@ async def _load_triage_entries(
       case_triage`` + ``test_case`` 动态派生完整只读视图，字段口径与物化结果一致。
     """
     task_id = int(task.id)
-    await _ensure_triage_rows(db, task, allow_write=allow_write)
+    effective_since, effective_until = _resolve_time_window(range_key, since, until)
+    await _ensure_triage_rows(
+        db,
+        task,
+        allow_write=allow_write,
+        since=effective_since,
+        until=effective_until,
+    )
     rows = (
         await db.execute(
             select(ExecutionRecord, CaseTriage, TestCase)
@@ -442,13 +517,20 @@ async def _load_triage_entries(
     members = (
         await _active_members(db, task.project_id) if needs_virtual else {}
     )
-    timestamp = now()
     entries: list[_TriageEntry] = []
     for execution, triage, case_row in rows:
+        if not _execution_in_time_window(
+            execution, effective_since, effective_until
+        ):
+            continue
         case_info = _case_dict(case_row)
         if triage is None:
             virtual = _build_virtual_triage(
-                task, execution, case_row.owner, members, timestamp
+                task,
+                execution,
+                case_row.owner,
+                members,
+                _stable_triage_timestamp(execution),
             )
             entries.append(
                 _TriageEntry(
@@ -579,10 +661,23 @@ def _item(
 
 
 async def triage_summary(
-    db: AsyncSession, task: BatchTask, *, allow_write: bool = True
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    allow_write: bool = True,
+    range_key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
 ) -> TriageSummaryOut:
     task_id = int(task.id)
-    entries = await _load_triage_entries(db, task, allow_write=allow_write)
+    entries = await _load_triage_entries(
+        db,
+        task,
+        allow_write=allow_write,
+        range_key=range_key,
+        since=since,
+        until=until,
+    )
     timestamp = now()
     counts = TriageStageCounts()
     auto_assigned = 0
@@ -635,9 +730,19 @@ async def triage_items(
     page: int = 1,
     page_size: int = 50,
     allow_write: bool = True,
+    range_key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
 ) -> tuple[list[TriageItemOut], int]:
     task_id = int(task.id)
-    entries = await _load_triage_entries(db, task, allow_write=allow_write)
+    entries = await _load_triage_entries(
+        db,
+        task,
+        allow_write=allow_write,
+        range_key=range_key,
+        since=since,
+        until=until,
+    )
     wanted_issue = issue_type.strip().upper() if issue_type else None
     wanted_error_code = error_code.strip().upper() if error_code else None
     wanted_error_kind = error_kind.strip().upper() if error_kind else None
@@ -655,11 +760,13 @@ async def triage_items(
                 continue
         elif assignee and triage.assignee != assignee:
             continue
+        effective_issue = _effective_issue_type(entry)
         if issue_type_unset:
-            if triage.issue_type is not None:
+            # R2-A31：与 BatchFailure 同口径——空归属 / UNKNOWN 都视为未定位；
+            # 按有效归属判定后与 manual_issue_type 互斥。
+            if effective_issue not in ("", "UNKNOWN"):
                 continue
         elif wanted_issue:
-            effective_issue = _effective_issue_type(entry)
             if wanted_issue == "UNKNOWN":
                 # R1-A33：BatchFailure 将空归属归并为 UNKNOWN；下钻同时匹配空值与 UNKNOWN。
                 if effective_issue not in ("", "UNKNOWN"):
@@ -846,15 +953,15 @@ async def triage_events(
         execution = entry.execution
         return [
             TriageEventOut(
-                id=0,
+                # R2-A39：稳定负值虚拟事件 id，不与真实自增序列冲突；时间取与物化
+                # CREATE 事件相同的稳定派生时间，兼容无真实事件行的只读时间线。
+                id=-int(execution.id),
                 from_stage=None,
                 to_stage=entry.triage.stage,
                 action="CREATE",
                 actor="system",
                 note=entry.triage.initial_note,
-                created_at=execution.finished_at
-                or execution.started_at
-                or now(),
+                created_at=entry.triage.updated_at,
             )
         ]
     rows = (
@@ -1220,9 +1327,22 @@ async def bulk_triage(
 
 
 async def triage_clusters(
-    db: AsyncSession, task: BatchTask, *, allow_write: bool = True
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    allow_write: bool = True,
+    range_key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
 ) -> list[TriageClusterOut]:
-    entries = await _load_triage_entries(db, task, allow_write=allow_write)
+    entries = await _load_triage_entries(
+        db,
+        task,
+        allow_write=allow_write,
+        range_key=range_key,
+        since=since,
+        until=until,
+    )
     timestamp = now()
     groups: dict[tuple[str, str | None], dict] = {}
     for entry in entries:

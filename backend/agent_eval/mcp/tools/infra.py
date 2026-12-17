@@ -282,16 +282,28 @@ async def environment_variables_and_debug(
     mask_secrets: bool = True,
     confirm_token: str | None = None,
 ) -> McpToolResult:
+    unmask_confirmed = False
     if unmask_required(mask_secrets, action):
-        # MCP-08：关闭脱敏必须两阶段确认
+        # MCP-08：关闭脱敏必须两阶段确认（R2-A38：replace_variables 同样受控）
+        target: dict[str, Any] = {"action": action, "env_id": env_id}
+        extra_params: dict[str, Any] | None = None
+        if action == "replace_variables":
+            variables = (payload or {}).get("variables") if isinstance(payload, dict) else None
+            target["variable_count"] = (
+                len(variables) if isinstance(variables, (list, dict)) else 0
+            )
+            # 指纹绑定完整入参与 mask_secrets，篡改 payload 不可复用确认票据。
+            extra_params = {"env_id": int(env_id), "payload": payload}
         pending = await unmask_confirmation(
             tool_name="manage_environment_variables_and_debug",
             confirm_token=confirm_token,
-            target={"action": action, "env_id": env_id},
+            target=target,
             subject="环境变量池",
+            extra_params=extra_params,
         )
         if pending is not None:
             return pending
+        unmask_confirmed = True
     if action == "list_variables":
         data = await client.request_json("GET", f"/environments/{env_id}/variables")
         return McpToolResult(
@@ -308,18 +320,24 @@ async def environment_variables_and_debug(
         async def _variables_preview() -> Any:
             return {"env_id": int(env_id), "variable_count": variable_count}
 
-        # MCP-03：整体覆盖环境变量池不可撤销，必须两阶段确认（指纹覆盖完整入参，预览不含变量值）
-        pending = await ensure_confirmed(
-            tool_name="manage_environment_variables_and_debug",
-            action="replace_variables",
-            params={"env_id": int(env_id), "payload": payload},
-            confirm_token=confirm_token,
-            preview_factory=_variables_preview,
-            summary=f"整体覆盖环境 {env_id} 的变量池（共 {variable_count} 个变量，原变量将被替换）",
-            web_url=web_url("/settings"),
-        )
-        if pending is not None:
-            return pending
+        # MCP-03：整体覆盖环境变量池不可撤销，必须两阶段确认（指纹覆盖完整入参，预览不含变量值）；
+        # mask_secrets=False 已在上方独立 unmask 确认中完成风险确认，不再二次索取冲突 token。
+        if not unmask_confirmed:
+            pending = await ensure_confirmed(
+                tool_name="manage_environment_variables_and_debug",
+                action="replace_variables",
+                params={
+                    "env_id": int(env_id),
+                    "payload": payload,
+                    "mask_secrets": mask_secrets,
+                },
+                confirm_token=confirm_token,
+                preview_factory=_variables_preview,
+                summary=f"整体覆盖环境 {env_id} 的变量池（共 {variable_count} 个变量，原变量将被替换）",
+                web_url=web_url("/settings"),
+            )
+            if pending is not None:
+                return pending
         data = await client.request_json(
             "PUT", f"/environments/{env_id}/variables", json_body=payload
         )
@@ -808,6 +826,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
 
         ``action="replace_variables"``（整体覆盖变量池）为两阶段确认：首次调用只返回
         变量数量预览与 ``confirm_token``，需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才执行。
+        ``mask_secrets=False`` 需独立 unmask 风险确认，确认指纹绑定完整入参与 ``mask_secrets``。
         """
 
         async def _run() -> McpToolResult:

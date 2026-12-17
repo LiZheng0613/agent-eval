@@ -7,7 +7,7 @@ from datetime import datetime, time, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -231,18 +231,29 @@ async def execution_summary(
         ExecutionRecord.started_at >= since,
         ExecutionRecord.source != ExecutionSource.SANDBOX,
     )
+    # R2-A32：与 /executions/pass-rate、用例 trend 同口径——已判定聚合只看
+    # EXECUTION_FINISHED_STATUSES（排除 ABORTED 等人工/系统终止行）。
+    finished_condition = ExecutionRecord.status.in_(sorted(EXECUTION_FINISHED_STATUSES))
+    measured_case = case(
+        (and_(finished_condition, ExecutionRecord.pass_flag.is_not(None)), 1),
+        else_=0,
+    )
+    passed_case = case(
+        (and_(finished_condition, ExecutionRecord.pass_flag.is_(True)), 1),
+        else_=0,
+    )
+    failed_case = case(
+        (and_(finished_condition, ExecutionRecord.pass_flag.is_(False)), 1),
+        else_=0,
+    )
 
     row = (
         await db.execute(
             select(
                 func.count(ExecutionRecord.id).label("total"),
-                func.count(ExecutionRecord.pass_flag).label("measured"),
-                func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
-                    "passed"
-                ),
-                func.sum(case((ExecutionRecord.pass_flag.is_(False), 1), else_=0)).label(
-                    "failed"
-                ),
+                func.sum(measured_case).label("measured"),
+                func.sum(passed_case).label("passed"),
+                func.sum(failed_case).label("failed"),
                 func.sum(ExecutionRecord.simulator_tokens).label("simulator_tokens"),
                 func.sum(ExecutionRecord.judge_tokens).label("judge_tokens"),
             ).where(*window_conditions)
@@ -254,10 +265,8 @@ async def execution_summary(
     previous = (
         await db.execute(
             select(
-                func.count(ExecutionRecord.pass_flag).label("measured"),
-                func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
-                    "passed"
-                ),
+                func.sum(measured_case).label("measured"),
+                func.sum(passed_case).label("passed"),
             ).where(
                 ExecutionRecord.started_at >= previous_since,
                 ExecutionRecord.started_at < since,
@@ -298,10 +307,8 @@ async def execution_summary(
             select(
                 day_col.label("day"),
                 func.count(ExecutionRecord.id).label("total"),
-                func.count(ExecutionRecord.pass_flag).label("measured"),
-                func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
-                    "passed"
-                ),
+                func.sum(measured_case).label("measured"),
+                func.sum(passed_case).label("passed"),
             )
             .where(
                 ExecutionRecord.started_at >= datetime.combine(first_day, time.min),
@@ -335,10 +342,8 @@ async def execution_summary(
             select(
                 ExecutionRecord.source.label("source"),
                 func.count(ExecutionRecord.id).label("total"),
-                func.count(ExecutionRecord.pass_flag).label("measured"),
-                func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
-                    "passed"
-                ),
+                func.sum(measured_case).label("measured"),
+                func.sum(passed_case).label("passed"),
             )
             .where(*window_conditions)
             .group_by(ExecutionRecord.source)
@@ -366,7 +371,11 @@ async def execution_summary(
                 ExecutionRecord.status.label("status"),
                 func.count(ExecutionRecord.id).label("count"),
             )
-            .where(*window_conditions, ExecutionRecord.pass_flag.is_(False))
+            .where(
+                *window_conditions,
+                ExecutionRecord.pass_flag.is_(False),
+                finished_condition,
+            )
             .group_by(ExecutionRecord.status)
             .order_by(func.count(ExecutionRecord.id).desc())
         )
@@ -386,7 +395,11 @@ async def execution_summary(
                 func.max(ExecutionRecord.started_at).label("last_failed_at"),
             )
             .join(TestCase, TestCase.id == ExecutionRecord.case_id)
-            .where(*window_conditions, ExecutionRecord.pass_flag.is_(False))
+            .where(
+                *window_conditions,
+                ExecutionRecord.pass_flag.is_(False),
+                finished_condition,
+            )
             .group_by(ExecutionRecord.case_id, TestCase.code, TestCase.name)
             .order_by(
                 func.count(ExecutionRecord.id).desc(),
@@ -405,6 +418,7 @@ async def execution_summary(
                 ExecutionRecord.pass_flag.is_(False),
                 ExecutionRecord.source != ExecutionSource.SANDBOX,
                 ExecutionRecord.started_at >= since,
+                finished_condition,
             )
             .group_by(ExecutionRecord.case_id)
             .subquery()
@@ -485,6 +499,20 @@ async def execution_environment_summary(
         ExecutionRecord.started_at >= since,
         ExecutionRecord.source != ExecutionSource.SANDBOX,
     )
+    # R2-A32：环境对比的已判定口径同样排除 ABORTED 等非 finished 终态行。
+    finished_condition = ExecutionRecord.status.in_(sorted(EXECUTION_FINISHED_STATUSES))
+    measured_case = case(
+        (and_(finished_condition, ExecutionRecord.pass_flag.is_not(None)), 1),
+        else_=0,
+    )
+    passed_case = case(
+        (and_(finished_condition, ExecutionRecord.pass_flag.is_(True)), 1),
+        else_=0,
+    )
+    failed_case = case(
+        (and_(finished_condition, ExecutionRecord.pass_flag.is_(False)), 1),
+        else_=0,
+    )
 
     env_rows = (
         await db.execute(
@@ -505,15 +533,17 @@ async def execution_environment_summary(
             select(
                 ExecutionRecord.environment_id.label("environment_id"),
                 func.count(ExecutionRecord.id).label("total"),
-                func.count(ExecutionRecord.pass_flag).label("measured"),
-                func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
-                    "passed"
-                ),
-                func.sum(case((ExecutionRecord.pass_flag.is_(False), 1), else_=0)).label(
-                    "failed"
-                ),
+                func.sum(measured_case).label("measured"),
+                func.sum(passed_case).label("passed"),
+                func.sum(failed_case).label("failed"),
                 func.sum(
-                    case((ExecutionRecord.status == "ERROR", 1), else_=0)
+                    case(
+                        (
+                            and_(finished_condition, ExecutionRecord.status == "ERROR"),
+                            1,
+                        ),
+                        else_=0,
+                    )
                 ).label("error_total"),
                 func.avg(ExecutionRecord.total_score).label("avg_score"),
                 func.avg(ExecutionRecord.turns_used).label("avg_turns"),
@@ -533,10 +563,8 @@ async def execution_environment_summary(
         await db.execute(
             select(
                 ExecutionRecord.environment_id.label("environment_id"),
-                func.count(ExecutionRecord.pass_flag).label("measured"),
-                func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
-                    "passed"
-                ),
+                func.sum(measured_case).label("measured"),
+                func.sum(passed_case).label("passed"),
             )
             .where(
                 ExecutionRecord.started_at >= previous_since,
@@ -555,10 +583,8 @@ async def execution_environment_summary(
                 ExecutionRecord.environment_id.label("environment_id"),
                 day_col.label("day"),
                 func.count(ExecutionRecord.id).label("total"),
-                func.count(ExecutionRecord.pass_flag).label("measured"),
-                func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
-                    "passed"
-                ),
+                func.sum(measured_case).label("measured"),
+                func.sum(passed_case).label("passed"),
             )
             .where(*window_conditions)
             .group_by(ExecutionRecord.environment_id, day_col)
@@ -598,7 +624,11 @@ async def execution_environment_summary(
                     "failed"
                 ),
             )
-            .where(*window_conditions, ExecutionRecord.pass_flag.is_not(None))
+            .where(
+                *window_conditions,
+                ExecutionRecord.pass_flag.is_not(None),
+                finished_condition,
+            )
             .group_by(ExecutionRecord.environment_id, ExecutionRecord.case_id)
         )
     ).all()
@@ -621,7 +651,11 @@ async def execution_environment_summary(
                 ExecutionRecord.status.label("status"),
                 func.count(ExecutionRecord.id).label("count"),
             )
-            .where(*window_conditions, ExecutionRecord.pass_flag.is_(False))
+            .where(
+                *window_conditions,
+                ExecutionRecord.pass_flag.is_(False),
+                finished_condition,
+            )
             .group_by(ExecutionRecord.environment_id, ExecutionRecord.status)
             .order_by(func.count(ExecutionRecord.id).desc())
         )

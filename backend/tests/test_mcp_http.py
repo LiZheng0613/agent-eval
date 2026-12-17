@@ -3,7 +3,7 @@
 覆盖：
 
 * ``POST /mcp``（无尾斜杠）直接 200，无 307；
-* 42 Tools / 11 Resources / 6 Prompts 的注册契约、outputSchema 与 annotations；
+* 42 Tools / 12 Resources / 6 Prompts 的注册契约、outputSchema 与 annotations；
 * ``tools/call`` 返回 ``structuredContent`` + 兼容文本 + ResourceLink；
 * Origin 防护：非法 Origin 403，白名单 / 无 Origin 放行；
 * 用例域读写闭环（create → detail → revisions → update → delete）。
@@ -111,6 +111,7 @@ RESOURCE_URIS = {
 RESOURCE_TEMPLATES = {
     "agent-eval://cases/{case_id}",
     "agent-eval://tasks/{task_id}",
+    "agent-eval://tasks/{task_id}/failure-summary",
     "agent-eval://executions/{execution_id}/trace",
 }
 PROMPT_NAMES = {

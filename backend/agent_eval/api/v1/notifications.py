@@ -469,15 +469,27 @@ def _pat_project_filter(user: CurrentUser) -> list[Any]:
 
 
 async def _unread_count(
-    db: AsyncSession, user_id: int, *, project_id: int | None = None
+    db: AsyncSession,
+    user_id: int,
+    *,
+    project_id: int | None = None,
+    category: str | None = None,
+    pat_project_id: int | None = None,
 ) -> int:
     conditions = [
         NotificationDelivery.user_id == user_id,
         NotificationDelivery.delivery_kind == "INBOX",
+        NotificationDelivery.status != "DEAD",
         NotificationDelivery.read_at.is_(None),
     ]
+    # R2-A43：与收件箱列表共用 project/category 过滤；PAT 项目锁与显式 project_id
+    # 同时追加即自然取交集（跨项目查询返回 0）。
+    if pat_project_id is not None:
+        conditions.append(NotificationEvent.project_id == int(pat_project_id))
     if project_id is not None:
         conditions.append(NotificationEvent.project_id == int(project_id))
+    if category:
+        conditions.append(NotificationEvent.category == str(category).upper())
     return int(
         await db.scalar(
             select(func.count(NotificationDelivery.id))
@@ -544,9 +556,9 @@ async def list_notifications_api(
         unread_count=await _unread_count(
             db,
             user.id,
-            project_id=int(user.project_id)
-            if user.is_pat and user.project_id is not None
-            else None,
+            project_id=project_id,
+            category=category,
+            pat_project_id=_pat_locked_project_id(user),
         ),
         since_id=since_id,
         total=total,
@@ -575,7 +587,7 @@ async def mark_read(
     count = await _unread_count(
         db,
         user.id,
-        project_id=locked_project_id,
+        pat_project_id=locked_project_id,
     )
     await event_bus.publish_notification(
         user.id,

@@ -158,16 +158,9 @@ async def create_task(
         "auto_start": auto_start,
     }
     if schedule_type == "IMMEDIATE" and auto_start:
-        # MCP-03：立即执行的任务会马上向被测环境发起真实调用，必须两阶段确认
-        immediate_params = {
-            "name": name,
-            "schedule_type": schedule_type,
-            "auto_start": auto_start,
-            "case_scope": case_scope,
-            "case_ids": case_ids or [],
-            "environment_id": environment_id,
-            "repeat_rounds": repeat_rounds,
-        }
+        # MCP-03 / R2-A37：立即执行的任务会马上向被测环境发起真实调用，必须两阶段确认；
+        # 指纹与预览都绑定完整 payload，严禁 stage1 后篡改并发 / 限流 / 重试等参数复用 token。
+        immediate_params = dict(payload)
 
         async def _immediate_preview() -> Any:
             return dict(immediate_params)

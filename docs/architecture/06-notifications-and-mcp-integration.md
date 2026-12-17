@@ -9,7 +9,7 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 
 # 06 · 可插拔通知订阅中心与 MCP 集成指南
 
-本文档整合平台 **统一通知中心（5 表模型、25 规范事件、User RLS、WebSocket 推送、`GENERIC_WEBHOOK` 与 Python SPI 定制）** 与 **MCP Streamable HTTP 协议接入（三类用户绑定令牌、42 Tools / 11 Resources / 6 Prompts 完整清单、两阶段 `confirm_token` 与客户端实战配置）**。
+本文档整合平台 **统一通知中心（5 表模型、25 规范事件、User RLS、WebSocket 推送、`GENERIC_WEBHOOK` 与 Python SPI 定制）** 与 **MCP Streamable HTTP 协议接入（三类用户绑定令牌、42 Tools / 12 Resources / 6 Prompts 完整清单、两阶段 `confirm_token` 与客户端实战配置）**。
 
 ---
 
@@ -44,9 +44,9 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 
 ### 1.3 WebSocket 实时推送与 `agent_hint` 协议
 
-- **端点**：`WS /api/v1/ws/notifications`（支持 `?since_id=<delivery_id>` 断线补推；补推前复核 `websocket_enabled` 与免打扰，关闭或免打扰时只发 `ready` 帧含 `unread_count`，不补推打扰帧；生产环境拒绝 `?token=` 明文 JWT，仅接受一次性 `?ticket=` 或标准 Authorization 头）；
+- **端点**：`WS /api/v1/ws/notifications`（`?since_id=<inbox_delivery_id>` 断线补推 `id > since_id` 的最新 200 条未读并按 id 升序下发；超出时 `ready`/`replay_truncated` 帧显式携带 `replay_truncated=true` 与 `missed_count`，客户端通过 REST 收件箱补齐；补推前复核 `websocket_enabled` 与免打扰，关闭或免打扰时只发 `ready` 帧含 `unread_count`，不补推打扰帧；生产环境拒绝 `?token=` 明文 JWT，仅接受一次性 `?ticket=` 或标准 Authorization 头）；
 - **双模鉴权**：Web UI 使用 `POST /auth/ws-ticket`（60s 一次性票据，仅 JWT 可签发；PAT 调用返回 `403 PAT_WS_TICKET_UNSUPPORTED` 并提示直接使用 Authorization 头）；外部 Agent / 手机端小助手携带 `Authorization: Bearer ae_pat_...`（需含 `notification:read` scope），每 20s 周期复验 fail-closed；
-- **帧协议**：下行 `notification.created`（含 `agent_hint`：`project_id`、`project_code`、`resource_type`、`resource_id`、`metrics`、`suggested_tools`、`suggested_prompt`）、`notification.read`、`notification.read_all`、`pong`；上行 `{"type": "ping"}` 与 `{"type": "ack", "delivery_id": 123}`。
+- **帧协议**：下行 `notification.created`（含 `inbox_delivery_id` 游标与 `agent_hint`：`project_id`、`project_code`、`resource_type`、`resource_id`、`metrics`、`suggested_tools`、`suggested_prompt`）、`replay_truncated`（补推超窗提示）、`notification.read`、`notification.read_all`、`pong`；上行 `{"type": "ping"}` 与 `{"type": "ack", "delivery_id": 123}`。
 
 ### 1.4 外部通道配置与四点位 SPI 定制
 
@@ -67,11 +67,11 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 
 - **协议端点**：`POST /mcp`（FastMCP `stateless_http=True, json_response=True`，通过 `httpx.ASGITransport` 进程内直调 `/api/v1`，零额外端口、完全复用三层 RBAC / PG `FORCE RLS` / 审计溯源）；
 - **生产强鉴权**：强制使用用户绑定令牌（`PROJECT` / `USER` `ae_pat_*` 或超管专属 `GLOBAL` `ae_adm_*`），每次请求按 **`实时三层权限 ∩ token.scopes`** 同时裁剪 `tools/list` 与 `resources/list`；`tools/call` 对隐藏/无权工具在入口 fail-closed 拒绝，口径与 `tools/list` 100% 一致；浏览器 `Origin` 须在 `CORS_ORIGINS` 白名单内；`MCP_ALLOW_DEV_BYPASS=false`（生产启动强制校验）；
-- **连接级项目绑定（防误操作其他项目）**：`PROJECT` 令牌锁定单一项目；`USER` 令牌受 `allowed_project_ids` 白名单约束。连接头携带 `X-Project-Id` / `X-Project-Code` 时整个连接锁定到该项目，工具参数再传其他项目返回 `403 MCP_PROJECT_LOCKED`；连接头未携带项目时，调用项目级工具必须显式传入白名单内的 `project_id` / `project_code`，否则返回 `400 MCP_PROJECT_REQUIRED`，**绝不回退默认项目**；`GLOBAL` 令牌同样必须显式指定项目（或由连接头绑定），不会静默落到默认项目。通知收件箱 / 订阅管理属于用户级自服务，不受该约束；审批单只能查看、处置令牌范围（项目锁 / 白名单 / 连接绑定项目）内的记录；所有工具返回值统一回显本次生效的 `project`（`id` / `code` / `name`）。
+- **连接级项目绑定（防误操作其他项目）**：`PROJECT` 令牌锁定单一项目；`USER` 令牌受 `allowed_project_ids` 白名单约束。连接头携带 `X-Project-Id` / `X-Project-Code` 时整个连接锁定到该项目，工具参数再传其他项目返回 `403 MCP_PROJECT_LOCKED`；连接头未携带项目时，调用项目级工具必须显式传入白名单内的 `project_id` / `project_code`，否则返回 `400 MCP_PROJECT_REQUIRED`，**绝不回退默认项目**；项目级 MCP Resources 同样经 `project_scope` 校验，未绑定项目时返回 `MCP_PROJECT_REQUIRED` 并提示通过 `X-Project-Id` / `X-Project-Code` 绑定；`GLOBAL` 令牌同样必须显式指定项目（或由连接头绑定），不会静默落到默认项目。通知收件箱 / 订阅管理属于用户级自服务，不受该约束；审批单只能查看、处置令牌范围（项目锁 / 白名单 / 连接绑定项目）内的记录；所有工具返回值统一回显本次生效的 `project`（`id` / `code` / `name`）。
 - **两阶段确认门禁（`mcp/confirm.py`）**：删除、批量导入、立即执行或启动 / 重跑任务、发布到业务域、发布 Prompt 新版本、候选转正 / 转交、忽略 QA 上游版本（`manage_case_flow(action="ignore_upstream")`，需 `case:update` 写权限）、覆盖环境变量池、`manage_ops_workers(action="drain_old")`（必填 `keep_version` 并纳入确认指纹与请求体）、关闭密钥脱敏（`mask_secrets=false`）以及审批通过 / 驳回 / 退回等高危或不可逆动作，首次调用不带 `confirm_token` 仅返回预览（文案以 `[项目: 名称 (code)]` 开头）与 120s 一次性 `confirm_token`（Valkey 仅存 `用户 + 令牌 + tool + action + project + params` 的 SHA-256 指纹，不存明文密钥），确认后携相同参数与 `confirm_token` 再次调用才原子消费并执行。普通单条用例增改与执行标注不需要确认。
 - **审计与大响应保护**：每次 `tools/call` 落一条 `mcp.tool.call` 审计（工具名、参数名、生效项目、令牌 ID、结果；**不记录参数值**），并与 Web / 直接调用 REST 的写操作审计区分调用通道；原始报文、导出记录、版本快照、事实取证与任务失败聚合均有字节或条数上限（`MCP_RAW_MAX_BYTES`），超限时标记 `truncated=true`。
 
-### 2.2 全量 MCP 能力清单（42 Tools / 11 Resources / 6 Prompts）
+### 2.2 全量 MCP 能力清单（42 Tools / 12 Resources / 6 Prompts）
 
 #### Tools（42 个）
 
@@ -86,10 +86,10 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 | **口径、候选、取数与判分器** | 4 | `manage_caliber`, `manage_candidate`, `manage_capability_and_datasource`（DataSource 仅保留 `impact/fork/deprecate`）, `manage_grader` |
 | **维护、权限审计与 Worker 运维** | 3 | `manage_maintenance`, `manage_access_and_audit`, `manage_ops_workers` |
 
-#### Resources（8 静态 + 3 模板 = 11 个）
+#### Resources（8 静态 + 4 模板 = 12 个）
 
 - **静态**：`agent-eval://me/projects`、`agent-eval://me/inbox`、`agent-eval://overview/dashboard`、`agent-eval://environments`、`agent-eval://models`、`agent-eval://prompts`、`agent-eval://calibers`、`agent-eval://capabilities`；
-- **模板**：`agent-eval://cases/{case_id}`、`agent-eval://tasks/{task_id}`、`agent-eval://executions/{execution_id}/trace`。
+- **模板**：`agent-eval://cases/{case_id}`、`agent-eval://tasks/{task_id}`、`agent-eval://tasks/{task_id}/failure-summary`、`agent-eval://executions/{execution_id}/trace`。
 
 #### Prompts（6 个）
 
@@ -136,4 +136,4 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 首连后先调用 `get_my_context()` 查看令牌类型、连接绑定项目（`connection_bound_project_id`）与可访问的项目清单。目标项目的确定规则：
 
 - **连接头带 `X-Project-Id` / `X-Project-Code`**（或使用 `PROJECT` 令牌）：连接锁定该项目，工具参数再传其他项目会被拒绝；
-- **`USER` 令牌不带连接头**：每次调用项目级工具都必须传入白名单内的 `project_id` 或 `project_code`，不传返回 `400 MCP_PROJECT_REQUIRED`（不会回退到默认项目）；通知收件箱等用户级自服务工具除外。
+- **`USER` 令牌不带连接头**：每次调用项目级工具都必须传入白名单内的 `project_id` 或 `project_code`，不传返回 `400 MCP_PROJECT_REQUIRED`（不会回退到默认项目）；项目级 MCP Resources 无参数入口，须通过连接头 `X-Project-Id` / `X-Project-Code` 绑定项目，未绑定时返回 `MCP_PROJECT_REQUIRED`；通知收件箱等用户级自服务工具/资源除外。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
@@ -15,6 +16,7 @@ from agent_eval.core.authz import (
 )
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.exceptions import NotFoundError
+from agent_eval.core.schedule_time import normalize_local
 from agent_eval.core.security import get_current_user
 from agent_eval.db.session import get_db
 from agent_eval.models.task import BatchTask
@@ -57,11 +59,23 @@ def _can_write(user: CurrentUser) -> bool:
 @router.get("/summary", response_model=TriageSummaryOut, summary="处理进度汇总")
 async def triage_summary(
     task_id: int,
+    range: Literal["24h", "7d", "30d"] | None = Query(
+        default=None, description="统计时间范围（按执行 finished_at）"
+    ),
+    since: datetime | None = Query(default=None, description="起始时间（含）"),
+    until: datetime | None = Query(default=None, description="截止时间（含）"),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> TriageSummaryOut:
     task = await _get_task(db, task_id)
-    return await service.triage_summary(db, task, allow_write=_can_write(user))
+    return await service.triage_summary(
+        db,
+        task,
+        allow_write=_can_write(user),
+        range_key=range,
+        since=normalize_local(since),
+        until=normalize_local(until),
+    )
 
 
 @router.get("/items", response_model=Page[TriageItemOut], summary="处理用例分页")
@@ -80,6 +94,11 @@ async def triage_items(
     priority: str | None = Query(default=None, pattern="^(P0|P1|P2)$"),
     keyword: str | None = None,
     mine: bool = False,
+    range: Literal["24h", "7d", "30d"] | None = Query(
+        default=None, description="统计时间范围（按执行 finished_at）"
+    ),
+    since: datetime | None = Query(default=None, description="起始时间（含）"),
+    until: datetime | None = Query(default=None, description="截止时间（含）"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
@@ -105,6 +124,9 @@ async def triage_items(
         page=page,
         page_size=page_size,
         allow_write=_can_write(user),
+        range_key=range,
+        since=normalize_local(since),
+        until=normalize_local(until),
     )
     return Page[TriageItemOut](items=items, total=total, page=page, page_size=page_size)
 
@@ -180,8 +202,20 @@ async def triage_events(
 )
 async def triage_clusters(
     task_id: int,
+    range: Literal["24h", "7d", "30d"] | None = Query(
+        default=None, description="统计时间范围（按执行 finished_at）"
+    ),
+    since: datetime | None = Query(default=None, description="起始时间（含）"),
+    until: datetime | None = Query(default=None, description="截止时间（含）"),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> list[TriageClusterOut]:
     task = await _get_task(db, task_id)
-    return await service.triage_clusters(db, task, allow_write=_can_write(user))
+    return await service.triage_clusters(
+        db,
+        task,
+        allow_write=_can_write(user),
+        range_key=range,
+        since=normalize_local(since),
+        until=normalize_local(until),
+    )

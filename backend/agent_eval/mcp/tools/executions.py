@@ -81,7 +81,9 @@ async def list_executions(
     )
     items = (data or {}).get("items", [])
     total = int((data or {}).get("total", 0))
+    compact_truncated = False
     if compact:
+        # R2-A40：对齐 ExecutionListItem / ExecutionDetail 真实 schema 字段。
         keys = (
             "id",
             "task_id",
@@ -91,16 +93,30 @@ async def list_executions(
             "pass_flag",
             "total_score",
             "turns_used",
-            "duration_ms",
-            "created_at",
+            "latency_ms",
+            "started_at",
+            "finished_at",
+            "error_message",
+            "error_kind",
+            "termination_status",
         )
+        if len(items) > 10:
+            compact_truncated = True
         items = [{key: item.get(key) for key in keys} for item in items[:10]]
     return McpToolResult(
         summary=f"共 {total} 条执行记录，本页 {len(items)} 条",
         data={"items": items},
         pagination=pagination(safe_page, safe_size, total),
+        truncated=compact_truncated,
         web_url=web_url("/trace"),
-        hints=["用 get_execution_trace 查看单笔全链路，用 get_execution_raw_excerpt 读原始报文"],
+        hints=[
+            "用 get_execution_trace 查看单笔全链路，用 get_execution_raw_excerpt 读原始报文",
+            *(
+                ["compact 模式仅返回前 10 条；可缩小 page_size 或关闭 compact 获取完整分页"]
+                if compact_truncated
+                else []
+            ),
+        ],
     )
 
 
@@ -116,6 +132,7 @@ async def execution_trace(
     if not isinstance(detail, dict):
         raise BackendError(500, "INVALID_RESPONSE", "执行详情响应格式异常")
     if compact:
+        # R2-A40：对齐 ExecutionDetail 真实 schema 字段，不再投影不存在的别名。
         summary_keys = (
             "id",
             "task_id",
@@ -126,8 +143,12 @@ async def execution_trace(
             "total_score",
             "turns_used",
             "max_turns",
-            "duration_ms",
-            "failure_reason",
+            "latency_ms",
+            "started_at",
+            "finished_at",
+            "error_message",
+            "error_kind",
+            "termination_status",
             "manual_issue_type",
             "manual_root_cause",
         )
@@ -380,7 +401,7 @@ async def task_export_info(
     *,
     task_id: int,
     format: Literal["jsonl", "xlsx"] = "jsonl",
-    compress: Literal["none", "gzip"] = "gzip",
+    compress: Literal["none", "gzip"] = "none",
     verdict: str | None = None,
     include: str | None = None,
     latest_per_case: bool = True,
@@ -418,7 +439,8 @@ async def task_export_info(
         else (".jsonl.gz" if compress == "gzip" else ".jsonl")
     )
     return McpToolResult(
-        summary=f"任务 {task_id} 导出信息已生成（{format}{suffix}，60 秒内有效）",
+        # R2-A42：summary 只输出完整文件扩展名，避免 xlsx.xlsx / jsonl.jsonl.gz。
+        summary=f"任务 {task_id} 导出信息已生成（{suffix}，60 秒内有效）",
         data={
             "format": format,
             "compress": compress,
@@ -735,7 +757,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     async def get_task_export_info_tool(
         task_id: int,
         format: Literal["jsonl", "xlsx"] = "jsonl",
-        compress: Literal["none", "gzip"] = "gzip",
+        compress: Literal["none", "gzip"] = "none",
         verdict: str | None = None,
         include: str | None = None,
         latest_per_case: bool = True,
