@@ -51,7 +51,7 @@ _URL_PATTERN = re.compile(
     r"(?:[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+"
     r"|(?<![\w:/])/[^\s'\"<>]*(?:[?;&#%][^\s'\"<>]+)"
     r"|(?<![\w:/])\?[^\s'\"<>]+"
-    r"|(?<![\w:/])[^\s'\"<>]*%(?:25)*(?:3[bB]|26|23)[^\s'\"<>]*)"
+    r"|(?<![\w:/])[^\s'\"<>]*%(?:25)*(?:3[bBfF]|26|23)[^\s'\"<>]*)"
 )
 # R5-A05：覆盖 Basic / 任意 Auth scheme 及 JSON 形式（"authorization": "Bearer ..."）。
 _AUTH_HEADER_PATTERN = re.compile(

@@ -79,6 +79,9 @@ _NON_SECRET_EXACT_KEYS: frozenset[str] = frozenset(
         # R7-A03：对齐 mcp/formatter.py 的 LLM / 统计类 token 键，数值保留不脱敏
         "simulator_tokens",
         "judge_tokens",
+        # R8-A04：补齐 judge 对称统计键
+        "judge_prompt_tokens",
+        "judge_completion_tokens",
         "simulator_prompt_tokens",
         "simulator_completion_tokens",
         "input_tokens",
@@ -132,17 +135,25 @@ _SENSITIVE_DIFF_ROOTS: frozenset[str] = frozenset(
 
 
 def _diff_path_is_sensitive(path: str) -> bool:
-    """判断字段级 Diff 的路径是否涉及敏感字段（R4-A12）。"""
+    """判断字段级 Diff 的路径是否涉及敏感字段（R4-A12 / R8-A04 / R8-A05）。
+
+    按 ``.`` / ``[`` / ``]`` 分段但保留段内的 ``-``（复合敏感键 ``api-key`` /
+    ``X-API-Key`` 必须整体识别）；非敏感数值统计键（``judge_tokens`` /
+    ``revoked-tokens`` / ``token-id`` 等）显式放行，避免 diff wrapper 过度掩码。
+    """
     text = str(path or "")
     if not text:
         return False
-    root = text.split(".", 1)[0].split("[", 1)[0].strip().lower()
+    root = text.split(".", 1)[0].split("[", 1)[0].strip().strip("'\"").lower()
     if root in _SENSITIVE_DIFF_ROOTS:
         return True
-    for token in re.split(r"[.\-\[\]\s]+", text):
-        if not token or token.isdigit():
+    for token in re.split(r"[.\[\]]+", text):
+        cleaned = token.strip().strip("\"'`")
+        if not cleaned or cleaned.isdigit():
             continue
-        if is_secret_key(token) or is_sensitive_object_key(token):
+        if is_non_sensitive_numeric_key(cleaned):
+            continue
+        if is_secret_key(cleaned) or is_sensitive_object_key(cleaned):
             return True
     return False
 
@@ -210,7 +221,10 @@ def redact_payload(value: Any) -> Any:
                 # ARCH-009 P2-04：用例请求变量可能含手机号 / Token，仅保留键名。
                 cleaned[key_text] = _mask_variable_container(item)
                 continue
-            if key_text.lower() in _COOKIE_TEMPLATE_KEYS and isinstance(item, dict):
+            if (
+                _normalize_approval_key(key_text) in _COOKIE_TEMPLATE_KEYS
+                and isinstance(item, dict)
+            ):
                 # AUDIT-039：cookies_template 本身不是密钥（含 ``{{var}}`` 模板引用），
                 # 但其中直接写死的字面量 Cookie 值仍按敏感处理，仅保留键名与模板引用。
                 cleaned[key_text] = {
@@ -239,9 +253,28 @@ def redact_payload(value: Any) -> Any:
     return value
 
 
+def _canonicalize_cookie_template_keys(value: Any) -> Any:
+    """R8-A02：canonical_hash 将 cookie template 键变体归一到下划线形式。"""
+    if isinstance(value, dict):
+        canonical: dict[Any, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            normalized_key = _normalize_approval_key(key_text)
+            canonical_key = (
+                normalized_key
+                if normalized_key in _COOKIE_TEMPLATE_KEYS
+                else key
+            )
+            canonical[canonical_key] = _canonicalize_cookie_template_keys(item)
+        return canonical
+    if isinstance(value, list):
+        return [_canonicalize_cookie_template_keys(item) for item in value]
+    return value
+
+
 def canonical_hash(data: Any) -> str:
     """对非敏感字段做规范化 JSON 摘要（严禁包含明文密钥）。"""
-    cleaned = redact_payload(data)
+    cleaned = _canonicalize_cookie_template_keys(redact_payload(data))
     raw = json.dumps(cleaned, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 

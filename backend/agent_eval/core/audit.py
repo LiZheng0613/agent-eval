@@ -87,6 +87,9 @@ _AUDIT_NON_SENSITIVE_KEYS: frozenset[str] = frozenset(
         # R7-A03：LLM / 统计类 token 键与审批白名单保持同一口径
         "simulator_tokens",
         "judge_tokens",
+        # R8-A04：补齐 judge 对称统计键
+        "judge_prompt_tokens",
+        "judge_completion_tokens",
         "simulator_prompt_tokens",
         "simulator_completion_tokens",
         "input_tokens",

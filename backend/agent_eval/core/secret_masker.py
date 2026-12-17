@@ -262,14 +262,16 @@ def mask_cookies_template(mapping: dict[str, Any] | None) -> dict[str, Any] | No
 
 _URL_CREDENTIAL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s@]*:)[^/\s@]+(@)")
 
-#: R7-A05：单层 / 多层百分号编码的矩阵 / 查询 / 片段分隔符（``%3B`` / ``%26`` /
-#: ``%23`` / ``%253B`` / ``%2526`` / ``%2523`` 等）。
-_ENCODED_SEPARATOR_PATTERN = r"%(?:25)*(?:3[bB]|26|23)"
+#: R7-A05 / R8-A07：单层 / 多层百分号编码的矩阵 / 查询 / 片段分隔符（``%3B`` /
+#: ``%26`` / ``%23`` / ``%3F`` 及多层 ``%253B`` / ``%2526`` / ``%2523`` / ``%253F``）。
+_ENCODED_SEPARATOR_PATTERN = r"%(?:25)*(?:3[bBfF]|26|23)"
 _PARAM_ASSIGN_RE = re.compile(r"=|%(?:25)*3[dD]", re.IGNORECASE)
+#: R8-A07：与 environments.py 对齐（5 轮）后仍残留百分号编码的键，fail-closed 掩码。
+_RESIDUAL_ENCODED_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 
 
-def _bounded_unquote_key(value: str, *, rounds: int = 4) -> str:
-    """R7-A05：对参数键做有界解码，覆盖多层编码键名。"""
+def _bounded_unquote_key(value: str, *, rounds: int = 5) -> str:
+    """R7-A05 / R8-A07：对参数键做有界解码（5 轮），覆盖多层编码键名。"""
     text = value
     for _ in range(rounds):
         decoded = unquote_plus(text)
@@ -279,8 +281,8 @@ def _bounded_unquote_key(value: str, *, rounds: int = 4) -> str:
     return text
 
 
-def _mask_delimited_params(section: str, *, separators: str = "&;") -> str:
-    """按字面 / 编码分隔符扫描参数并掩码敏感键值（R5-A05 / R7-A05）。"""
+def _mask_delimited_params(section: str, *, separators: str = "&;?") -> str:
+    """按字面 / 编码分隔符扫描参数并掩码敏感键值（R5-A05 / R7-A05 / R8-A07）。"""
     if not section:
         return section
     split_re = re.compile(
@@ -299,7 +301,7 @@ def _mask_delimited_params(section: str, *, separators: str = "&;") -> str:
         if not value:
             continue
         decoded_key = _bounded_unquote_key(key).strip()
-        if is_sensitive_key(decoded_key):
+        if _RESIDUAL_ENCODED_RE.search(decoded_key) or is_sensitive_key(decoded_key):
             parts[index] = f"{key}{assign}{quote_plus(MASK)}"
     return "".join(parts)
 
@@ -347,9 +349,13 @@ def mask_url_credentials(url: str | None) -> str:
             netloc = f"{MASK}@{hostport}"
 
     path = _mask_path_matrix(parsed.path)
-    query = _mask_delimited_params(parsed.query, separators="&;") if parsed.query else parsed.query
+    query = (
+        _mask_delimited_params(parsed.query, separators="&;?")
+        if parsed.query
+        else parsed.query
+    )
     fragment = (
-        _mask_delimited_params(parsed.fragment, separators="&;")
+        _mask_delimited_params(parsed.fragment, separators="&;?")
         if parsed.fragment
         else parsed.fragment
     )

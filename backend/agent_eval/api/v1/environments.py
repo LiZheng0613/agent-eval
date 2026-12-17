@@ -268,29 +268,31 @@ def _has_path_credentials(raw: Any) -> bool:
         for section in (decoded_path, decoded_query, decoded_fragment)
     ):
         return True
-    # R7-A04：解码后出现的 ``#``（含 ``%23`` 产生）按 fragment 重新切分并扫描，
-    # 避免 ``/chat%23key=SECRET`` 粘连绕过短键凭据识别。
-    decoded_head, _hash, decoded_path_fragment = decoded_path.partition("#")
-    path_only, _sep, encoded_query = decoded_head.partition("?")
-    decoded_query_head, _qhash, decoded_query_fragment = decoded_query.partition("#")
-    parameter_sections = [
-        decoded_query_head,
-        decoded_fragment,
-        encoded_query,
-        decoded_path_fragment,
-        decoded_query_fragment,
-    ]
-    for section in parameter_sections:
+    # R7-A04 / R8-A06：解码后的 path/query/fragment 统一递归按 ``#``/``?``/``&``/``;``
+    # 切分，并识别每一段的 ``=`` 赋值（含编码 ``%3D`` 解码后的多重赋值），
+    # 避免多重 ``#``、fragment 内 ``?`` 与无分隔编码 ``=`` 粘连绕过短键凭据识别。
+    for section in (decoded_path, decoded_query, decoded_fragment):
         if not section:
             continue
-        for pair in re.split(r"[&;]", section.lstrip("?")):
-            if pair and _path_param_has_credential(pair.lstrip("?")):
-                return True
-    # R3-A12 / R4-A07：矩阵参数位于 path 段（/chat;api_key=SECRET 或编码还原后的
-    # /chat;key=SECRET /chat&key=SECRET），扫描全部参数段。
-    for segment in re.split(r"[;&]", path_only):
-        if segment and "=" in segment and _path_param_has_credential(segment):
-            return True
+        for segment in re.split(r"[#?&;]+", section):
+            segment = segment.strip()
+            if not segment:
+                continue
+            if "=" not in segment:
+                decoded_segment = unquote_plus(segment).strip()
+                if (
+                    is_placeholder(decoded_segment)
+                    or "***" in decoded_segment
+                    or _PATH_TEMPLATE_REF_RE.search(decoded_segment)
+                ):
+                    return True
+                continue
+            assignments = segment.split("=")
+            for index in range(len(assignments) - 1):
+                if _path_param_has_credential(
+                    f"{assignments[index]}={assignments[index + 1]}"
+                ):
+                    return True
     return False
 
 

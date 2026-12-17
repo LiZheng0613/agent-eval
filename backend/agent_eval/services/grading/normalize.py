@@ -113,9 +113,16 @@ def _fold_char(char: str) -> str:
 
 
 def _is_invisible_char(char: str) -> bool:
-    """R7-A01：Unicode 不可见 / 格式控制字符（Cf/Cc/Cs 与显式零宽集合）。"""
+    """R7-A01 / R8-A08：Unicode 不可见 / 格式控制字符（Cf/Cc/Cs 与显式零宽集合）。
+
+    空白类控制字符（``\\n`` / ``\\t`` / ``\\r`` / ``\\x0b`` / ``\\x0c`` 等，
+    ``char.isspace()`` 为真）必须保留为 token 边界，不得作为不可见字符删除，
+    否则多行/制表符文本中的独立数字会粘连（``10\\n20`` → ``1020``）。
+    """
     if char in _INVISIBLE_TOKEN_CHARS:
         return True
+    if char.isspace():
+        return False
     return unicodedata.category(char) in {"Cf", "Cc", "Cs"}
 
 
@@ -150,30 +157,47 @@ def normalize_text(text: str | None) -> str:
 
 
 def normalize_date_text(text: str | None) -> str:
-    """R6-A01 / R7-A02：日期匹配归一化：剥离零宽/控制字符，各类破折号/负号统一为 ``-``。"""
+    """R6-A01 / R7-A02 / R8-A03：日期匹配归一化：剥离零宽/控制字符，各类破折号/负号统一为 ``-``。"""
     if not text:
         return ""
     chars: list[str] = []
-    for char in unicodedata.normalize("NFKC", str(text)):
+
+    def _append_char(char: str) -> None:
         if _is_invisible_char(char):
-            continue
+            return
         if (
             char in _DATE_DASH_CHARS
             or char in _SYMBOL_SEPARATOR_CHARS
             or unicodedata.category(char) == "Pd"
         ):
             chars.append("-")
-            continue
+            return
         chars.append(char)
+
+    for raw_char in str(text):
+        # R8-A03：先在原始码点上识别符号/修饰符（U+00AF/U+02DC 整体 NFKC 会分解为
+        # 「空格 + 组合符」而丢失分隔符语义），再逐字符 NFKC 折叠其余兼容字符。
+        if (
+            raw_char in _DATE_DASH_CHARS
+            or raw_char in _SYMBOL_SEPARATOR_CHARS
+            or unicodedata.category(raw_char) == "Pd"
+        ):
+            chars.append("-")
+            continue
+        if _is_invisible_char(raw_char):
+            continue
+        for folded in unicodedata.normalize("NFKC", raw_char):
+            _append_char(folded)
     return re.sub(r"-{2,}", "-", "".join(chars)).lower()
 
 
 def normalize_for_token_match(text: str | None) -> str:
-    """R6-A01 / R7-A01：数字/ASCII token 匹配专用归一化。
+    """R6-A01 / R7-A01 / R8-A08：数字/ASCII token 匹配专用归一化。
 
     仅剥离不可见 / 格式控制字符（``1\\u200b0`` → ``10``）；可见范围/标点分隔符
-    （``~`` / ``—`` / ``～`` / ``…`` / ``〜`` 等）保持为词边界，严禁跨数字粘连合并
-    （``范围 10~20 元`` 仍提取 ``[10, 20]`` 而非 ``1020``）。
+    （``~`` / ``—`` / ``～`` / ``…`` / ``〜`` 等）与空白控制字符（``\\n`` /
+    ``\\t`` / ``\\r`` 等）保持为词边界，严禁跨数字粘连合并（``范围 10~20 元``
+    仍提取 ``[10, 20]``、``10\\n20`` 仍提取 ``[10, 20]`` 而非 ``1020``）。
     """
     if not text:
         return ""
