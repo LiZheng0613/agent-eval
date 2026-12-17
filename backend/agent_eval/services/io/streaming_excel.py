@@ -123,8 +123,15 @@ def _distribution_text(counter: dict[str, int]) -> str:
 class _TaskStreamAccumulator:
     """任务结果流式导出期间边读边聚合概览/问题清单所需数据（R4-A11）。"""
 
-    def __init__(self, *, borderline_score: float) -> None:
+    def __init__(
+        self,
+        *,
+        borderline_score: float,
+        history_rates: dict[int, str] | None = None,
+    ) -> None:
         self.borderline_score = borderline_score
+        # R5-A17：流式问题清单必须传入「近10次通过率(全库)」历史通过率数据。
+        self.history_rates = dict(history_rates or {})
         self.version_info: dict[str, Any] = {
             "simulator_template_version": None,
             "judge_template_version": None,
@@ -191,7 +198,11 @@ class _TaskStreamAccumulator:
 
         meta = issue_candidate_meta(row, borderline_score=self.borderline_score)
         if meta is not None:
-            issue_rows = build_issue_rows([row], borderline_score=self.borderline_score)
+            issue_rows = build_issue_rows(
+                [row],
+                borderline_score=self.borderline_score,
+                history_rates=self.history_rates,
+            )
             if issue_rows:
                 self.issue_candidates.append(((meta[0], meta[1], meta[2]), issue_rows[0]))
 
@@ -241,7 +252,10 @@ async def write_task_results_workbook(
     issue_links = {key: value for key, value in hyperlinks.items() if value}
     result_links = dict(issue_links)
 
-    accumulator = _TaskStreamAccumulator(borderline_score=borderline_score)
+    accumulator = _TaskStreamAccumulator(
+        borderline_score=borderline_score,
+        history_rates=history_rates,
+    )
     row_count = 0
 
     def _flush_batch(batch: list[dict[str, Any]]) -> None:

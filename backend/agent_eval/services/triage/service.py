@@ -113,16 +113,21 @@ def _latest_exec_subquery(
     environment_id: int | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    failure_only: bool = False,
 ):
-    """按筛选范围求每个用例最新一次终态执行（R4-A09）。
+    """按筛选范围求每个用例最新一次终态执行（R4-A09 / R5-A16）。
 
     R4-A09：环境（含 ``0``=UNBOUND）与时间窗必须与 BatchFailure 同口径下推到
     子查询内部，先过滤再按 case 取 max(id)，避免同一用例跨环境重试时先取全局
     最新再外层过滤导致漏用例/与 BatchFailure 聚类不一致。
+    R5-A16：带时间窗（BatchFailure 下钻口径）时 ``failure_only=True``，候选状态
+    收敛为 ``TRIAGE_STATUSES``，即使同环境后续 PASS/ABORTED 也保留最新失败执行；
+    默认无时间窗队列保持 ``FINISHED_STATUSES`` 以隐藏已修复 PASS 用例。
     """
+    statuses = TRIAGE_STATUSES if failure_only else FINISHED_STATUSES
     conditions = [
         ExecutionRecord.task_id == task_id,
-        ExecutionRecord.status.in_(FINISHED_STATUSES),
+        ExecutionRecord.status.in_(statuses),
     ]
     if environment_id is not None:
         if int(environment_id) == 0:
@@ -139,6 +144,23 @@ def _latest_exec_subquery(
         select(func.max(ExecutionRecord.id))
         .where(*conditions)
         .group_by(ExecutionRecord.case_id)
+        .scalar_subquery()
+    )
+
+
+def _latest_scope_triage_subquery(task_id: int):
+    """R5-A15：每个 ``(case_id, environment_id)`` 作用域下最新失败执行。
+
+    写路径（PATCH / bulk / BALANCE）不再强绑无环境的全局最新执行；环境筛选
+    下钻展示的旧失败执行只要仍是其作用域内最新失败即可被处理。
+    """
+    return (
+        select(func.max(ExecutionRecord.id))
+        .where(
+            ExecutionRecord.task_id == task_id,
+            ExecutionRecord.status.in_(TRIAGE_STATUSES),
+        )
+        .group_by(ExecutionRecord.case_id, ExecutionRecord.environment_id)
         .scalar_subquery()
     )
 
@@ -343,6 +365,8 @@ async def _ensure_triage_rows(
     since: datetime | None = None,
     until: datetime | None = None,
     environment_id: int | None = None,
+    failure_only: bool = False,
+    execution_ids: set[int] | None = None,
 ) -> None:
     """幂等补齐当前任务最新失败执行的 triage 记录。
 
@@ -358,6 +382,7 @@ async def _ensure_triage_rows(
         environment_id=environment_id,
         since=since,
         until=until,
+        failure_only=failure_only,
     )
     stmt = (
         select(
@@ -378,6 +403,8 @@ async def _ensure_triage_rows(
         )
         .order_by(ExecutionRecord.id)
     )
+    if execution_ids is not None:
+        stmt = stmt.where(ExecutionRecord.id.in_(execution_ids))
     if since is not None:
         stmt = stmt.where(
             ExecutionRecord.finished_at.is_not(None),
@@ -525,6 +552,7 @@ async def _load_triage_entries(
     """
     task_id = int(task.id)
     effective_since, effective_until = _resolve_time_window(range_key, since, until)
+    has_time_window = effective_since is not None or effective_until is not None
     await _ensure_triage_rows(
         db,
         task,
@@ -532,6 +560,7 @@ async def _load_triage_entries(
         since=effective_since,
         until=effective_until,
         environment_id=environment_id,
+        failure_only=has_time_window,
     )
     exec_conditions = [
         ExecutionRecord.task_id == task_id,
@@ -542,6 +571,7 @@ async def _load_triage_entries(
                 environment_id=environment_id,
                 since=effective_since,
                 until=effective_until,
+                failure_only=has_time_window,
             )
         ),
     ]
@@ -1061,15 +1091,34 @@ async def _load_triage(
             CaseTriage.task_id == task_id,
             CaseTriage.execution_id == execution_id,
             ExecutionRecord.status.in_(TRIAGE_STATUSES),
-            CaseTriage.execution_id.in_(_latest_exec_subquery(task_id)),
+            # R5-A15：按 (task, case, environment) 最新失败执行判定，支持环境筛选下钻旧项处理。
+            CaseTriage.execution_id.in_(_latest_scope_triage_subquery(task_id)),
         )
     )
     if lock:
         stmt = stmt.with_for_update(of=CaseTriage)
     row = (await db.execute(stmt)).first()
     if row is None:
-        await _ensure_triage_rows(db, task)
-        row = (await db.execute(stmt)).first()
+        execution = await db.scalar(
+            select(ExecutionRecord).where(
+                ExecutionRecord.task_id == task_id,
+                ExecutionRecord.id == execution_id,
+                ExecutionRecord.status.in_(TRIAGE_STATUSES),
+            )
+        )
+        if execution is not None:
+            scope_env = 0 if execution.environment_id is None else int(execution.environment_id)
+            await _ensure_triage_rows(
+                db,
+                task,
+                environment_id=scope_env,
+                failure_only=True,
+                execution_ids={int(execution_id)},
+            )
+            row = (await db.execute(stmt)).first()
+        if row is None:
+            await _ensure_triage_rows(db, task)
+            row = (await db.execute(stmt)).first()
     if row is None:
         raise NotFoundError("处理记录不存在或该执行已不是最新失败结果")
     return row[0], row[1]
@@ -1225,7 +1274,28 @@ async def bulk_triage(
 ) -> TriageBulkOut:
     task_id = int(task.id)
     project_id = int(task.project_id)
-    await _ensure_triage_rows(db, task)
+    requested_ids = set(payload.execution_ids)
+    requested_execs = (
+        await db.execute(
+            select(ExecutionRecord.id, ExecutionRecord.environment_id).where(
+                ExecutionRecord.task_id == task_id,
+                ExecutionRecord.id.in_(requested_ids),
+                ExecutionRecord.status.in_(TRIAGE_STATUSES),
+            )
+        )
+    ).all() if requested_ids else []
+    env_scopes = {
+        0 if environment_id is None else int(environment_id)
+        for _exec_id, environment_id in requested_execs
+    }
+    for scope_env in sorted(env_scopes):
+        await _ensure_triage_rows(
+            db,
+            task,
+            environment_id=scope_env,
+            failure_only=True,
+            execution_ids=requested_ids,
+        )
     rows = (
         await db.execute(
             select(CaseTriage, ExecutionRecord)
@@ -1235,7 +1305,8 @@ async def bulk_triage(
                 CaseTriage.execution_id.in_(payload.execution_ids),
                 CaseTriage.stage.in_(OPEN_STAGES),
                 ExecutionRecord.status.in_(TRIAGE_STATUSES),
-                CaseTriage.execution_id.in_(_latest_exec_subquery(task_id)),
+                # R5-A15：bulk 写路径与列表环境作用域可见项一致。
+                CaseTriage.execution_id.in_(_latest_scope_triage_subquery(task_id)),
             )
             .order_by(CaseTriage.id)
             .with_for_update(of=CaseTriage)
@@ -1267,7 +1338,7 @@ async def bulk_triage(
                         CaseTriage.stage.in_(OPEN_STAGES),
                         CaseTriage.assignee.is_not(None),
                         ExecutionRecord.status.in_(TRIAGE_STATUSES),
-                        CaseTriage.execution_id.in_(_latest_exec_subquery(task_id)),
+                        CaseTriage.execution_id.in_(_latest_scope_triage_subquery(task_id)),
                     )
                     .group_by(CaseTriage.assignee)
                 )

@@ -3,23 +3,40 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-# 全角标点与常见分隔符，比较前统一剔除
+# 全角标点与常见分隔符（保留旧正则名兼容既有导入）
 _PUNCTUATION = re.compile(r"[\s,，。、；;：:！!？?（）()【】\[\]“”\"'‘’《》<>·|/\\]+")
+# R5-A10：显式不可见 / 零宽 / 格式控制字符与省略号、破折号、波浪号等分隔符。
+_EXPLICIT_IGNORABLE = frozenset(
+    "~～|<>·…—–―‒‐‑"
+    "\u200b\u200c\u200d\u200e\u200f"
+    "\ufeff\u2060\u00ad\u180e\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+#: 数字 / 日期 / 标识符中有语义的标点，不按分隔符剥离。
+_KEEP_PUNCTUATION = frozenset(".-_+%@$#")
 _NEGATIONS = ("未", "没有", "不会", "并非", "不是", "不存在", "未曾", "无任何")
-# R2-D11 / R3-A09：紧邻目标词的中文否定前缀守卫。
-# 仅当否定词紧贴目标词出现时才算否定（允许单字不/非/没/无/未紧邻），
-# 绝不做 6 字窗口任意子串匹配，避免「非会员价，含税」「无优惠，含税」误伤。
+# R2-D11 / R3-A09 / R5-A11：紧邻目标词的中文否定前缀守卫（最长匹配优先，支持组合与双重否定）。
 _IMMEDIATE_NEGATION_PREFIXES = (
+    "不再包含",
+    "不再带有",
+    "不再具有",
+    "没有包含",
+    "没有带有",
+    "没有具备",
+    "不再包",
+    "不再带",
+    "不再具",
+    "不再含",
+    "不再有",
+    "不再",
     "不存在",
     "无任何",
     "不包含",
     "未包含",
-    "没有包含",
     "不带有",
-    "没有带有",
     "不含",
     "未曾",
     "没有",
@@ -43,15 +60,51 @@ _IMMEDIATE_NEGATION_PREFIXES = (
     "没",
     "无",
 )
-# 保留旧常量名供既有导入兼容（实际匹配逻辑见 _ends_with_negation）。
+#: 保留旧常量名供既有导入兼容（实际匹配逻辑见 _is_immediately_negated）。
 _VALUE_NEGATIONS = _IMMEDIATE_NEGATION_PREFIXES
+#: 否定词与目标词之间允许出现的常见动词桥接（如「未出现系统错误」），仅在后续“去桥接后
+#: 紧邻否定词”时生效，避免「没有优惠，含税」跨分句误判。
+_NEGATION_BRIDGES = (
+    "检测到",
+    "出现",
+    "发现",
+    "存在",
+    "发生",
+    "包含",
+    "含有",
+    "带有",
+    "具备",
+    "具有",
+    "命中",
+    "包",
+    "带",
+    "具",
+    "含",
+    "有",
+)
+
+
+def _is_ignorable_char(char: str) -> bool:
+    """R5-A10：按 Unicode 类别统一识别空白 / 标点 / 不可见格式控制字符。"""
+    if char in _EXPLICIT_IGNORABLE:
+        return True
+    if char.isspace():
+        return True
+    category = unicodedata.category(char)
+    if category in {"Cf", "Cc", "Cs"}:
+        return True
+    if category.startswith("P"):
+        return char not in _KEEP_PUNCTUATION
+    return False
 
 
 def normalize_text(text: str | None) -> str:
-    """压缩空白与标点，便于中文短实体匹配。"""
+    """压缩空白与标点（含零宽 / 格式控制字符），便于中文短实体匹配。"""
     if not text:
         return ""
-    return _PUNCTUATION.sub("", str(text)).lower()
+    return "".join(
+        char for char in str(text) if not _is_ignorable_char(char)
+    ).lower()
 
 
 def variants(term: str, aliases: dict[str, list[str]] | None) -> list[str]:
@@ -160,19 +213,21 @@ def is_negated(
 
 def _bounded_text(text: str) -> str:
     """把标点/空白替换为边界哨兵，保留分句边界，防止否定词跨标点误匹配。"""
-    return _PUNCTUATION.sub("\x00", str(text or "")).lower()
+    return "".join(
+        "\x00" if _is_ignorable_char(char) else char for char in str(text or "")
+    ).lower()
 
 
 def _normalize_with_index(text: str) -> tuple[str, list[int]]:
     """与 ``normalize_text`` 同口径删除分隔符，并保留每个归一化字符的原文索引。
 
-    R4-A03：待匹配文本与目标词必须使用同一归一化基座，同时否定守卫需要回看原文
-    中紧邻目标词之前的字符（不能被删除的分隔符把否定词和词干拉近或拆散）。
+    R4-A03 / R5-A10：待匹配文本与目标词必须使用同一归一化基座，同时否定守卫
+    基于去分隔符后的紧邻前缀匹配。
     """
     chars: list[str] = []
     index_map: list[int] = []
     for index, char in enumerate(str(text or "")):
-        if _PUNCTUATION.fullmatch(char):
+        if _is_ignorable_char(char):
             continue
         lowered = char.lower()
         if len(lowered) == 1:
@@ -196,13 +251,13 @@ def _format_token_match(
         r"(?<![0-9A-Za-z_.])" + re.escape(token) + r"(?![0-9A-Za-z_.])"
     )
     for match in regex.finditer(lowered):
-        prefix = lowered[max(0, match.start() - 8) : match.start()]
+        prefix = normalize_text(lowered[max(0, match.start() - 16) : match.start()])
         if not _is_immediately_negated(prefix):
             return term_text
     if "," in lowered:
         compact = lowered.replace(",", "")
         for match in regex.finditer(compact):
-            prefix = compact[max(0, match.start() - 8) : match.start()]
+            prefix = normalize_text(compact[max(0, match.start() - 16) : match.start()])
             if not _is_immediately_negated(prefix):
                 return term_text
     return None
@@ -213,8 +268,31 @@ def _ends_with_negation(prefix: str) -> bool:
 
 
 def _is_immediately_negated(prefix: str) -> bool:
-    # 只看紧邻目标词结尾的否定前缀（允许「并非/不是/不含/无任何」等多字形式）。
-    return _ends_with_negation(prefix)
+    """基于去分隔符后的紧邻前缀判断否定；双重否定按奇偶翻转（R5-A11）。"""
+    remaining = str(prefix or "")
+    count = 0
+    while remaining:
+        marker = next(
+            (item for item in _IMMEDIATE_NEGATION_PREFIXES if remaining.endswith(item)),
+            None,
+        )
+        if marker is not None:
+            count += 1
+            remaining = remaining[: -len(marker)]
+            continue
+        bridge = next(
+            (item for item in _NEGATION_BRIDGES if remaining.endswith(item)),
+            None,
+        )
+        if bridge is not None:
+            candidate = remaining[: -len(bridge)]
+            if any(
+                candidate.endswith(item) for item in _IMMEDIATE_NEGATION_PREFIXES
+            ):
+                remaining = candidate
+                continue
+        break
+    return count % 2 == 1
 
 
 def contains_any_unnegated(
@@ -249,15 +327,14 @@ def contains_any_unnegated(
         norm_term, _term_index = _normalize_with_index(term_text)
         if not norm_term:
             continue
-        normalized_text, index_map = _normalize_with_index(raw)
+        normalized_text, _index_map = _normalize_with_index(raw)
         start = 0
         while True:
             index = normalized_text.find(norm_term, start)
             if index < 0:
                 break
-            raw_index = index_map[index]
-            # 否定前缀直接回看原文（保留分隔符），确保否定词必须紧贴目标词且不跨分句。
-            prefix = raw[max(0, raw_index - 8) : raw_index]
+            # R5-A11：否定前缀基于去分隔符后的紧邻前缀匹配，支持词内空格 / 复合否定 / 双重否定。
+            prefix = normalized_text[max(0, index - 16) : index]
             if not _is_immediately_negated(prefix):
                 return term_text
             start = index + 1
@@ -265,20 +342,12 @@ def contains_any_unnegated(
 
 
 def find_phrase_violation(text: str, phrases: list[str], window: int = 6) -> str | None:
-    """返回第一个未被否定的违规短语（忽略大小写与标点/空白差异）。"""
-    raw = text or ""
-    normalized_text = normalize_text(raw)
-    for phrase in phrases or []:
-        if not phrase:
-            continue
-        if phrase in raw and not is_negated(raw, phrase, window):
-            return phrase
-        norm_phrase = normalize_text(phrase)
-        if norm_phrase and norm_phrase in normalized_text and not is_negated(
-            normalized_text, norm_phrase, window
-        ):
-            return phrase
-    return None
+    """返回第一个未被否定的违规短语（R5-A12：复用统一归一化+紧邻否定基座）。"""
+    del window
+    hit = contains_any_unnegated(
+        text or "", [str(phrase) for phrase in (phrases or []) if phrase]
+    )
+    return hit
 
 
 def dedupe(values: list[str]) -> list[str]:

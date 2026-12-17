@@ -560,8 +560,12 @@ class BatchScheduler:
                     return False
                 previous_control_state = task.control_state
                 previous_start_requested_at = task.start_requested_at
+                start_requested_written = False
+                written_start_requested_at: datetime | None = None
                 if task.start_requested_at is None:
                     task.start_requested_at = now()
+                    start_requested_written = True
+                    written_start_requested_at = task.start_requested_at
                     await db.commit()
             previous_store_state = state
             token = uuid.uuid4().hex
@@ -578,19 +582,53 @@ class BatchScheduler:
                 logger.info("数据库运行租约被占用，跳过启动 task=%s", task_id)
                 return False
 
-            async def _rollback_start() -> None:
+            async def _rollback_start(*, restore_control: bool = False) -> None:
+                """R5-A13：失败回滚不得覆盖并发写入的 ABORTING。
+
+                * 不再无条件恢复 ``previous_store_state`` / ``previous_control_state``；
+                * 行锁内仅当 ``start_requested_at`` 仍为本次写入值时条件恢复；
+                * 仅当 ``restore_control=True``（transition 已写入 RUNNING 后同步 DB
+                  失败）时按条件回滚控制面；先完成 DB 条件回滚，再释放租约与分布式锁。
+                """
+                async with SessionLocal() as restore_db:
+                    row = (
+                        await restore_db.execute(
+                            select(BatchTask)
+                            .where(BatchTask.id == task_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if row is not None:
+                        changed = False
+                        if (
+                            start_requested_written
+                            and written_start_requested_at is not None
+                            and row.start_requested_at == written_start_requested_at
+                        ):
+                            row.start_requested_at = previous_start_requested_at
+                            changed = True
+                        if (
+                            restore_control
+                            and str(row.control_state or "")
+                            == ControlState.RUNNING.value
+                        ):
+                            row.control_state = previous_control_state
+                            changed = True
+                        if changed:
+                            await restore_db.commit()
+                if restore_control:
+                    current_state = await control_store.get_state(task_id)
+                    if current_state == ControlState.RUNNING.value:
+                        if previous_store_state is None:
+                            await control_store.clear(task_id)
+                        else:
+                            await control_store.transition(
+                                task_id,
+                                previous_store_state,
+                                expected={ControlState.RUNNING.value},
+                            )
                 await self._release_run_lease(task_id, token)
                 await control_store.release_lock(self._task_lock_name(task_id), token)
-                if previous_store_state is None:
-                    await control_store.clear(task_id)
-                else:
-                    await control_store.set_state(task_id, previous_store_state)
-                async with SessionLocal() as restore_db:
-                    row = await restore_db.get(BatchTask, task_id)
-                    if row is not None:
-                        row.control_state = previous_control_state
-                        row.start_requested_at = previous_start_requested_at
-                        await restore_db.commit()
 
             # 在任务内锁保护下同步将控制面置为 RUNNING（仅当非 ABORTING），
             # 消除 retry-failed/resume 启动后控制面仍停留在旧终态导致 abort() 丢失的竞态窗口。
@@ -602,7 +640,7 @@ class BatchScheduler:
                     expected={None, "RUNNING", "FINISHED", "FAILED", "ABORTED"},
                 )
                 if not transitioned:
-                    await _rollback_start()
+                    await _rollback_start(restore_control=False)
                     logger.warning(
                         "控制面状态切换失败，跳过启动 task=%s state=%s",
                         task_id,
@@ -616,7 +654,7 @@ class BatchScheduler:
                             row.control_state = ControlState.RUNNING.value
                             await db.commit()
                 except Exception:
-                    await _rollback_start()
+                    await _rollback_start(restore_control=True)
                     logger.exception("同步任务控制态失败，已回滚启动 task=%s", task_id)
                     return False
             else:

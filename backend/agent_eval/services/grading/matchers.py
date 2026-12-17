@@ -14,7 +14,6 @@ from agent_eval.services.grading.normalize import (
     candidate_in,
     contains_any,
     contains_any_unnegated,
-    find_phrase_violation,
     money_tolerance,
     normalize_text,
     to_decimal,
@@ -391,9 +390,11 @@ def match_banned(
         return None
     text = answer or ""
     if kind in {"text", "boolean"}:
-        return find_phrase_violation(
+        # R5-A12：与 set/topk 统一复用 contains_any_unnegated 归一化 + 紧邻否定基座。
+        hit = contains_any_unnegated(
             text, _value_variants(str(fact.value), fact_aliases, aliases)
         )
+        return str(hit) if hit is not None else None
     if kind == "date":
         # 仅比较完整日期（年月日）：年月前缀相同不算命中（2025-03-05 ≠ 2025-03-06）
         normalized_expected = normalize_text(str(fact.value))

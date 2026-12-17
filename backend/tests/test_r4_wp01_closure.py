@@ -22,6 +22,7 @@ from agent_eval.api.v1 import ws as ws_module
 from agent_eval.api.v1.environments import _has_path_credentials
 from agent_eval.core.audit import sanitize_audit_detail, write_audit
 from agent_eval.core.config import settings
+from agent_eval.core.context import project_context
 from agent_eval.core.control_store import control_store
 from agent_eval.core.event_bus import event_bus
 from agent_eval.core.logging import SecretRedactionFilter, TextFormatter, _redact_text
@@ -536,16 +537,23 @@ async def test_r4_a05_finalize_reads_control_state_inside_task_lock(
 # --------------------------------------------------------------------------- #
 async def test_r4_a06_inline_scheduler_rejects_aborting_and_rolls_back_transition_failure(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setattr(settings, "inline_worker_enabled", True)
     stamp = uuid.uuid4().hex[:8]
     task_id: int | None = None
     case_id: int | None = None
+    project_id: int | None = None
+    project_stage: str | None = None
+    project_domain_id: int | None = None
     try:
         async with open_bypass_session() as db:
             project = (
                 await db.execute(select(Project).where(Project.code == "ask-bill-dev"))
             ).scalar_one()
+            project_id = int(project.id)
+            project_stage = str(project.stage)
+            project_domain_id = int(project.domain_id) if project.domain_id is not None else None
             case = TestCase(
                 project_id=int(project.id),
                 code=f"R4A06-{stamp}",
@@ -574,49 +582,72 @@ async def test_r4_a06_inline_scheduler_rejects_aborting_and_rolls_back_transitio
             task_id = int(task.id)
             await db.commit()
 
-        await control_store.set_state(task_id, ControlState.ABORTING.value)
-        assert await scheduler.start(task_id, resume=True) is False
-        async with open_bypass_session() as db:
-            row = await db.get(BatchTask, task_id)
-            assert row is not None
-            assert row.status == TaskStatus.ABORTED.value
-            assert row.control_state == ControlState.ABORTED.value
-            count = len(
-                (
-                    await db.execute(
-                        select(ExecutionRecord.id).where(
-                            ExecutionRecord.task_id == task_id
+        assert project_id is not None and project_stage is not None
+        # R5-A14：postgres_rls 下必须建立真实项目上下文，否则 scheduler.start 的
+        # SessionLocal 带行锁查询因 RLS 无项目条件查不到任务而虚过。
+        with project_context(project_id, project_stage, domain_id=project_domain_id):
+            await control_store.set_state(task_id, ControlState.ABORTING.value)
+            assert await scheduler.start(task_id, resume=True) is False
+            async with open_bypass_session() as db:
+                row = await db.get(BatchTask, task_id)
+                assert row is not None
+                assert row.status == TaskStatus.ABORTED.value
+                # 守卫在写入任何状态前拒绝，DB 控制位保持原值
+                assert row.control_state == ControlState.ABORTED.value
+                count = len(
+                    (
+                        await db.execute(
+                            select(ExecutionRecord.id).where(
+                                ExecutionRecord.task_id == task_id
+                            )
                         )
-                    )
-                ).scalars().all()
-            )
-            assert count == 0
-        assert task_id not in scheduler._run_tokens
+                    ).scalars().all()
+                )
+                assert count == 0
+            assert task_id not in scheduler._run_tokens
 
-        await control_store.set_state(task_id, ControlState.ABORTED.value)
+            await control_store.set_state(task_id, ControlState.ABORTED.value)
+            transition_calls: list[tuple[str, str]] = []
 
-        async def _transition_false(*_args: Any, **_kwargs: Any) -> bool:
-            return False
+            async def _transition_false(
+                target_task_id: int, new_state: str, **_kwargs: Any
+            ) -> bool:
+                transition_calls.append((str(target_task_id), str(new_state)))
+                # 模拟并发 abort：transition 失败的同时控制面与 DB 已写入 ABORTING
+                await control_store.set_state(task_id, ControlState.ABORTING.value)
+                async with open_bypass_session() as db:
+                    row = await db.get(BatchTask, task_id)
+                    assert row is not None
+                    row.control_state = ControlState.ABORTING.value
+                    await db.commit()
+                return False
 
-        monkeypatch.setattr(control_store, "transition", _transition_false)
-        assert await scheduler.start(task_id, resume=True) is False
-        assert task_id not in scheduler._run_tokens
-        async with open_bypass_session() as db:
-            row = await db.get(BatchTask, task_id)
-            assert row is not None
-            assert row.control_state == ControlState.ABORTED.value
-            assert row.start_requested_at is None
-            count = len(
-                (
-                    await db.execute(
-                        select(ExecutionRecord.id).where(
-                            ExecutionRecord.task_id == task_id
+            monkeypatch.setattr(control_store, "transition", _transition_false)
+            with caplog.at_level("WARNING", logger="agent_eval.services.engine.scheduler"):
+                assert await scheduler.start(task_id, resume=True) is False
+            assert transition_calls == [(str(task_id), ControlState.RUNNING.value)]
+            assert any(
+                "控制面状态切换失败，跳过启动" in record.getMessage()
+                for record in caplog.records
+            ), [record.getMessage() for record in caplog.records]
+            assert task_id not in scheduler._run_tokens
+            async with open_bypass_session() as db:
+                row = await db.get(BatchTask, task_id)
+                assert row is not None
+                # R5-A13：并发写入的 ABORTING 不被无脑回滚成旧终态
+                assert row.control_state == ControlState.ABORTING.value
+                assert row.start_requested_at is None
+                count = len(
+                    (
+                        await db.execute(
+                            select(ExecutionRecord.id).where(
+                                ExecutionRecord.task_id == task_id
+                            )
                         )
-                    )
-                ).scalars().all()
-            )
-            assert count == 0
-        assert await control_store.get_state(task_id) == ControlState.ABORTED.value
+                    ).scalars().all()
+                )
+                assert count == 0
+            assert await control_store.get_state(task_id) == ControlState.ABORTING.value
     finally:
         if task_id is not None:
             await control_store.clear(task_id)
