@@ -521,7 +521,13 @@ class BatchScheduler:
                 return False
             # 状态守卫：普通启动只接受 PENDING；重跑/续做走显式语义。
             async with SessionLocal() as db:
-                task = await db.get(BatchTask, task_id)
+                task = (
+                    await db.execute(
+                        select(BatchTask)
+                        .where(BatchTask.id == task_id)
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
                 if task is None:
                     return False
                 if retry_failed:
@@ -538,15 +544,26 @@ class BatchScheduler:
                     return False
                 if not (retry_failed or resume) and not task_is_run(task):
                     return False
-                if not (retry_failed or resume):
-                    state = await control_store.get_state(task_id)
+                state = await control_store.get_state(task_id)
+                # R4-A06：默认 inline 模式对 retry_failed/resume 同样拒绝
+                # ABORTING（控制面或 DB），避免强制把 DB 写回 RUNNING 覆盖终止意图；
+                # 普通启动（PENDING）保持既有语义：允许带 ABORTING 起 worker 走统一收口。
+                if (retry_failed or resume) and (
+                    state == ControlState.ABORTING.value
+                    or str(task.control_state or "")
+                    == ControlState.ABORTING.value
+                ):
+                    return False
+                if not (retry_failed or resume) and state == "ABORTED":
                     # ABORTED 已是终态，不再拉起；ABORTING 允许启动，让 worker
                     # 走统一的“带终止意图”收口路径，避免卡在 PENDING。
-                    if state == "ABORTED":
-                        return False
+                    return False
+                previous_control_state = task.control_state
+                previous_start_requested_at = task.start_requested_at
                 if task.start_requested_at is None:
                     task.start_requested_at = now()
                     await db.commit()
+            previous_store_state = state
             token = uuid.uuid4().hex
             if not await control_store.acquire_lock(
                 self._task_lock_name(task_id), token, settings.task_run_lock_ttl_seconds
@@ -560,20 +577,50 @@ class BatchScheduler:
                 await control_store.release_lock(self._task_lock_name(task_id), token)
                 logger.info("数据库运行租约被占用，跳过启动 task=%s", task_id)
                 return False
+
+            async def _rollback_start() -> None:
+                await self._release_run_lease(task_id, token)
+                await control_store.release_lock(self._task_lock_name(task_id), token)
+                if previous_store_state is None:
+                    await control_store.clear(task_id)
+                else:
+                    await control_store.set_state(task_id, previous_store_state)
+                async with SessionLocal() as restore_db:
+                    row = await restore_db.get(BatchTask, task_id)
+                    if row is not None:
+                        row.control_state = previous_control_state
+                        row.start_requested_at = previous_start_requested_at
+                        await restore_db.commit()
+
             # 在任务内锁保护下同步将控制面置为 RUNNING（仅当非 ABORTING），
             # 消除 retry-failed/resume 启动后控制面仍停留在旧终态导致 abort() 丢失的竞态窗口。
             if retry_failed or resume:
-                await control_store.transition(
+                # R4-A06：retry/resume 必须确认条件切换真正成功，失败回滚 DB 且不启动 worker。
+                transitioned = await control_store.transition(
                     task_id,
                     ControlState.RUNNING.value,
                     expected={None, "RUNNING", "FINISHED", "FAILED", "ABORTED"},
                 )
-                async with SessionLocal() as db:
-                    row = await db.get(BatchTask, task_id)
-                    if row is not None and str(row.control_state) != ControlState.RUNNING.value:
-                        row.control_state = ControlState.RUNNING.value
-                        await db.commit()
+                if not transitioned:
+                    await _rollback_start()
+                    logger.warning(
+                        "控制面状态切换失败，跳过启动 task=%s state=%s",
+                        task_id,
+                        previous_store_state,
+                    )
+                    return False
+                try:
+                    async with SessionLocal() as db:
+                        row = await db.get(BatchTask, task_id)
+                        if row is not None:
+                            row.control_state = ControlState.RUNNING.value
+                            await db.commit()
+                except Exception:
+                    await _rollback_start()
+                    logger.exception("同步任务控制态失败，已回滚启动 task=%s", task_id)
+                    return False
             else:
+                # 普通启动允许 ABORTING 进入 worker 收口路径；条件切换仅尽力同步控制位。
                 await control_store.transition(
                     task_id,
                     ControlState.RUNNING.value,

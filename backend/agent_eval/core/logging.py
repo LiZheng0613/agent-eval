@@ -47,7 +47,14 @@ _TEXT_CONTEXT_LABELS = (
     ("exec", "execution_id"),
 )
 
-_URL_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+_URL_PATTERN = re.compile(
+    r"(?:[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+"
+    r"|(?<![\w:/])/[^\s'\"<>]*\?[^\s'\"<>]+"
+    r"|(?<![\w:/])\?[^\s'\"<>]+)"
+)
+_AUTH_HEADER_PATTERN = re.compile(
+    r"(?i)\b(authorization|proxy-authorization|x-api-key)\s*([:=])\s*(?:bearer\s+)?[^\s,'\"<>]+"
+)
 _FILENAME_SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -74,9 +81,11 @@ def _redact_text(text: str) -> str:
             (item for item in candidates if len(item) >= 4), key=len, reverse=True
         ):
             redacted = redacted.replace(secret, MASK)
-    return _URL_PATTERN.sub(
+    redacted = _URL_PATTERN.sub(
         lambda match: mask_url_credentials(match.group(0)), redacted
     )
+    # R4-A13：请求头凭据（Authorization / X-API-Key）在 DEBUG / access 日志中同样脱敏。
+    return _AUTH_HEADER_PATTERN.sub(r"\1\2 " + MASK, redacted)
 
 
 class _BaseFormatter(logging.Formatter):

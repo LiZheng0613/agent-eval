@@ -12,6 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser, mcp_internal_channel_var
 from agent_eval.core.logging import get_logger
+from agent_eval.core.secret_masker import (
+    MASK,
+    NON_SENSITIVE_KEY_EXACT,
+    is_placeholder,
+    is_sensitive_key,
+    is_template_reference,
+)
 from agent_eval.db.session import current_project_id, open_bypass_session
 from agent_eval.models.user import SysAuditLog
 
@@ -54,6 +61,85 @@ def _with_token_id(detail: dict[str, Any] | None, token_id: int | None) -> dict[
     return merged
 
 
+_AUDIT_NON_SENSITIVE_KEYS: frozenset[str] = frozenset(
+    {
+        "token_id",
+        "max_tokens",
+        "min_tokens",
+        "max_completion_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "max_input_tokens",
+        "max_output_tokens",
+        "token_limit",
+        "token_count",
+        "tokens_limit",
+        "cookies_template",
+        "cookie_template",
+        "cookie_jar_mode",
+        "token_version",
+        "timeout_seconds",
+        "token_estimate",
+        "estimated_tokens",
+        "run_id",
+        "project_id",
+        "domain_id",
+        "task_id",
+        "execution_id",
+        "case_id",
+    }
+)
+
+
+def _normalized_audit_key(key: Any) -> str:
+    return re.sub(r"[-_\s]", "", str(key or "")).lower()
+
+
+_AUDIT_NON_SENSITIVE_NORMALIZED: frozenset[str] = frozenset(
+    [_normalized_audit_key(item) for item in _AUDIT_NON_SENSITIVE_KEYS]
+    + [_normalized_audit_key(item) for item in NON_SENSITIVE_KEY_EXACT]
+)
+
+
+def sanitize_audit_detail(detail: dict[str, Any] | None) -> dict[str, Any] | None:
+    """统一审计 detail 脱敏（R4-A12）。
+
+    复用审批 ``redact_payload``（覆盖 ``request_variables`` / ``variables`` /
+    敏感键与 diff_snapshots 敏感路径），并叠加 secret_masker 的敏感键口径
+    （``ticket`` / ``key`` / ``sig`` 等）。保留非敏感字段供排障与 token_id 溯源。
+    """
+    if detail is None:
+        return None
+    from agent_eval.services.approvals.handlers.base import is_secret_key, redact_payload
+
+    def _post(node: Any) -> Any:
+        if isinstance(node, dict):
+            cleaned: dict[str, Any] = {}
+            for key, value in node.items():
+                key_text = str(key)
+                normalized = _normalized_audit_key(key_text)
+                if (
+                    normalized not in _AUDIT_NON_SENSITIVE_NORMALIZED
+                    and not isinstance(value, bool)
+                    and value not in (None, "")
+                    and not is_placeholder(value)
+                    and not is_template_reference(value)
+                    and (is_secret_key(key_text) or is_sensitive_key(key_text))
+                ):
+                    cleaned[key_text] = MASK
+                else:
+                    cleaned[key_text] = _post(value)
+            return cleaned
+        if isinstance(node, list):
+            return [_post(item) for item in node]
+        return node
+
+    raw = redact_payload(dict(detail))
+    result = _post(raw)
+    return result if isinstance(result, dict) else {}
+
+
 def write_audit(
     db: AsyncSession,
     *,
@@ -92,7 +178,7 @@ def write_audit(
         user_agent=fit_audit_value("user_agent", user_agent),
         status_code=status_code,
         success=success,
-        detail=_with_token_id(detail, resolved_token_id),
+        detail=_with_token_id(sanitize_audit_detail(detail), resolved_token_id),
     )
     db.add(row)
     return row

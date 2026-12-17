@@ -712,43 +712,112 @@ async def _notification_ack(
 
 async def _revalidate_notification_ws(
     user: CurrentUser, raw_pat: str | None, payload: dict | None
-) -> bool:
+) -> tuple[CurrentUser | None, frozenset[int] | None]:
+    """复验连接身份并返回 fresh CurrentUser 与最新通知项目范围（R4-A01）。
+
+    失败、权限被回收时返回 ``(None, None)``；调用方据此 4401 断连。令牌仍有效
+    但 USER PAT 的 ``allowed_project_ids`` 被裁剪时，返回的 scope 已按最新令牌
+    收窄，连接必须即时更新 ``scope_ids`` 过滤积压帧/实时帧/ack。
+    """
     try:
         if raw_pat:
             async with SessionLocal() as db:
                 fresh = await _load_pat_user(db, raw_pat)
-            return _notification_permitted(fresh)
-        if payload is None:
-            return False
-        fresh = await resolve_token_user(payload)
-        return _notification_permitted(fresh)
+        else:
+            if payload is None:
+                return None, None
+            fresh = await resolve_token_user(payload)
     except Exception:
-        return False
+        return None, None
+    if not _notification_permitted(fresh):
+        return None, None
+    return fresh, pat_notification_project_ids(fresh)
+
+
+async def _notification_unread_count(
+    user_id: int,
+    *,
+    project_id: int | None = None,
+    allowed_project_ids: frozenset[int] | None = None,
+) -> int:
+    """按连接身份/项目范围计算未读 INBOX 数（R4-A02：受限 PAT 不得收到全局未读数）。"""
+    async with open_bypass_session() as db:
+        conditions = [
+            NotificationDelivery.user_id == user_id,
+            NotificationDelivery.delivery_kind == "INBOX",
+            NotificationDelivery.read_at.is_(None),
+        ]
+        stmt = select(func.count(NotificationDelivery.id))
+        if project_id is not None or allowed_project_ids is not None:
+            stmt = stmt.join(
+                NotificationEvent,
+                NotificationEvent.id == NotificationDelivery.event_id,
+            )
+        if project_id is not None:
+            conditions.append(NotificationEvent.project_id == int(project_id))
+        if allowed_project_ids is not None:
+            conditions.append(notification_pat_condition(allowed_project_ids))
+        return int(await db.scalar(stmt.where(*conditions)) or 0)
+
+
+async def _delivery_project_id(delivery_id: int) -> int | None:
+    async with open_bypass_session() as db:
+        value = await db.scalar(
+            select(NotificationEvent.project_id)
+            .select_from(NotificationDelivery)
+            .join(
+                NotificationEvent,
+                NotificationEvent.id == NotificationDelivery.event_id,
+            )
+            .where(NotificationDelivery.id == int(delivery_id))
+        )
+        return int(value) if value is not None else None
 
 
 def _notification_frame_allowed(
     event: Any, allowed_project_ids: frozenset[int] | None
 ) -> bool:
-    """AUDIT-058 / R3-A01：PAT 只能收到允许项目范围内的实时事件帧。
+    """AUDIT-058 / R3-A01 / R4-A02：PAT 只能收到允许项目范围内的实时事件帧。
 
-    ``notification.created`` 帧的 ``data.project_id`` 必须落在令牌项目锁 /
-    USER 白名单内；非创建类帧（如自身 ack 触发的 ``notification.read``）不含
-    跨项目载荷，直接放行。
+    * ``notification.created``：``data.project_id`` 必须落在令牌项目锁 / USER
+      白名单内；
+    * ``notification.read``：必须携带所属 ``data.project_id`` 且在白名单内，
+      杜绝泄露白名单外投递行 ID；
+    * ``notification.read_all``：全局 read-all 对受限连接可见（下发时会按连接
+      scope 重算未读数）；带 ``data.project_ids`` 的范围 read-all 必须与连接
+      白名单有交集。
     """
     if allowed_project_ids is None:
         return True
     if not isinstance(event, dict):
         return False
-    if str(event.get("type") or "") != "notification.created":
-        return True
+    frame_type = str(event.get("type") or "")
     data = event.get("data")
     if not isinstance(data, dict):
         return False
-    project_id = data.get("project_id")
-    try:
-        return project_id is not None and int(project_id) in allowed_project_ids
-    except (TypeError, ValueError):
-        return False
+    if frame_type == "notification.created":
+        project_id = data.get("project_id")
+        try:
+            return project_id is not None and int(project_id) in allowed_project_ids
+        except (TypeError, ValueError):
+            return False
+    if frame_type == "notification.read":
+        project_id = data.get("project_id")
+        try:
+            return project_id is not None and int(project_id) in allowed_project_ids
+        except (TypeError, ValueError):
+            return False
+    if frame_type == "notification.read_all":
+        project_ids = data.get("project_ids")
+        if project_ids is None:
+            return True
+        if not isinstance(project_ids, (list, tuple, set, frozenset)):
+            return False
+        try:
+            return any(int(item) in allowed_project_ids for item in project_ids)
+        except (TypeError, ValueError):
+            return False
+    return False
 
 
 @router.websocket("/ws/notifications")
@@ -845,9 +914,16 @@ async def notification_socket(
                 now_mono = time.monotonic()
                 if now_mono - last_revalidated >= _REVALIDATE_INTERVAL_SECONDS:
                     last_revalidated = now_mono
-                    if not await _revalidate_notification_ws(user, raw_pat, payload):
+                    fresh_user, fresh_scope = await _revalidate_notification_ws(
+                        user, raw_pat, payload
+                    )
+                    if fresh_user is None or (
+                        fresh_scope is not None and not fresh_scope
+                    ):
                         await websocket.close(code=4401)
                         break
+                    user = fresh_user
+                    scope_ids = fresh_scope
 
                 if get_client in done:
                     message = get_client.result()
@@ -870,16 +946,19 @@ async def notification_socket(
                             )
                             # R3-A18：仅当 ack 真实标记到允许范围内的 INBOX 行时才广播
                             if inbox_delivery_id is not None:
+                                ack_project_id = await _delivery_project_id(
+                                    inbox_delivery_id
+                                )
+                                ack_data: dict[str, Any] = {
+                                    "delivery_id": inbox_delivery_id,
+                                    "inbox_delivery_id": inbox_delivery_id,
+                                    "unread_count": unread_count,
+                                }
+                                if ack_project_id is not None:
+                                    ack_data["project_id"] = ack_project_id
                                 await event_bus.publish_notification(
                                     user.id,
-                                    {
-                                        "type": "notification.read",
-                                        "data": {
-                                            "delivery_id": inbox_delivery_id,
-                                            "inbox_delivery_id": inbox_delivery_id,
-                                            "unread_count": unread_count,
-                                        },
-                                    },
+                                    {"type": "notification.read", "data": ack_data},
                                 )
                     get_client = asyncio.create_task(client_messages.get())
 
@@ -890,9 +969,27 @@ async def notification_socket(
                         event = get_event.result()
                     except (asyncio.CancelledError, Exception):
                         event = None
-                    if event is not None and await _notification_ws_enabled(
-                        user.id
-                    ) and _notification_frame_allowed(event, scope_ids):
+                    if (
+                        event is not None
+                        and await _notification_ws_enabled(user.id)
+                        and _notification_frame_allowed(event, scope_ids)
+                    ):
+                        frame_type = (
+                            str(event.get("type") or "")
+                            if isinstance(event, dict)
+                            else ""
+                        )
+                        if frame_type in {
+                            "notification.read",
+                            "notification.read_all",
+                        }:
+                            # R4-A02：按当前连接 scope 重算未读数，不泄露跨项目全局值。
+                            scoped_unread = await _notification_unread_count(
+                                user.id, allowed_project_ids=scope_ids
+                            )
+                            frame_data = dict(event.get("data") or {})
+                            frame_data["unread_count"] = scoped_unread
+                            event = {**event, "data": frame_data}
                         await websocket.send_json(event)
                     get_event = asyncio.create_task(queue.get())
 

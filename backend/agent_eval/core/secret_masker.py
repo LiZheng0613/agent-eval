@@ -34,6 +34,8 @@ SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "clientsecret",
     "signature",
     "sessionkey",
+    # R4-A13：短时下载票据 / WS 票据查询参数（?ticket=...）同样属于凭据。
+    "ticket",
 )
 
 #: 需要按「完整单词」识别的敏感键名（避免 ``auth`` 误杀 ``author``、``authorization_type``
@@ -241,7 +243,11 @@ _URL_CREDENTIAL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s@]*:)[^/\s@]+(
 
 
 def mask_url_credentials(url: str | None) -> str:
-    """脱敏连接串（Redis / PostgreSQL / HTTP 等）中的明文密码与敏感查询参数，避免落盘日志泄漏。"""
+    """脱敏连接串与相对路径中的明文密码及敏感查询参数，避免落盘日志泄漏。
+
+    R4-A13：除带 scheme 的绝对 URL 外，同时支持 ``/api/v1/...?ticket=...`` /
+    ``?token=...`` 等相对请求路径（``mask_url_credentials('/x?ticket=...')``）。
+    """
     if not url:
         return ""
     raw = str(url)
@@ -250,11 +256,8 @@ def mask_url_credentials(url: str | None) -> str:
     except ValueError:
         return _URL_CREDENTIAL_RE.sub(r"\1" + MASK + r"\2", raw)
 
-    if not parsed.scheme or not parsed.netloc:
-        return _URL_CREDENTIAL_RE.sub(r"\1" + MASK + r"\2", raw)
-
     netloc = parsed.netloc
-    if "@" in netloc:
+    if netloc and "@" in netloc:
         userinfo, hostport = netloc.rsplit("@", 1)
         if ":" in userinfo:
             user, _ = userinfo.split(":", 1)
@@ -270,6 +273,9 @@ def mask_url_credentials(url: str | None) -> str:
         ]
         query = urlencode(masked_pairs)
 
+    # 无 scheme 且无 netloc 的相对路径/纯查询串同样保留路径与已脱敏 query。
+    if not parsed.scheme and not netloc and not query and not parsed.fragment:
+        return _URL_CREDENTIAL_RE.sub(r"\1" + MASK + r"\2", raw)
     return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
 
 

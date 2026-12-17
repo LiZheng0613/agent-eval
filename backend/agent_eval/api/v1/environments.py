@@ -205,13 +205,33 @@ def _path_param_has_credential(pair: str) -> bool:
     )
 
 
+def _bounded_url_decode(value: str, *, max_rounds: int = 2, max_length: int = 8192) -> str:
+    """有界 URL 解码（R4-A07）：展开 ``%3B`` / ``%26`` 等编码分隔符与编码键名。
+
+    限制解码轮次与输出长度，防止恶意嵌套编码造成解码膨胀。
+    """
+    from urllib.parse import unquote
+
+    text = str(value or "")
+    for _ in range(max_rounds):
+        decoded = unquote(text)
+        if decoded == text:
+            break
+        if len(decoded) > max_length:
+            text = decoded[:max_length]
+            continue
+        text = decoded
+    return text
+
+
 def _has_path_credentials(raw: Any) -> bool:
-    """R2-A23 / R3-A12：路径字段是否携带凭据、占位符或模板引用。
+    """R2-A23 / R3-A12 / R4-A07：路径字段是否携带凭据、占位符或模板引用。
 
     扫描 ``api_path`` / ``health_path`` / ``pre_hook.path`` / ``pre_hooks[].path``：
     query / fragment / ``;`` 矩阵参数中的敏感键（含 key / sig / signature /
     access_token 等简写）、``***`` 掩码、``{{...}}`` 模板引用，以及会被 Jinja2
-    渲染的前置步骤路径全路径（含路径段）。
+    渲染的前置步骤路径全路径（含路径段）。R4-A07：切分参数前对 path/query/
+    fragment 做有界 URL 解码，覆盖 ``%3B`` / ``%26`` 等编码分隔符绕过。
     """
     if not isinstance(raw, str):
         return False
@@ -228,17 +248,19 @@ def _has_path_credentials(raw: Any) -> bool:
         parsed = urlsplit(value)
     except ValueError:
         return True
-    for section in (parsed.query, parsed.fragment):
-        for pair in re.split(r"[&;]", section or ""):
+    decoded_path = _bounded_url_decode(parsed.path or "")
+    decoded_query = _bounded_url_decode(parsed.query or "")
+    decoded_fragment = _bounded_url_decode(parsed.fragment or "")
+    path_only, _sep, encoded_query = decoded_path.partition("?")
+    for section in (decoded_query, decoded_fragment, encoded_query):
+        for pair in re.split(r"[&;]", section):
             if pair and _path_param_has_credential(pair):
                 return True
-    # R3-A12：矩阵参数位于 path 段（/chat;api_key=SECRET），需单独扫描分号分段。
-    for segment in (parsed.path or "").split(";")[1:]:
-        if not segment:
-            continue
-        for pair in re.split(r"[&]", segment):
-            if pair and _path_param_has_credential(pair):
-                return True
+    # R3-A12 / R4-A07：矩阵参数位于 path 段（/chat;api_key=SECRET 或编码还原后的
+    # /chat;key=SECRET /chat&key=SECRET），扫描全部参数段。
+    for segment in re.split(r"[;&]", path_only):
+        if segment and "=" in segment and _path_param_has_credential(segment):
+            return True
     return False
 
 

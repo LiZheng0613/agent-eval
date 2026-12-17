@@ -2306,13 +2306,14 @@ async def finalize_task(task_id: int) -> str | None:
     from agent_eval.services.engine.scheduler import scheduler
     from agent_eval.services.engine.state_machine import resolve_case_retry_outcome
 
-    # R2 FINAL-18：控制位（Redis）在行锁外预读，锁内只做 DB 读写；
-    # 终止意图以 DB control_state 复核，2s 内的终止轮询仍会兜底取消在途执行。
-    state = await control_store.get_state(task_id)
+    # R4-A05：控制面状态必须在任务行锁临界区内读取，与 request_task_start 的
+    # 行锁内重建 RUNNING / 控制面切换原子互斥；否则延迟 finalize 会用锁外预读的
+    # 旧 ABORTED 覆盖已成功 resume 的新 QUEUED 执行。
     async with open_bypass_session() as db:
         task = await _locked_task(db, task_id)
         if task is None or not task_is_run(task):
             return None
+        state = await control_store.get_state(task_id)
         if str(task.status) != TaskStatus.RUNNING.value:
             if (
                 str(task.status) == TaskStatus.COMPLETED.value

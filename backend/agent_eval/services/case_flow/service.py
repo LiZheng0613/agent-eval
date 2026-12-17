@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from agent_eval.core.asset_scope import diagnose_missing_l2_codes, resolve_l2_by_code
-from agent_eval.core.audit import write_audit
+from agent_eval.core.audit import sanitize_audit_detail, write_audit
 from agent_eval.core.authz import is_platform_admin
 from agent_eval.core.context import (
     CurrentUser,
@@ -1613,7 +1613,7 @@ def _audit(
         action=action,
         resource=resource,
         resource_id=resource_id,
-        detail=detail,
+        detail=sanitize_audit_detail(detail),
     )
 
 

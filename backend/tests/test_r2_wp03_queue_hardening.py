@@ -521,9 +521,15 @@ async def test_finalize_and_promote_read_control_state_before_lock(monkeypatch: 
         log = _EventLog()
         await _instrument(monkeypatch, log)
         await finalize_task(fx.task_id)
-        assert log.events.index("REDIS:get_state") < log.events.index("FOR_UPDATE")
+        # R4-A05：finalize_task 必须在任务行锁临界区内读取控制面状态，
+        # 与 request_task_start 的锁内状态切换原子互斥，不再使用锁外预读旧值。
+        assert log.events.index("FOR_UPDATE") < log.events.index("REDIS:get_state")
+        finalize_locked = log.events[
+            log.events.index("FOR_UPDATE") : log.events.index("COMMIT") + 1
+        ]
+        assert "REDIS:get_state" in finalize_locked
 
-        # promote_retry_requests 同样先在锁外预检控制位
+        # promote_retry_requests 继续先在锁外预检控制位（R2 FINAL-18 性能口径）
         from agent_eval.models.task_retry import CaseRetryRequest
 
         await fx.set_task(status="RUNNING", control_state="RUNNING", finished_at=None)

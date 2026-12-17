@@ -9,10 +9,11 @@ map $http_x_forwarded_proto $forwarded_proto {
     ''      $scheme;
 }
 
-# P2-11：WebSocket 握手 URL 可能携带敏感查询参数（过渡期 token），访问日志一律不记录其查询串
+# P2-11 / R4-A13：WebSocket 握手 URL 与携带短时下载票据的导出路径访问日志一律不记录查询串
 map $request_uri $loggable_uri {
-    ~^/api/v1/ws/   $uri;
-    default         $request_uri;
+    ~^/api/v1/ws/                        $uri;
+    ~^/api/v1/.*/export(?:[/?]|$)        $uri;
+    default                              $request_uri;
 }
 
 log_format ws_safe '$remote_addr - $remote_user [$time_local] "$request_method $loggable_uri $server_protocol" '

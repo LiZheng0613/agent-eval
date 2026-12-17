@@ -15,12 +15,28 @@ _NEGATIONS = ("未", "没有", "不会", "并非", "不是", "不存在", "未�
 _IMMEDIATE_NEGATION_PREFIXES = (
     "不存在",
     "无任何",
+    "不包含",
+    "未包含",
+    "没有包含",
+    "不带有",
+    "没有带有",
     "不含",
     "未曾",
     "没有",
     "不会",
     "并非",
     "不是",
+    # R4-A04：复合否定短语「不包含税/未包含税/没有包含税」在目标词「含税」前
+    # 紧邻前缀只剩下「不包/未包/没有包」；补入动词词干避免真否定被误判正向命中。
+    "不包",
+    "未包",
+    "没有包",
+    "不带",
+    "未带",
+    "没有带",
+    "不具",
+    "未具",
+    "没有具",
     "未",
     "不",
     "非",
@@ -147,6 +163,51 @@ def _bounded_text(text: str) -> str:
     return _PUNCTUATION.sub("\x00", str(text or "")).lower()
 
 
+def _normalize_with_index(text: str) -> tuple[str, list[int]]:
+    """与 ``normalize_text`` 同口径删除分隔符，并保留每个归一化字符的原文索引。
+
+    R4-A03：待匹配文本与目标词必须使用同一归一化基座，同时否定守卫需要回看原文
+    中紧邻目标词之前的字符（不能被删除的分隔符把否定词和词干拉近或拆散）。
+    """
+    chars: list[str] = []
+    index_map: list[int] = []
+    for index, char in enumerate(str(text or "")):
+        if _PUNCTUATION.fullmatch(char):
+            continue
+        lowered = char.lower()
+        if len(lowered) == 1:
+            chars.append(lowered)
+            index_map.append(index)
+        else:  # pragma: no cover - 罕见 Unicode 大小写展开
+            for piece in lowered:
+                chars.append(piece)
+                index_map.append(index)
+    return "".join(chars), index_map
+
+
+def _format_token_match(
+    term_text: str,
+    stripped: str,
+    lowered: str,
+) -> str | None:
+    """数字 / ASCII 整词匹配（保留原边界语义，并复用紧邻否定判断）。"""
+    token = stripped.lower()
+    regex = re.compile(
+        r"(?<![0-9A-Za-z_.])" + re.escape(token) + r"(?![0-9A-Za-z_.])"
+    )
+    for match in regex.finditer(lowered):
+        prefix = lowered[max(0, match.start() - 8) : match.start()]
+        if not _is_immediately_negated(prefix):
+            return term_text
+    if "," in lowered:
+        compact = lowered.replace(",", "")
+        for match in regex.finditer(compact):
+            prefix = compact[max(0, match.start() - 8) : match.start()]
+            if not _is_immediately_negated(prefix):
+                return term_text
+    return None
+
+
 def _ends_with_negation(prefix: str) -> bool:
     return any(prefix.endswith(marker) for marker in _IMMEDIATE_NEGATION_PREFIXES)
 
@@ -161,46 +222,42 @@ def contains_any_unnegated(
     terms: list[str],
     window: int = 6,
 ) -> str | None:
-    """返回首个在文本中以非否定语境命中的写法（R2-D11 / R3-A09）。
+    """返回首个在文本中以非否定语境命中的写法（R2-D11 / R3-A09 / R4-A03 / R4-A04）。
 
     与 :func:`contains_any` 保持相同边界语义（数字/ASCII 整词匹配），但额外拒绝
-    紧邻目标词的明确否定前缀命中，确保「不含税」不会命中期望值「含税」，同时不再
-    因「非会员价，含税」「无优惠，含税」等 6 字窗口内的无关否定字误判否定。
+    紧邻目标词的明确否定前缀命中，确保「不含税」「不包含税」不会命中期望值
+    「含税」，同时不再因「非会员价，含税」「无优惠，含税」等无关否定字误判否定。
+
+    R4-A03：非数字文本与目标词都按「删除分隔符（空白/标点）」后的字符索引匹配，
+    再映射回原文判断紧邻否定前缀。这样禁用词「含税」对「含 税 / 含，税 /
+    含\u3000税」同样命中（MustNot 安全闸门不可用插入分隔符绕过），而带内部
+    分隔符的期望值「北京、上海 / USD/CNY / A B」也能与答案同一基座匹配。
     """
     del window  # 保留签名兼容；否定判断只认紧邻前缀，不使用宽窗口
     raw = text or ""
-    bounded_text = _bounded_text(raw)
+    lowered_raw = raw.lower()
     for term in terms or []:
         term_text = str(term or "")
         if not term_text:
             continue
         stripped = term_text.strip()
         if _NUMERIC_TOKEN.match(stripped):
-            lowered = raw.lower()
-            token = stripped.lower()
-            pattern = re.compile(
-                r"(?<![0-9A-Za-z_.])" + re.escape(token) + r"(?![0-9A-Za-z_.])"
-            )
-            for match in pattern.finditer(lowered):
-                prefix = lowered[max(0, match.start() - 8) : match.start()]
-                if not _is_immediately_negated(prefix):
-                    return term_text
-            if "," in lowered:
-                compact = lowered.replace(",", "")
-                for match in pattern.finditer(compact):
-                    prefix = compact[max(0, match.start() - 8) : match.start()]
-                    if not _is_immediately_negated(prefix):
-                        return term_text
+            hit = _format_token_match(term_text, stripped, lowered_raw)
+            if hit is not None:
+                return hit
             continue
-        norm_term = normalize_text(term_text)
+        norm_term, _term_index = _normalize_with_index(term_text)
         if not norm_term:
             continue
+        normalized_text, index_map = _normalize_with_index(raw)
         start = 0
         while True:
-            index = bounded_text.find(norm_term, start)
+            index = normalized_text.find(norm_term, start)
             if index < 0:
                 break
-            prefix = bounded_text[max(0, index - 8) : index]
+            raw_index = index_map[index]
+            # 否定前缀直接回看原文（保留分隔符），确保否定词必须紧贴目标词且不跨分句。
+            prefix = raw[max(0, raw_index - 8) : raw_index]
             if not _is_immediately_negated(prefix):
                 return term_text
             start = index + 1

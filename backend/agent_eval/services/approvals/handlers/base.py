@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.context import CurrentUser, ProjectInfo
-from agent_eval.core.secret_masker import is_template_reference
+from agent_eval.core.secret_masker import is_sensitive_key, is_template_reference
 
 #: 严禁写入快照 / 哈希 / 通知 / 审计的明文字段名片段
 _SECRET_KEY_MARKERS: tuple[str, ...] = (
@@ -63,6 +64,7 @@ _NON_SECRET_EXACT_KEYS: frozenset[str] = frozenset(
         "cookie_template",
         "cookie_jar_mode",
         "token_version",
+        "token_id",
         "timeout_seconds",
         "token_estimate",
         "estimated_tokens",
@@ -84,10 +86,46 @@ def is_secret_key(key: str) -> bool:
     return any(marker in lowered for marker in _SECRET_KEY_MARKERS)
 
 
+_SENSITIVE_DIFF_ROOTS: frozenset[str] = frozenset(
+    {"request_variables", "variables", "headers", "cookies", "auth_config"}
+)
+
+
+def _diff_path_is_sensitive(path: str) -> bool:
+    """判断字段级 Diff 的路径是否涉及敏感字段（R4-A12）。"""
+    text = str(path or "")
+    if not text:
+        return False
+    root = text.split(".", 1)[0].split("[", 1)[0].strip().lower()
+    if root in _SENSITIVE_DIFF_ROOTS:
+        return True
+    for token in re.split(r"[.\-\[\]\s]+", text):
+        if not token or token.isdigit():
+            continue
+        if is_secret_key(token) or is_sensitive_key(token):
+            return True
+    return False
+
+
 def redact_payload(value: Any) -> Any:
     """递归剥离明文密钥；保留 ``*_encrypted`` 密文由调用方决定是否展示。"""
     if isinstance(value, dict):
-        cleaned: dict[str, Any] = {}
+        # R4-A12：diff_snapshots 条目（path/old/new）中敏感路径的明文值同样脱敏，
+        # 不能因为键名是 old/new 就绕过 request_variables 等敏感字段保护。
+        if (
+            isinstance(value.get("path"), str)
+            and ("old" in value or "new" in value)
+            and _diff_path_is_sensitive(value["path"])
+        ):
+            cleaned: dict[str, Any] = {}
+            for key, item in value.items():
+                key_text = str(key)
+                if key_text in {"old", "new"} and item not in (None, ""):
+                    cleaned[key_text] = "***"
+                else:
+                    cleaned[key_text] = redact_payload(item)
+            return cleaned
+        cleaned = {}
         for key, item in value.items():
             key_text = str(key)
             if key_text.lower() in {"request_variables", "variables"}:

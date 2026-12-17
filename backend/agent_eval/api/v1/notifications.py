@@ -592,16 +592,21 @@ async def mark_read(
         user.id,
         pat_project_ids=scope_ids,
     )
+    event_project_id = await db.scalar(
+        select(NotificationEvent.project_id).where(
+            NotificationEvent.id == row.event_id
+        )
+    )
+    read_data: dict[str, Any] = {
+        "delivery_id": row.id,
+        "inbox_delivery_id": row.id,
+        "unread_count": count,
+    }
+    if event_project_id is not None:
+        read_data["project_id"] = int(event_project_id)
     await event_bus.publish_notification(
         user.id,
-        {
-            "type": "notification.read",
-            "data": {
-                "delivery_id": row.id,
-                "inbox_delivery_id": row.id,
-                "unread_count": count,
-            },
-        },
+        {"type": "notification.read", "data": read_data},
     )
     return {"ok": True, "delivery_id": row.id, "unread_count": count}
 
@@ -630,9 +635,12 @@ async def mark_all_read(
         update(NotificationDelivery).where(*conditions).values(read_at=datetime.now())
     )
     await db.commit()
+    read_all_data: dict[str, Any] = {"unread_count": 0}
+    if scope_ids is not None:
+        read_all_data["project_ids"] = sorted(scope_ids)
     await event_bus.publish_notification(
         user.id,
-        {"type": "notification.read_all", "data": {"unread_count": 0}},
+        {"type": "notification.read_all", "data": read_all_data},
     )
     return {"ok": True, "unread_count": 0}
 
