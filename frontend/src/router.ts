@@ -284,6 +284,19 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '无访问权限' },
   },
   {
+    // D6-04：后端（MCP / Excel / 用例历史导出）生成的执行深链统一为 `/trace?execution=<id>`，
+    // 此处做兼容重定向到项目内 Trace 路由，避免落到兜底后回到首页。
+    path: '/trace',
+    name: 'trace-compat',
+    redirect: (to) => {
+      const code = readLastWorkspace()?.code
+      if (!code) return '/'
+      const execution = typeof to.query.execution === 'string' ? to.query.execution : ''
+      if (!/^\d+$/.test(execution)) return `/p/${code}/dashboard`
+      return `/p/${code}/traces/${execution}`
+    },
+  },
+  {
     path: '/:pathMatch(.*)*',
     redirect: (to) => {
       // 按当前登录账号读取「上次项目」，旧全局键由 lastWorkspace 兼容迁移。

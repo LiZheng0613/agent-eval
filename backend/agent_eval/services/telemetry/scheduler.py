@@ -339,6 +339,16 @@ async def _commit_result(
                 # R2-P3-3：阶段 B 已收敛，显式清除阶段 A 的补拉标记，
                 # 避免冷盘残留 pending_sync_fallback=True 被后续逻辑误判。
                 telemetry_payload["pending_sync_fallback"] = False
+                # D5-02：收敛即删除动态密钥旁路文件；若本执行确实携带过运行期动态密钥，
+                # 在冷盘根键留下「已丢弃」元数据（不含任何密钥值），供重拉入口拒绝
+                # 失去脱敏集的二次写盘。
+                if await trace_store.read_execution_secrets(
+                    project_id=project_id,
+                    ref=trace_ref,
+                    domain_code=domain_code,
+                    stage=stage,
+                ):
+                    telemetry_payload["runtime_secrets_discarded"] = True
             payload["telemetry"] = telemetry_payload
             try:
                 await trace_store.save_execution_trace(

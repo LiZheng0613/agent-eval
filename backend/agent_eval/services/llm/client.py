@@ -26,6 +26,7 @@ from agent_eval.core.config import settings
 from agent_eval.core.crypto import decrypt_value
 from agent_eval.core.exceptions import AppError
 from agent_eval.core.logging import get_logger
+from agent_eval.core.net_guard import safe_client_kwargs
 from agent_eval.models.enums import ModelConnectionType
 from agent_eval.models.model_config import ModelConfig
 
@@ -504,13 +505,18 @@ class LLMClient:
 
     def _http(self) -> httpx.AsyncClient:
         if self._client is None:
+            # S-09 / P0-04：与被测适配器 / 遥测 / Webhook 同口径，经 safe_client_kwargs
+            # 接入 GuardedAsyncTransport（请求时 DNS 校验 + IP Pinning，防 DNS Rebinding
+            # 绕过保存期校验）、trust_env=False（忽略代理环境变量）、禁止自动跟随重定向。
+            # follow_redirects / trust_env 由 safe_client_kwargs 强制，这里显式写出以满足静态门禁扫描。
             self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.model.timeout_seconds, connect=15.0),
-                limits=httpx.Limits(
-                    max_connections=500, max_keepalive_connections=100
-                ),
-                # P0-04：禁止自动跟随重定向，避免请求被带到未校验的内网地址
-                follow_redirects=False,
+                **safe_client_kwargs(
+                    follow_redirects=False,
+                    timeout=httpx.Timeout(self.model.timeout_seconds, connect=15.0),
+                    limits=httpx.Limits(
+                        max_connections=500, max_keepalive_connections=100
+                    ),
+                )
             )
         return self._client
 
@@ -794,7 +800,9 @@ class LLMClient:
         timeout = httpx.Timeout(max(self.model.timeout_seconds, 10.0), connect=15.0)
         params = self._opencode_params()
         async with httpx.AsyncClient(
-            timeout=timeout, auth=self._opencode_auth(), follow_redirects=False
+            **safe_client_kwargs(
+                timeout=timeout, auth=self._opencode_auth(), follow_redirects=False
+            )
         ) as client:
             created = await client.post(
                 f"{base}/session", params=params, json=self._session_payload_v1()
@@ -900,7 +908,9 @@ class LLMClient:
         base = self.opencode_base_url
         timeout = httpx.Timeout(max(self.model.timeout_seconds, 10.0), connect=15.0)
         async with httpx.AsyncClient(
-            timeout=timeout, auth=self._opencode_auth(), follow_redirects=False
+            **safe_client_kwargs(
+                timeout=timeout, auth=self._opencode_auth(), follow_redirects=False
+            )
         ) as client:
             created = await client.post(f"{base}/api/session", json=self._session_payload())
             _ensure_ok(created, "创建 OpenCode 会话")
@@ -1070,9 +1080,11 @@ class LLMClient:
     async def _opencode_health(self) -> None:
         base = self.opencode_base_url
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(10.0, connect=5.0),
-            auth=self._opencode_auth(),
-            follow_redirects=False,
+            **safe_client_kwargs(
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                auth=self._opencode_auth(),
+                follow_redirects=False,
+            )
         ) as client:
             errors: list[str] = []
             for path in ("/global/health", "/api/info"):

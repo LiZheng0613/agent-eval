@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +19,43 @@ from agent_eval.models.task import BatchTask
 _ADVISORY_MOD = 2_147_483_647
 _SAMPLE_LIMIT = 50
 _TREND_LIMIT = 10
+
+#: D2-03：执行器对这些终态一律写 ``pass_flag=False``，``last_pass_flag`` 永远不会为 NULL；
+#: 工作台的 ERROR 桶必须按 ``last_status`` 推导，否则 ERROR 用例会被归入 FAIL。
+EXEC_ERROR_STATUSES: tuple[str, ...] = (
+    ExecutionStatus.ERROR.value,
+    ExecutionStatus.MAX_TURNS_EXCEEDED.value,
+    ExecutionStatus.REPETITION_ABORT.value,
+)
+EXEC_STATUSES: tuple[str, ...] = ("NEVER", "FLAKY", "PASS", "FAIL", "ERROR")
+
+
+def exec_status_sql(stat: Any) -> Any:
+    """用例工作台「执行态」派生表达式（列表筛选 / 分面桶共用同一口径）。
+
+    * NEVER：尚无正式执行；FLAKY：``flaky_score >= 0.3``；
+    * PASS / FAIL：稳定用例按 ``last_pass_flag``；
+    * ERROR：非判定终态（ERROR / MAX_TURNS_EXCEEDED / REPETITION_ABORT）或 ``last_pass_flag`` 为空。
+    """
+    stable = or_(stat.flaky_score.is_(None), stat.flaky_score < 0.3)
+    has_exec = stat.last_execution_id.is_not(None)
+    return case(
+        (or_(stat.id.is_(None), stat.last_execution_id.is_(None)), "NEVER"),
+        (and_(has_exec, stat.flaky_score >= 0.3), "FLAKY"),
+        (and_(has_exec, stable, stat.last_pass_flag.is_(True)), "PASS"),
+        (
+            and_(
+                has_exec,
+                stable,
+                or_(
+                    stat.last_pass_flag.is_(None),
+                    stat.last_status.in_(EXEC_ERROR_STATUSES),
+                ),
+            ),
+            "ERROR",
+        ),
+        else_="FAIL",
+    )
 
 
 def _advisory_keys(project_id: int, case_id: int, scope_key: int) -> tuple[int, int]:

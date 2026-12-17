@@ -121,6 +121,7 @@ from agent_eval.schemas.common import MessageResponse, Page
 from agent_eval.schemas.task import ExecutionDetail
 from agent_eval.services.author import generate_case_drafts
 from agent_eval.services.case_workbench import fields as field_service
+from agent_eval.services.case_workbench.exec_stats import exec_status_sql
 from agent_eval.services.engine.debug_slot import build_debug_holder, debug_concurrency_slots
 from agent_eval.services.engine.executor import CaseExecutor
 from agent_eval.services.facts import (
@@ -702,33 +703,18 @@ async def _apply_case_workbench_filters(
         stat.project_id == TestCase.project_id,
         stat.env_scope_key == exec_scope,
     )
-    # 与 facets 的 exec_status 表达式共用同一口径：波动用例不计入 PASS/FAIL。
+    # 与 facets 的 exec_status 表达式共用同一口径（D2-03：ERROR 按 last_status 推导，
+    # 波动用例不计入 PASS/FAIL/ERROR）。
     stable = or_(stat.flaky_score.is_(None), stat.flaky_score < 0.3)
     if exec_status == "NEVER":
         conditions.append(or_(stat.id.is_(None), stat.last_execution_id.is_(None)))
     elif exec_status == "PASS":
         conditions.append(and_(stat.last_pass_flag.is_(True), stable))
-    elif exec_status == "FAIL":
-        conditions.append(
-            and_(
-                stat.last_execution_id.is_not(None),
-                stat.last_pass_flag.is_(False),
-                stable,
-            )
-        )
+    elif exec_status in {"FAIL", "ERROR"}:
+        conditions.append(exec_status_sql(stat) == exec_status)
     elif exec_status == "FLAKY":
         conditions.append(
             and_(stat.last_execution_id.is_not(None), stat.flaky_score >= 0.3)
-        )
-    elif exec_status == "ERROR":
-        # R2-P2-03：facets 的兜底桶；非 PASS/FAIL/FLAKY/NEVER 的终态
-        # （ERROR / MAX_TURNS_EXCEEDED 等）与 last_pass_flag 为空一致。
-        conditions.append(
-            and_(
-                stat.last_execution_id.is_not(None),
-                stat.last_pass_flag.is_(None),
-                stable,
-            )
         )
     if lucky_pass_only:
         conditions.append(stat.last_lucky_pass.is_(True))
@@ -1584,6 +1570,9 @@ async def import_cases(
                     updates["review_status"] = "PENDING"
                     updates["reviewed_by"] = None
                     merged["review_status"] = "PENDING"
+                    # D2-05：导入更新触发的内容变更同样清空冻结数据集版本
+                    updates["dataset_version"] = None
+                    merged["dataset_version"] = None
                 ensure_review_gate(merged)
                 for key, value in updates.items():
                     setattr(existing, key, value)
@@ -1931,6 +1920,10 @@ async def update_case(
     ):
         updates["review_status"] = "PENDING"
         merged["review_status"] = "PENDING"
+        # D2-05：内容已变更，与合流失效路径同口径——同时清空冻结数据集版本（系统动作，
+        # 无需 case:freeze 权限），否则冻结数据集统计会出现 PENDING 用例。
+        updates["dataset_version"] = None
+        merged["dataset_version"] = None
         summary = (summary + "；" if summary else "") + "内容变更，评审结论自动退回待评审"
     ensure_review_gate(merged)
 
@@ -2579,6 +2572,18 @@ async def rollback_case(
         case.review_status = "PENDING"
         case.reviewed_by = None
         updates["review_status"] = "PENDING"
+    # D2-04：回滚写回的 custom_fields 必须按当前项目字段目录归一——目标项目未定义的键
+    # 直接丢弃（否则后续任何带 custom_fields 的编辑都会 422「未识别的自定义字段」）。
+    if "custom_fields" in updates or case.custom_fields:
+        case.custom_fields = await field_service.validate_custom_fields(
+            db,
+            dict(case.custom_fields or {}),
+            case_type=str(case.case_type),
+            enforce_required=False,
+            project_id=int(case.project_id) if case.project_id else None,
+            drop_unknown=True,
+        )
+        updates["custom_fields"] = case.custom_fields
     # AUDIT-023：回滚写回的快照必须通过与 update_case 相同的合并校验——当前
     # review_status=NOT_REQUIRED 而回滚目标 risk_level=HIGH 时按规则提升为 PENDING，
     # 不得借回滚制造 HIGH + NOT_REQUIRED 的非法不变量。
@@ -2727,7 +2732,14 @@ async def case_trend(case_id: int, db: AsyncSession = Depends(get_db)) -> CaseTr
         )
         for record in ordered
     ]
-    scored = [record for record in ordered if record.pass_flag is not None]
+    # AUDIT-022 / D2-02：分母 = 有判定且非人工 / 系统终止的执行；历史数据中经由旧版
+    # 孤儿收口写出的 ABORTED + pass_flag=False 行同样排除，与工作台 / pass-rate 接口口径一致。
+    scored = [
+        record
+        for record in ordered
+        if record.pass_flag is not None
+        and str(record.status) != ExecutionStatus.ABORTED.value
+    ]
     pass_rate = (
         round(sum(1 for record in scored if record.pass_flag) / len(scored) * 100, 2)
         if scored

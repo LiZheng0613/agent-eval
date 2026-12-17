@@ -853,6 +853,10 @@ async def update_triage(
         detail={"stage": triage.stage, "assignee": triage.assignee},
     )
     await db.commit()
+    case_info = await _case_info(db, {int(execution.case_id)})
+    await db.refresh(triage)
+    await db.refresh(execution)
+    item = _item(execution, triage, case_info.get(int(execution.case_id), {}))
     await event_bus.publish_execution(
         execution_id,
         {
@@ -863,19 +867,19 @@ async def update_triage(
         },
         project_id,
     )
+    # D6-07：任务级事件必须携带完整 execution 载荷——前端 TaskDetailView 只认
+    # `event.execution`（与 PATCH /executions/{id}/annotation 同一契约），否则直接丢弃。
     await event_bus.publish(
         task_id,
         {
             "type": "execution_annotation",
             "task_id": task_id,
             "execution_id": execution_id,
+            "execution": item.execution.model_dump(mode="json"),
         },
         project_id,
     )
-    case_info = await _case_info(db, {int(execution.case_id)})
-    await db.refresh(triage)
-    await db.refresh(execution)
-    return _item(execution, triage, case_info.get(int(execution.case_id), {}))
+    return item
 
 
 async def bulk_triage(

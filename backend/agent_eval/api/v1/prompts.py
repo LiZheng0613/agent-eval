@@ -823,6 +823,21 @@ async def delete_template(
         raise ConflictError(
             f"模板仍被 {template.ref_count} 条用例引用，请先解除引用后再删除"
         )
+    # D2-01：ref_count 是派生缓存列，审批合流等写入路径可能使其漂移；删除保护按与
+    # /usage 相同的实时引用计数再复核一次，避免 FK ON DELETE SET NULL 静默置空引用。
+    live_refs = await db.scalar(
+        select(func.count(TestCase.id)).where(
+            TestCase.deleted_at.is_(None),
+            or_(
+                TestCase.simulator_template_id == template.id,
+                TestCase.judge_template_id == template.id,
+            ),
+        )
+    )
+    if int(live_refs or 0) > 0:
+        raise ConflictError(
+            f"模板仍被 {int(live_refs)} 条用例引用，请先解除引用后再删除"
+        )
     code = template.code
     async with scope_write_context(db, target):
         if target.scope == "DOMAIN":

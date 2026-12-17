@@ -202,15 +202,17 @@ async def manage_candidate(
         )
     if action == "transfer_to_dev":
         require(candidate_id, "transfer_to_dev 需要 candidate_id")
-        data = await client.request_json(
-            "POST",
-            f"/case-flow/candidates/{candidate_id}/transfer-to-dev",
-            json_body=payload or {},
-        )
+        # D6-01：`/case-flow/candidates/{id}/transfer-to-dev` 从未注册为 REST 路由；
+        # 候选转交统一走 ApprovalService（kind=CASE_TRANSFER + candidate_id），由开发审批后合入。
+        body: dict[str, Any] = {"kind": "CASE_TRANSFER", "candidate_id": int(candidate_id)}
+        note = (payload or {}).get("note")
+        if note:
+            body["note"] = str(note)
+        data = await client.request_json("POST", "/approvals", json_body=body)
         return McpToolResult(
-            summary=f"候选 {candidate_id} 已转交开发审批",
-            data={"promotion": data},
-            web_url=web_url("/promotions"),
+            summary=f"候选 {candidate_id} 已提交开发审批（CASE_TRANSFER）",
+            data={"approval": data},
+            web_url=web_url("/approvals"),
             hints=["开发审批通过后候选池会自动转正；审批仍仅限 Web 人工操作"],
         )
     if action == "promote":
@@ -252,7 +254,8 @@ async def capability_and_datasource(
     page_size: int = 20,
     confirm_token: str | None = None,
 ) -> McpToolResult:
-    if action in {"impact", "fork", "publish_to_domain", "sync"}:
+    # D6-03：deprecate 已在 Literal 与 _l2_action 中声明 / 实现，必须进入路由集合
+    if action in {"impact", "fork", "publish_to_domain", "sync", "deprecate"}:
         from agent_eval.mcp.tools.infra import _l2_action
 
         if source_id is not None:

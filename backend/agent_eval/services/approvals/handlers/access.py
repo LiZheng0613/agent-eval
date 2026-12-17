@@ -88,12 +88,63 @@ async def _assert_domain_role_upgrade(
         raise ValidationError("角色升级目标必须严格高于当前项目角色，降级或平级调整请通过成员管理操作")
 
 
+async def _requester_is_system_admin(db: AsyncSession, approval: Any) -> bool:
+    from agent_eval.services.workspaces.onboarding import is_active_system_admin
+
+    requester_id = approval.requested_by_id
+    if requester_id is None:
+        return False
+    return await is_active_system_admin(db, int(requester_id))
+
+
+async def _member_role_covers(
+    db: AsyncSession, current_role_id: int, requested_role: SysRole
+) -> bool:
+    """当前成员角色的权限是否已覆盖申请角色（覆盖即视为入组意图已满足）。"""
+    current = await db.get(SysRole, int(current_role_id))
+    if current is None or current.status != "ACTIVE":
+        return False
+    if int(current.id) == int(requested_role.id):
+        return True
+    return await _role_permissions(db, int(current.id), str(current.code)) >= await _role_permissions(
+        db, int(requested_role.id), str(requested_role.code)
+    )
+
+
+async def _join_target_stale_reason(db: AsyncSession, approval: Any) -> str | None:
+    """D3-02：审批前复核申请人与目标状态；返回需要置为 STALE 的原因（None 表示正常）。
+
+    系统管理员申请人不在此判 STALE（AUDIT-003 允许超管自申自审 + break_glass），
+    而是在 execute 中「通过但不写入成员行」，避免产生不可见且不可移除的幽灵成员。
+    """
+    requester_id = approval.requested_by_id
+    if requester_id is None:
+        return "申请人信息缺失"
+    requester = await db.get(SysUser, int(requester_id))
+    if requester is None or str(requester.status).upper() != "ACTIVE":
+        return "申请人账号已停用或不存在"
+    if approval.target_scope == "PROJECT":
+        project = await db.get(Project, int(approval.target_project_id))
+        if project is None or not project.is_active:
+            return "目标项目已停用或不存在"
+    else:
+        domain = await db.get(AgentDomain, int(approval.target_domain_id))
+        if domain is None or not domain.is_active:
+            return "目标业务域已停用或不存在"
+    return None
+
+
 class AccessHandler(ApprovalHandler):
     kinds = frozenset(
         set(_JOIN_PROJECT_KINDS)
         | set(_JOIN_DOMAIN_KINDS)
         | {ApprovalKind.DOMAIN_REGISTRATION.value, ApprovalKind.USER_REGISTRATION.value}
     )
+
+    async def stale(self, db: AsyncSession, approval: Any) -> bool:
+        if str(approval.kind) not in (set(_JOIN_PROJECT_KINDS) | set(_JOIN_DOMAIN_KINDS)):
+            return False
+        return await _join_target_stale_reason(db, approval) is not None
 
     async def prepare(
         self,
@@ -365,8 +416,54 @@ class AccessHandler(ApprovalHandler):
                 )
             )
             if kind == ApprovalKind.JOIN_PROJECT.value:
+                if await _requester_is_system_admin(db, approval):
+                    # D3-02：系统管理员已拥有全平台团队权限，通过但不写入成员行——
+                    # 否则会产生列表不可见、又不可移除的幽灵 project_member 行。
+                    approval.detail_json = {**detail, "auto_completed_by_direct_action": True}
+                    write_audit(
+                        db,
+                        project_id=int(approval.target_project_id),
+                        domain_id=int(approval.target_domain_id or 0) or None,
+                        user=reviewer,
+                        action="access.project_role_approved",
+                        resource="approval_request",
+                        resource_id=int(approval.id),
+                        detail={
+                            "approval_id": int(approval.id),
+                            "role_id": role_id,
+                            "system_admin_no_membership_row": True,
+                        },
+                    )
+                    await db.flush()
+                    return None
                 if member is not None:
-                    raise ConflictError("用户已是项目成员")
+                    # D3-01：直改路径已把用户加为成员（票据未来得及收口）——申请意图已满足，
+                    # 视为自动完结而不是留下永久 409 的 PENDING 票据；角色低于申请角色时仍提示改用升级申请。
+                    if not await _member_role_covers(db, int(member.role_id), role):
+                        raise ConflictError(
+                            "用户已是项目成员但当前角色低于申请角色，请改用角色升级申请"
+                        )
+                    approval.detail_json = {
+                        **detail,
+                        "approved_role_id": int(member.role_id),
+                        "auto_completed_by_direct_action": True,
+                    }
+                    write_audit(
+                        db,
+                        project_id=int(approval.target_project_id),
+                        domain_id=int(approval.target_domain_id or 0) or None,
+                        user=reviewer,
+                        action="access.project_role_approved",
+                        resource="approval_request",
+                        resource_id=int(approval.id),
+                        detail={
+                            "approval_id": int(approval.id),
+                            "role_id": int(member.role_id),
+                            "auto_completed_by_direct_action": True,
+                        },
+                    )
+                    await db.flush()
+                    return None
                 db.add(
                     ProjectMember(
                         project_id=int(approval.target_project_id),
@@ -423,8 +520,52 @@ class AccessHandler(ApprovalHandler):
                 )
             )
             if kind == ApprovalKind.JOIN_DOMAIN.value:
+                if await _requester_is_system_admin(db, approval):
+                    # D3-02：同 JOIN_PROJECT——系统管理员通过但不写入域成员行
+                    approval.detail_json = {**detail, "auto_completed_by_direct_action": True}
+                    write_audit(
+                        db,
+                        project_id=None,
+                        domain_id=int(approval.target_domain_id),
+                        user=reviewer,
+                        action="access.domain_role_approved",
+                        resource="approval_request",
+                        resource_id=int(approval.id),
+                        detail={
+                            "approval_id": int(approval.id),
+                            "role_id": role_id,
+                            "system_admin_no_membership_row": True,
+                        },
+                    )
+                    await db.flush()
+                    return None
                 if member is not None:
-                    raise ConflictError("用户已是业务域成员")
+                    # D3-01：同 JOIN_PROJECT——已是成员视为申请已满足，自动完结
+                    if not await _member_role_covers(db, int(member.role_id), role):
+                        raise ConflictError(
+                            "用户已是业务域成员但当前角色低于申请角色，请改用角色升级申请"
+                        )
+                    approval.detail_json = {
+                        **detail,
+                        "approved_role_id": int(member.role_id),
+                        "auto_completed_by_direct_action": True,
+                    }
+                    write_audit(
+                        db,
+                        project_id=None,
+                        domain_id=int(approval.target_domain_id),
+                        user=reviewer,
+                        action="access.domain_role_approved",
+                        resource="approval_request",
+                        resource_id=int(approval.id),
+                        detail={
+                            "approval_id": int(approval.id),
+                            "role_id": int(member.role_id),
+                            "auto_completed_by_direct_action": True,
+                        },
+                    )
+                    await db.flush()
+                    return None
                 db.add(
                     DomainMember(
                         domain_id=int(approval.target_domain_id),

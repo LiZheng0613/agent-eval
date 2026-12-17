@@ -34,6 +34,7 @@ from openpyxl import Workbook
 
 from agent_eval.models.task import BatchTask
 from agent_eval.schemas.task import TaskMetrics
+from agent_eval.services.engine.state_machine import EXECUTION_FINISHED_STATUSES
 from agent_eval.services.io.execution_excel import (
     ISSUE_SEVERITY,
     OWNERSHIP_OPTIONS,
@@ -57,15 +58,9 @@ from agent_eval.services.io.execution_excel import (
 ROUNDS_JSONL_SCHEMA_NAME = "agent-eval/task-rounds"
 ROUNDS_JSONL_SCHEMA_VERSION = 1
 
-# 已产生终态结果的状态（计入通过率分母）。
-TERMINAL_STATUSES = {
-    "PASS",
-    "FAIL",
-    "ERROR",
-    "MAX_TURNS_EXCEEDED",
-    "REPETITION_ABORT",
-    "ABORTED",
-}
+# D4-01：稳定性页的「已判定」集合与轮次聚合 / TaskMetrics 同口径（EXECUTION_FINISHED_STATUSES，
+# 不含 ABORTED）——人工 / 系统终止不是被测 Agent 失败，不得进入稳定性分母或计为回归。
+TERMINAL_STATUSES = set(EXECUTION_FINISHED_STATUSES)
 
 # 用例稳定性页的「第 k 轮状态 / 分数 / 耗时」动态列上限；超过则只保留汇总列。
 MAX_DYNAMIC_ROUND_COLUMNS = 20

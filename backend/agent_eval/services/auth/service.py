@@ -1199,7 +1199,53 @@ async def _complete_pending_registration_approvals(
             f"管理员直接将账号状态改为 {user.status}，在途注册审批单自动完结"
         )
         row.result_resource_id = user.id
+        # D3-06：审批时间线完全由 sys_audit_log 构建，自动完结必须留下裁决审计。
+        add_audit(
+            db,
+            actor=actor,
+            actor_username=actor.username if actor else "system",
+            action=(
+                "approval.approved"
+                if final_status == ApprovalStatus.APPROVED.value
+                else "approval.rejected"
+            ),
+            resource="approval_request",
+            resource_id=str(row.id),
+            detail={
+                "kind": row.kind,
+                "approval_id": int(row.id),
+                "auto_completed_by_direct_action": True,
+                "user_status": user.status,
+            },
+        )
     return [int(row.id) for row in rows]
+
+
+async def _notify_completed_registration_approvals(
+    approval_ids: list[int], actor: CurrentUser | None
+) -> None:
+    """D3-06：直改账号状态完结注册审批后，补发 approval.approved / rejected 通知（非阻塞）。"""
+    if not approval_ids:
+        return
+    try:
+        from agent_eval.services.approvals.service import ApprovalService
+
+        async with open_bypass_session() as db:
+            rows = (
+                await db.execute(
+                    select(ApprovalRequest).where(ApprovalRequest.id.in_(approval_ids))
+                )
+            ).scalars().all()
+        service = ApprovalService()
+        for row in rows:
+            outcome = (
+                "approved"
+                if str(row.status) == ApprovalStatus.APPROVED.value
+                else "rejected"
+            )
+            await service._notify_decided(row, actor, outcome)
+    except Exception:
+        logger.exception("注册审批自动完结通知失败（已忽略）")
 
 
 async def update_user(
@@ -1276,6 +1322,7 @@ async def update_user(
     )
     await db.commit()
     await read_cache.bump_epoch("u", user.id)
+    await _notify_completed_registration_approvals(completed_registrations, actor)
     await _emit_admin_notification(
         "admin.user_role_changed",
         actor=actor,

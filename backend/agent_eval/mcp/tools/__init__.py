@@ -82,6 +82,19 @@ def page_params(
     return safe_page, safe_size
 
 
+#: D6-05：删除 / 覆盖类动作自带独立的两阶段确认（ensure_confirmed），且响应不含密钥；
+#: 若再叠加 unmask 指纹，同一个 ``confirm_token`` 需同时匹配两种指纹且首个校验会无条件消费
+#: token，导致删除永远无法执行。这类动作忽略 ``mask_secrets=False``。
+UNMASK_EXEMPT_ACTIONS: frozenset[str] = frozenset(
+    {"delete", "publish_to_domain", "replace_variables", "create_version"}
+)
+
+
+def unmask_required(mask_secrets: bool, action: str) -> bool:
+    """``mask_secrets=False`` 是否需要 unmask 两阶段确认（删除 / 覆盖类动作豁免）。"""
+    return mask_secrets is False and str(action) not in UNMASK_EXEMPT_ACTIONS
+
+
 async def unmask_confirmation(
     *,
     tool_name: str,
@@ -95,7 +108,6 @@ async def unmask_confirmation(
     因此在读取任何数据之前先返回确认预览；返回 ``None`` 表示已确认，可以继续读取。
     后端是否真的返回明文仍由 ``environment:secret_read`` / ``model:secret_read`` 等权限决定。
     """
-
     async def _preview() -> Any:
         return {
             "mask_secrets": False,

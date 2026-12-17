@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import String, and_, case, cast, func, or_, select, true
+from sqlalchemy import String, and_, cast, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import fit_audit_value
@@ -45,6 +45,7 @@ from agent_eval.schemas.case_workbench import (
 )
 from agent_eval.services.case_workbench import fields as field_service
 from agent_eval.services.case_workbench import views as view_service
+from agent_eval.services.case_workbench.exec_stats import exec_status_sql
 
 router = APIRouter(
     prefix="/cases",
@@ -133,26 +134,8 @@ def _facet_expression(field: str, stat: Any) -> Any:
     if field == "owner":
         return func.coalesce(TestCase.owner, "未分配")
     if field == "exec_status":
-        # 与列表筛选共用同一口径：波动用例不再计入 PASS/FAIL。
-        return case(
-            (or_(stat.id.is_(None), stat.last_execution_id.is_(None)), "NEVER"),
-            (stat.flaky_score >= 0.3, "FLAKY"),
-            (
-                and_(
-                    stat.last_pass_flag.is_(True),
-                    or_(stat.flaky_score.is_(None), stat.flaky_score < 0.3),
-                ),
-                "PASS",
-            ),
-            (
-                and_(
-                    stat.last_pass_flag.is_(False),
-                    or_(stat.flaky_score.is_(None), stat.flaky_score < 0.3),
-                ),
-                "FAIL",
-            ),
-            else_="ERROR",
-        )
+        # 与列表筛选共用同一口径（D2-03：ERROR 桶按 last_status 推导，波动用例不计入 PASS/FAIL）。
+        return exec_status_sql(stat)
     if field.startswith("custom:"):
         return TestCase.custom_fields[field[len("custom:") :]].as_string()
     raise ValidationError(f"不支持的 facet_field: {field}")

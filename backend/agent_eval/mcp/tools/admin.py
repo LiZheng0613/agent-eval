@@ -12,7 +12,7 @@ from agent_eval.mcp.client import InternalBackendClient
 from agent_eval.mcp.confirm import consume_confirm_token, ensure_confirmed, issue_confirm_token
 from agent_eval.mcp.formatter import pagination, web_url
 from agent_eval.mcp.schemas import McpToolResult
-from agent_eval.mcp.tools import guarded, page_params, require
+from agent_eval.mcp.tools import guarded, page_params, project_scope, require
 
 _DESTRUCTIVE = ToolAnnotations(
     readOnlyHint=False,
@@ -326,19 +326,26 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         ],
         payload: dict[str, Any] | None = None,
         confirm_token: str | None = None,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """查看保留策略、预览待清理数据、执行清理与查历史清理记录。
 
         ``run_cleanup`` 真实清理（dry_run=false）为两阶段确认：首次调用只返回预览与
         ``confirm_token``，需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才执行。
+
+        D6-06：全部动作的 REST 依赖项目上下文（``maintenance:read/write`` 为 PROJECT 作用域），
+        连接头未绑定项目时必须显式传入 ``project_id`` 或 ``project_code``。
         """
         merged = dict(payload or {})
         if confirm_token is not None:
             merged["confirm_token"] = confirm_token
-        return await guarded(
-            lambda: manage_maintenance(client, action=action, payload=merged),
-            summary="数据治理操作",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_maintenance(client, action=action, payload=merged)
+
+        return await guarded(_run, summary="数据治理操作")
 
     @mcp.tool(
         name="manage_access_and_audit",

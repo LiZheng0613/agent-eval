@@ -27,6 +27,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
+from agent_eval.models.enums import ExecutionStatus
 from agent_eval.models.task import BatchTask
 from agent_eval.schemas.task import TaskMetrics
 
@@ -1036,12 +1037,17 @@ def build_issue_rows(
     borderline_score: float = 70.0,
     history_rates: dict[int, str] | None = None,
 ) -> list[list[Any]]:
-    """问题清单行：非通过 + 幸运通过 / 压线通过，按严重度与优先级排序。"""
+    """问题清单行：非通过 + 幸运通过 / 压线通过，按严重度与优先级排序。
+
+    D4-01：人工 / 系统终止（ABORTED）不是被测 Agent 的问题，不进入问题清单。
+    """
     history = history_rates or {}
     candidates: list[tuple[int, int, str, dict[str, Any], str]] = []
     for row in rows:
         status_code = str(row.get("status_code") or "")
         score = row.get("total_score")
+        if status_code == ExecutionStatus.ABORTED.value:
+            continue
         if status_code != "PASS":
             risk = status_label(status_code) or status_code
             severity = ISSUE_SEVERITY.get(status_code, 4)

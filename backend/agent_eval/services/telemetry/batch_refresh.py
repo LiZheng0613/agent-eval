@@ -154,6 +154,44 @@ async def _reset_chunk(db: AsyncSession, execution_ids: Sequence[int]) -> int:
     return int(result.rowcount or 0)
 
 
+async def _filter_refreshable(
+    targets: Sequence[BatchTelemetryTarget],
+    *,
+    project_id: int,
+    stage: str | None,
+    domain_code: str | None,
+) -> list[BatchTelemetryTarget]:
+    """D5-02 / D5-03：逐条执行重拉前置守卫，剔除会被阶段 B 写坏 / 复活孤儿的记录。"""
+    from agent_eval.services.telemetry.refresh_guard import telemetry_refresh_block_reason
+
+    semaphore = asyncio.Semaphore(FLAG_WRITE_CONCURRENCY)
+
+    async def _one(target: BatchTelemetryTarget) -> BatchTelemetryTarget | None:
+        async with semaphore:
+            try:
+                reason = await telemetry_refresh_block_reason(
+                    project_id=project_id,
+                    trace_ref=target.trace_blob_ref,
+                    domain_code=domain_code,
+                    stage=stage,
+                )
+            except Exception:
+                # 守卫自身失败不阻断整批：按可重拉处理，交由阶段 B 自身的写盘保护兜底。
+                logger.warning(
+                    "批量重拉前置守卫执行失败 execution=%s", target.execution_id, exc_info=True
+                )
+                return target
+            if reason is None:
+                return target
+            logger.info(
+                "批量重拉跳过 execution=%s reason=%s", target.execution_id, reason
+            )
+            return None
+
+    kept = await asyncio.gather(*(_one(target) for target in targets))
+    return [item for item in kept if item is not None]
+
+
 async def enqueue_task_telemetry_refresh(
     targets: Sequence[BatchTelemetryTarget],
     *,
@@ -170,7 +208,11 @@ async def enqueue_task_telemetry_refresh(
     """
     queued = 0
     for chunk in _chunked(targets, CHUNK_SIZE):
-        chunk_targets = list(chunk)
+        chunk_targets = await _filter_refreshable(
+            list(chunk), project_id=project_id, stage=stage, domain_code=domain_code
+        )
+        if not chunk_targets:
+            continue
         async with open_scoped_session(project_id, stage=stage, domain_code=domain_code) as db:
             if sync_only:
                 await _mark_sync_fallback_flags(

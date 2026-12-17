@@ -49,8 +49,8 @@ async function save(): Promise<void> {
   if (!props.task) return
   const concurrency = Number(form.concurrency)
   const qps = Number(form.qps_limit)
-  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 20) {
-    toast.error('并发数需为 1–20 的整数')
+  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 200) {
+    toast.error('并发数需为 1–200 的整数')
     return
   }
   if (!Number.isFinite(qps) || qps < 0.1 || qps > 100) {

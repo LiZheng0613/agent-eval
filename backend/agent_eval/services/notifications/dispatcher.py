@@ -22,7 +22,6 @@ from agent_eval.models.notification import (
     NotificationPreference,
 )
 from agent_eval.models.user import SysUser
-from agent_eval.services.notifications.catalog import get_event_def
 from agent_eval.services.notifications.channels.base import (
     ChannelSendContext,
     NotificationEventSnapshot,
@@ -34,6 +33,7 @@ from agent_eval.services.notifications.matcher import (
     DEFAULT_BACKOFF_SECONDS,
     MAX_ATTEMPTS,
     _as_dict,
+    effective_event_def,
     quiet_hours_end,
     user_has_permission,
 )
@@ -311,7 +311,8 @@ async def publish_realtime_deliveries(
                     delivery.next_retry_at = None
                     continue
                 # P1-04：WS 广播前用事件所属项目 / 域实时复核 RBAC 与账号状态。
-                defn = get_event_def(event.event_type)
+                # D5-01：按生效定义（含 approval.withdrawn 的 kind 继承覆盖）复核。
+                defn = effective_event_def(event)
                 if defn is None or not await user_has_permission(
                     db,
                     int(delivery.user_id),
@@ -538,7 +539,7 @@ async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool
             await db.commit()
             return False
         # P1-04/P1-05：每次发送 / 重试前都用事件所属项目 / 域复验实时 RBAC 与账号状态。
-        defn = get_event_def(event.event_type)
+        defn = effective_event_def(event)
         if defn is None or not await user_has_permission(
             db,
             int(delivery.user_id),
@@ -651,7 +652,6 @@ async def dispatch_pending_events(
     事件（行锁未释放时被 SKIP），从根本上消除重复展开 / 重复投递。单轮遵守
     ``deadline``，超时提交已完成部分并安全让出，未处理事件保持 ``PENDING``。
     """
-    from agent_eval.services.notifications.catalog import get_event_def
     from agent_eval.services.notifications.matcher import match_event
 
     expanded = 0
@@ -673,7 +673,7 @@ async def dispatch_pending_events(
                         len(events) - index,
                     )
                     break
-                defn = get_event_def(event.event_type)
+                defn = effective_event_def(event)
                 if defn is None:
                     event.dispatch_status = "DISPATCHED"
                     expanded += 1

@@ -134,15 +134,30 @@ def test_all_11_kinds_and_4_handlers_are_registered() -> None:
 
 
 def test_notification_catalog_has_13_approval_events() -> None:
+    # D3-03：注册 approval.stale 后目录共 14 个审批事件（原 13 + stale）
     events = [item for item in all_event_defs() if item.category == CATEGORY_APPROVAL]
-    assert len(events) == 13
+    assert len(events) == 14
     for item in events:
         assert item.suggested_tools == ("manage_approvals",)
 
 
 async def test_join_project_dedupe_self_review_and_break_glass() -> None:
+    """入组审批：重复提交 409、禁止自审、break_glass 仅限平台管理员、终态不可重复决策。
+
+    D3-02 之后申请人改为普通活跃账号（真实成员行断言），管理员作为审批人；自审禁令由
+    「申请人自己审批 → 403」覆盖，并额外断言超管自申自审不产生幽灵成员行。
+    """
     admin = await _admin()
     suffix = uuid.uuid4().hex[:8]
+    requester_id = await _temp_user()
+    requester = CurrentUser(
+        id=requester_id,
+        username=f"arch009_{suffix}",
+        display_name="申请人",
+        roles=frozenset({"PLATFORM_MEMBER"}),
+        permissions=frozenset(),
+        is_admin=False,
+    )
     async with open_bypass_session() as db:
         domain = AgentDomain(code=f"arch009-{suffix}", name="ARCH009 临时域", is_active=True)
         db.add(domain)
@@ -172,7 +187,7 @@ async def test_join_project_dedupe_self_review_and_break_glass() -> None:
         rows = await svc.submit(
             kind="JOIN_PROJECT",
             payload={"project_id": project_id, "requested_role_id": int(runner_role_id), "reason": "pytest"},
-            user=admin,
+            user=requester,
             project=info,
         )
         approval_id = int(rows[0].id)
@@ -181,11 +196,21 @@ async def test_join_project_dedupe_self_review_and_break_glass() -> None:
             await svc.submit(
                 kind="JOIN_PROJECT",
                 payload={"project_id": project_id, "requested_role_id": int(runner_role_id)},
-                user=admin,
+                user=requester,
                 project=info,
             )
+        # 申请人不具备审批权限：禁止自审
         with pytest.raises(ForbiddenError):
-            await svc.approve(approval_id, user=admin)
+            await svc.approve(approval_id, user=requester)
+        # break_glass 仅限平台管理员；非管理员审批人即使携带也被拒绝
+        with pytest.raises(ForbiddenError):
+            await svc.approve(
+                approval_id,
+                user=requester,
+                action=__import__(
+                    "agent_eval.services.approvals.handlers.base", fromlist=["ReviewAction"]
+                ).ReviewAction(break_glass=True),
+            )
         result = await svc.approve(
             approval_id,
             user=admin,
@@ -201,10 +226,34 @@ async def test_join_project_dedupe_self_review_and_break_glass() -> None:
             member = await db.scalar(
                 select(ProjectMember.id).where(
                     ProjectMember.project_id == project_id,
-                    ProjectMember.user_id == admin.id,
+                    ProjectMember.user_id == requester_id,
                 )
             )
             assert member is not None
+        # D3-02：超管自申自审 + break_glass 仍可通过（AUDIT-003），但不得产生幽灵成员行
+        admin_rows = await svc.submit(
+            kind="JOIN_PROJECT",
+            payload={"project_id": project_id, "requested_role_id": int(runner_role_id), "reason": "超管自审"},
+            user=admin,
+            project=info,
+        )
+        admin_approval_id = int(admin_rows[0].id)
+        admin_result = await svc.approve(
+            admin_approval_id,
+            user=admin,
+            action=__import__(
+                "agent_eval.services.approvals.handlers.base", fromlist=["ReviewAction"]
+            ).ReviewAction(break_glass=True),
+        )
+        assert admin_result["status"] == "APPROVED"
+        async with open_bypass_session() as db:
+            admin_member = await db.scalar(
+                select(ProjectMember.id).where(
+                    ProjectMember.project_id == project_id,
+                    ProjectMember.user_id == admin.id,
+                )
+            )
+            assert admin_member is None, "系统管理员通过入组审批不得写入不可见且不可移除的成员行"
     finally:
         async with open_bypass_session() as db:
             await db.execute(delete(ProjectMember).where(ProjectMember.project_id == project_id))
@@ -212,6 +261,7 @@ async def test_join_project_dedupe_self_review_and_break_glass() -> None:
             await db.execute(delete(Project).where(Project.id == project_id))
             await db.execute(delete(AgentDomain).where(AgentDomain.id == domain_id))
             await db.commit()
+        await _drop_user(requester_id)
 
 
 async def test_asset_publish_stale_and_secret_preserved() -> None:

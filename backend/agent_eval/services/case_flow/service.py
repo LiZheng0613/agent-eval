@@ -74,6 +74,7 @@ from agent_eval.schemas.case_flow import (
 )
 from agent_eval.services.approvals.handlers.base import canonical_hash, redact_payload
 from agent_eval.services.capability.placeholders import redact_secrets
+from agent_eval.services.revision.refs import refresh_template_refs
 from agent_eval.services.revision.snapshot import (
     SNAPSHOT_FIELDS,
     STAGE_LOCAL_FIELDS,
@@ -2407,6 +2408,31 @@ async def _load_promotion_for_update(
     return promotion
 
 
+async def _prune_custom_fields_for_target(
+    db: AsyncSession, snapshot: dict[str, Any], *, project_id: int, case_type: str | None
+) -> None:
+    """D2-04：跨项目合流前按目标项目字段目录归一 custom_fields，丢弃目标项目未定义的键。
+
+    常规更新必须经 ``validate_custom_fields``，而合流直接写回快照会绕过它，产生目标项目
+    不认识的字段键（后续编辑 422、导出静默丢值）。只做键归一，不强制必填、不校验已定义键的值
+    （不同项目对同一键的选项 / 类型可能不同，不得因此阻塞审批）。
+    """
+    raw = snapshot.get("custom_fields")
+    if not isinstance(raw, dict) or not raw:
+        return
+    from agent_eval.services.case_workbench.fields import validate_custom_fields
+
+    snapshot["custom_fields"] = await validate_custom_fields(
+        db,
+        dict(raw),
+        case_type=case_type,
+        enforce_required=False,
+        project_id=int(project_id),
+        drop_unknown=True,
+        validate_values=False,
+    )
+
+
 async def _approve_qa_to_dev(
     db: AsyncSession,
     promotion: ApprovalRequest,
@@ -2558,6 +2584,9 @@ async def _approve_qa_to_dev(
         # 防线 4：UPDATE 合入保留 DEV 既有环境，仅同步业务语义
         before_snapshot = build_snapshot(target_case)
         kept_environment_id = target_case.environment_id
+        await _prune_custom_fields_for_target(
+            db, snapshot, project_id=promotion.target_project_id, case_type=str(snapshot.get("case_type") or target_case.case_type)
+        )
         _apply_snapshot(target_case, snapshot, include_code=False)
         target_case.environment_id = kept_environment_id
         after_snapshot = build_snapshot(target_case)
@@ -2660,6 +2689,9 @@ async def _approve_qa_to_dev(
     )
     if source_case is not None:
         source_case.updated_by = reviewer.username
+    # D2-01：合流新增 / 改写了目标用例的模板引用，同步刷新 PromptTemplate.ref_count，
+    # 否则目标项目私有模板的删除保护（ref_count>0）被绕过、FK 静默置空。
+    await refresh_template_refs(db)
     await db.commit()
     # ARCH-009：通知统一由 ApprovalService._notify_decided 发射。
     return PromotionOut.model_validate(promotion)
@@ -2870,6 +2902,12 @@ async def approve_promotion(
                 }
                 | (STAGE_LOCAL_FIELDS - {"environment_id"})
             )
+            await _prune_custom_fields_for_target(
+                db,
+                snapshot,
+                project_id=promotion.target_project_id,
+                case_type=str(snapshot.get("case_type") or "SINGLE"),
+            )
             case_fields = {
                 key: value
                 for key, value in snapshot.items()
@@ -2977,6 +3015,12 @@ async def approve_promotion(
             # 防线 4：UPDATE 合入保留目标阶段既有环境，DEV 个人 / 私有环境永不带入 QA
             before_snapshot = build_snapshot(target_case)
             kept_environment_id = target_case.environment_id
+            await _prune_custom_fields_for_target(
+                db,
+                snapshot,
+                project_id=promotion.target_project_id,
+                case_type=str(snapshot.get("case_type") or target_case.case_type),
+            )
             _apply_snapshot(target_case, snapshot, include_code=False)
             target_case.environment_id = kept_environment_id
             after_snapshot = build_snapshot(target_case)
@@ -3086,6 +3130,8 @@ async def approve_promotion(
             resource_id=promotion.id,
             detail=detail,
         )
+        # D2-01：CREATE / UPDATE 合流都会改变目标项目模板的引用关系，提交前刷新引用计数。
+        await refresh_template_refs(db)
         await db.commit()
         # ARCH-009：通知统一由 ApprovalService._notify_decided 发射。
         return PromotionOut.model_validate(promotion)
@@ -3502,4 +3548,11 @@ async def invalidate_pending_flows_for_deleted_cases(
                 },
             )
         await db.commit()
-        return len(rows)
+    # D3-03：源用例被删除导致流转单失效，同样必须通知申请人（可重新提交）。
+    if rows:
+        from agent_eval.services.approvals.service import ApprovalService
+
+        service = ApprovalService()
+        for row in rows:
+            await service._notify_decided(row, operator, "stale")
+    return len(rows)

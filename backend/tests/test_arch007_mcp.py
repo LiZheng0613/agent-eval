@@ -841,7 +841,8 @@ async def test_cross_project_releases_require_confirmation() -> None:
         "prompt_version": ("POST", "/prompts/3/versions"),
         "prompt_publish": ("POST", "/prompts/3/publish-to-domain"),
         "candidate_promote": ("POST", "/candidates/8/promote"),
-        "candidate_transfer": ("POST", "/case-flow/candidates/8/transfer-to-dev"),
+        # D6-01：候选转交对齐统一审批（真实路由 POST /approvals），不再指向不存在的路径
+        "candidate_transfer": ("POST", "/approvals"),
     }
     client = FakeClient(
         {
@@ -852,7 +853,7 @@ async def test_cross_project_releases_require_confirmation() -> None:
             ("POST", "/prompts/3/versions"): {"version": 2},
             ("POST", "/prompts/3/publish-to-domain"): {"ok": True},
             ("POST", "/candidates/8/promote"): {"case_id": 90},
-            ("POST", "/case-flow/candidates/8/transfer-to-dev"): {"ok": True},
+            ("POST", "/approvals"): {"count": 1},
         }
     )
 

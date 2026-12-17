@@ -25,6 +25,7 @@ from agent_eval.schemas.dashboard import ProjectOwnerAnalysisProgress
 from agent_eval.schemas.ops import DatasetStatItem, FactStatItem, FactStatsOverview
 from agent_eval.services.analysis_progress import compute_analysis_progress
 from agent_eval.services.batch_failure import compute_batch_failure_analytics
+from agent_eval.services.engine.state_machine import EXECUTION_FINISHED_STATUSES
 
 router = APIRouter(
     prefix="/stats",
@@ -184,6 +185,9 @@ async def stats_overview(
     exec_conditions = [
         ExecutionRecord.grading_mode == "ANSWER_CONTRACT",
         ExecutionRecord.source != ExecutionSource.SANDBOX,
+        # AUDIT-022 / D4-02：分母统一为 EXECUTION_FINISHED_STATUSES（不含 ABORTED），
+        # 与 /executions/pass-rate、TaskMetrics、多轮报表口径一致。
+        ExecutionRecord.status.in_(EXECUTION_FINISHED_STATUSES),
     ]
     if window:
         # ExecutionRecord 的业务时间列是 started_at（带索引 ix_execution_started）

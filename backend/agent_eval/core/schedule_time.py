@@ -86,7 +86,10 @@ def compute_next_run(
             wall_clock = wall_clock.replace(tzinfo=tz)
         return wall_clock.astimezone().replace(tzinfo=None)
 
-    current = current_local.replace(tzinfo=tz) if tz is not None else current_local
+    # D1-01：必须用真实瞬时比较——先把服务器本地墙钟按本机时区锚定，再换算到目标时区；
+    # 直接 replace(tzinfo=tz) 会把「服务器 07:00」误标为「东京 07:00」，导致 next_run_at
+    # 落到过去（重复触发）或跳过一次触发。
+    current = current_local.astimezone().astimezone(tz) if tz is not None else current_local
 
     if schedule_type == "DAILY":
         candidate = datetime.combine(current.date(), at, tzinfo=tz)

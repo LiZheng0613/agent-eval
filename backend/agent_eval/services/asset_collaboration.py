@@ -368,14 +368,17 @@ async def complete_pending_asset_approvals(
 async def notify_completed_asset_approvals(
     rows: list[Any], reviewer: CurrentUser
 ) -> None:
-    """直办自动完结审批单后发送统一 ``approval.approved`` 通知（非阻塞）。"""
+    """直办自动完结审批单后发送统一 ``approval.approved`` / ``approval.stale`` 通知（非阻塞）。"""
     if not rows:
         return
     from agent_eval.services.approvals.service import ApprovalService
 
     service = ApprovalService()
     for row in rows:
-        await service._notify_decided(row, reviewer, "approved")
+        outcome = (
+            "stale" if str(row.status) == "STALE" else "approved"
+        )
+        await service._notify_decided(row, reviewer, outcome)
 
 
 def _is_loopback_url(value: Any) -> bool:

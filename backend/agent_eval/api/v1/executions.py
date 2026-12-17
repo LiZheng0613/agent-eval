@@ -864,6 +864,18 @@ async def refresh_execution_telemetry(
     )
     if provider is None:
         raise ConflictError("执行所属环境绑定的底座已停用或弃用，无法重拉")
+    # D5-02 / D5-03：重拉会把记录重新推回阶段 B 并再次写盘——动态密钥旁路文件已随
+    # 上次收敛删除、或冷盘 Trace 已被保留期清理时，必须拒绝而不是写出未脱敏 / 孤儿文件。
+    from agent_eval.services.telemetry.refresh_guard import telemetry_refresh_block_reason
+
+    block_reason = await telemetry_refresh_block_reason(
+        project_id=int(record.project_id or current_project_id() or 0),
+        trace_ref=record.trace_blob_ref,
+        domain_code=current_domain_code_var.get(),
+        stage=current_project_stage_var.get(),
+    )
+    if block_reason is not None:
+        raise ConflictError(block_reason)
     cooldown = max(1, math.ceil(float(settings.telemetry_refresh_cooldown_seconds)))
     allowed = await control_store.consume_rate_limit(
         "execution:telemetry_refresh",

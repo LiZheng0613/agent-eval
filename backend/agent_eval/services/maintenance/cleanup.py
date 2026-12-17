@@ -134,12 +134,15 @@ _EXECUTION_COUNT_SQL = text(
 
 _EXECUTION_VICTIM_SQL = text(
     f"""
-    SELECT e.id, e.project_id, e.case_id, e.environment_id
+    SELECT e.id, e.project_id, e.case_id, e.environment_id, e.trace_blob_ref,
+           e.project_stage, d.code AS domain_code
     FROM execution_record e
+    LEFT JOIN project p ON p.id = e.project_id
+    LEFT JOIN agent_domain d ON d.id = p.domain_id
     WHERE {_EXECUTION_VICTIM_WHERE}
     ORDER BY e.id
     LIMIT :batch_size
-    FOR UPDATE SKIP LOCKED
+    FOR UPDATE OF e SKIP LOCKED
     """
 )
 
@@ -697,6 +700,27 @@ class CleanupService:
         if not ids:
             await db.rollback()
             return 0
+        # D5-03：热删同步清冷对象——行被删除后冷盘 Trace 成为不可达孤儿（直到自身 TTL），
+        # 且「重拉调用链」会复活只含遥测的文件；按 trace_blob_ref 先删冷盘再删热行。
+        for row in rows:
+            project_id = int(row[1]) if row[1] is not None else None
+            ref = str(row[4]) if row[4] else None
+            if project_id is None or not ref:
+                continue
+            try:
+                await trace_store.delete_execution_trace(
+                    project_id=project_id,
+                    ref=ref,
+                    domain_code=str(row[6]) if row[6] else None,
+                    stage=str(row[5]) if row[5] else None,
+                )
+            except Exception:  # 冷盘清理失败不得阻塞热数据清理
+                logger.warning(
+                    "清理执行记录时删除冷盘 Trace 失败 execution=%s ref=%s",
+                    int(row[0]),
+                    ref,
+                    exc_info=True,
+                )
         affected: dict[tuple[int, int], set[int]] = {}
         for row in rows:
             project_id = int(row[1]) if row[1] is not None else None

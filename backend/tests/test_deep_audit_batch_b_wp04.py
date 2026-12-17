@@ -807,7 +807,6 @@ async def test_audit040_approve_join_project_invokes_membership_hook(monkeypatch
     from agent_eval.core.context import ProjectInfo
     from agent_eval.models.approval import ApprovalRequest
     from agent_eval.models.workspace import AgentDomain, Project, ProjectMember
-    from agent_eval.services.approvals.handlers.base import ReviewAction
     from agent_eval.services.approvals.service import ApprovalService
 
     admin = await _admin_reviewer()
@@ -840,23 +839,46 @@ async def test_audit040_approve_join_project_invokes_membership_hook(monkeypatch
 
     monkeypatch.setattr(ApprovalService, "_after_membership_change", recording_hook)
     svc = ApprovalService()
+    # D3-02：系统管理员通过入组审批不再写入成员行，申请人改为普通活跃账号，
+    # 使「审批通过后成员行存在 + 钩子被调用」的断言仍然成立。
+    async with open_bypass_session() as db:
+        requester_row = SysUser(
+            username=f"audit040_{suffix}",
+            username_lower=f"audit040_{suffix}",
+            display_name="audit040 申请人",
+            password_hash="x",
+            status="ACTIVE",
+            must_change_password=False,
+            token_version=1,
+        )
+        db.add(requester_row)
+        await db.commit()
+        requester_id = int(requester_row.id)
+    requester = CurrentUser(
+        id=requester_id,
+        username=f"audit040_{suffix}",
+        display_name="audit040",
+        roles=frozenset({"PLATFORM_MEMBER"}),
+        permissions=frozenset(),
+        is_admin=False,
+    )
     try:
         info = ProjectInfo(id=project_id, code=f"audit-b-{suffix}", stage="DEV", domain_id=domain_id)
         rows = await svc.submit(
             kind="JOIN_PROJECT",
             payload={"project_id": project_id, "requested_role_id": int(runner_role_id), "reason": "pytest"},
-            user=admin,
+            user=requester,
             project=info,
         )
         approval_id = int(rows[0].id)
-        # 自审需 break_glass；审批通过后必须触发成员角色变更钩子
-        result = await svc.approve(approval_id, user=admin, action=ReviewAction(break_glass=True))
+        # 审批通过后必须触发成员角色变更钩子
+        result = await svc.approve(approval_id, user=admin)
         assert result["status"] == "APPROVED"
-        assert hook_calls == [("JOIN_PROJECT", int(admin.id))]
+        assert hook_calls == [("JOIN_PROJECT", requester_id)]
         async with open_bypass_session() as db:
             member = await db.scalar(
                 select(ProjectMember.id).where(
-                    ProjectMember.project_id == project_id, ProjectMember.user_id == admin.id
+                    ProjectMember.project_id == project_id, ProjectMember.user_id == requester_id
                 )
             )
             assert member is not None
@@ -866,6 +888,7 @@ async def test_audit040_approve_join_project_invokes_membership_hook(monkeypatch
             await db.execute(delete(ApprovalRequest).where(ApprovalRequest.target_project_id == project_id))
             await db.execute(delete(Project).where(Project.id == project_id))
             await db.execute(delete(AgentDomain).where(AgentDomain.id == domain_id))
+            await db.execute(delete(SysUser).where(SysUser.id == requester_id))
             await db.commit()
 
 

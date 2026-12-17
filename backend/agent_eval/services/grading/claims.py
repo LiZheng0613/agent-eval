@@ -10,7 +10,7 @@ from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.engine.rule_evaluator import extract_claim_atoms
 from agent_eval.services.grading.prompts import CLAIM_EXTRACT_SYSTEM, CLAIM_EXTRACT_USER
 from agent_eval.services.grading.types import Claim
-from agent_eval.services.llm.client import LLMClient, ModelContext
+from agent_eval.services.llm.client import LLMClient, LLMError, ModelContext
 from agent_eval.services.llm.json_parser import parse_json_object
 
 logger = get_logger(__name__)
@@ -67,6 +67,13 @@ async def extract_claims(
             token_counter.append(int(result.prompt_tokens or 0) + int(result.completion_tokens or 0))
         data = parse_json_object(result.content)
         llm_claims = _coerce_claims(data.get("claims"))
+    except LLMError as exc:
+        if not exc.retryable:
+            # D4-04：不可重试的模型错误（鉴权 / 参数错）不得被降级为规则抽取，
+            # 否则契约模式会把它误标为可重试的 GRADING_UNVERIFIED。
+            raise
+        logger.warning("claim 抽取降级: %s", exc)
+        return claims, True, [f"LLM 抽取失败，已降级为规则抽取: {type(exc).__name__}"]
     except Exception as exc:
         logger.warning("claim 抽取降级: %s", exc)
         return claims, True, [f"LLM 抽取失败，已降级为规则抽取: {type(exc).__name__}"]

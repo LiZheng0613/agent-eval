@@ -1,6 +1,6 @@
-"""域 2b：用例上游基线预览 / 对比 / 同步 / 忽略（ARCH-009 §8.2）。
+"""域 2b：用例上游基线预览 / 对比 / 忽略（ARCH-009 §8.2）。
 
-审批处置（晋级 / 下发 / 批驳 / 撤回）统一由 ``manage_approvals`` 处理。
+同步上游变更与审批处置（晋级 / 下发 / 批驳 / 撤回）统一由 ``manage_approvals`` 处理。
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ Actions = Literal[
     "list_upstream_updates",
     "get_upstream_diff",
     "ignore_upstream",
-    "sync_upstream",
 ]
 
 
@@ -66,12 +65,8 @@ async def manage_case_flow_impl(
             summary=f"已忽略用例 #{cid} 的 QA 上游版本，保留本地调测稿",
             data=data,
         )
-    if action == "sync_upstream":
-        cid = int(require(case_id, "需要 case_id"))
-        data = await client.request_json(
-            "POST", f"/case-flow/cases/{cid}/sync-upstream"
-        )
-        return McpToolResult(summary=f"已同步用例 #{cid} 的上游基线", data=data)
+    # D6-02：直接同步覆盖（sync_upstream）后端已显式停用（恒 400 DIRECT_SYNC_DISABLED），
+    # 不再作为可成功的 MCP 动作暴露；上游变更请经 QA 发起 QA→DEV 流转单（manage_approvals）。
     raise ValueError(f"未知的 manage_case_flow action: {action}")
 
 
@@ -87,7 +82,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         project_id: int | None = None,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """预览 / 对比 / 同步 / 忽略上游基线；审批流转请使用 manage_approvals。"""
+        """预览 / 对比 / 忽略上游基线；同步上游变更与审批流转请使用 manage_approvals（QA→DEV 流转单）。"""
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):

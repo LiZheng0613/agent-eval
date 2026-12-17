@@ -692,11 +692,13 @@ class ApprovalService:
         }
         asset_domains: set[int] = set()
         if not user.is_pat:
-            asset_domains.update(
+            # D3-04：列表与裁决必须共用同一谓词——逐个候选域调用 can_manage_domain_assets
+            # （与 can_review 一致），避免「列表展示审批按钮但裁决 403」。
+            candidate_domains = {
                 did
                 for did, perms in perms_by_domain.items()
                 if "domain:asset_write" in perms
-            )
+            }
             qa_perms = {
                 "env:manage_shared",
                 "capability:write",
@@ -707,7 +709,13 @@ class ApprovalService:
                 if project is None or str(project.stage or "").upper() != "QA":
                     continue
                 if qa_perms.issubset(perms):
-                    asset_domains.add(int(project.domain_id))
+                    candidate_domains.add(int(project.domain_id))
+            for did in candidate_domains:
+                try:
+                    if await can_manage_domain_assets(db, user, int(did)):
+                        asset_domains.add(int(did))
+                except (AppError, HTTPException):
+                    continue
         return {
             "asset_domains": asset_domains,
             "env_projects": env_projects,
@@ -1372,6 +1380,8 @@ class ApprovalService:
                     detail={"kind": row.kind, "approval_id": int(row.id)},
                 )
                 await session.commit()
+                # D3-03：STALE 需要申请人采取行动（可重新提交），与退回修改同类必须通知
+                await self._notify_decided(row, user, "stale")
                 raise ConflictError("源资产版本或摘要已漂移，审批单已置为 STALE") from None
 
             project = await self._project_for_context(session, row)
@@ -1972,15 +1982,18 @@ class ApprovalService:
             "approved": ("approval.approved", "审批已通过", "success"),
             "rejected": ("approval.rejected", "审批被拒绝", "error"),
             "changes_requested": ("approval.changes_requested", "审批退回修改", "warning"),
+            # D3-03：STALE 与 CHANGES_REQUESTED 同类——需要申请人采取行动，必须通知
+            "stale": ("approval.stale", "审批单已失效，请重新提交", "warning"),
         }
         event_type, title, level = mapping[outcome]
+        actor_name = reviewer.username if reviewer is not None else "system"
         await self._emit(
             row,
             event_type,
             actor=reviewer,
             owner_user_id=owner,
             title=title,
-            message=f"{reviewer.username} 处理了审批单 #{int(row.id)}：{row.review_comment or title}",
+            message=f"{actor_name} 处理了审批单 #{int(row.id)}：{row.review_comment or title}",
             level=level,
             prefer_source_project=True,
         )

@@ -8,6 +8,10 @@ from typing import Any, Self
 
 from agent_eval.models.task import BatchTask
 
+#: 任务并发上限（与 ``schemas.task`` 的 ``concurrency: le=`` 共用同一常量，D1-05）。
+#: 运行态钳制与入参校验必须同口径，否则 Schema 合法的 50 在内联模式会被静默压到 20。
+MAX_TASK_CONCURRENCY = 200
+
 
 def _clamp_int(value: Any, *, default: int, lower: int, upper: int) -> int:
     try:
@@ -59,7 +63,9 @@ class TaskRuntimeConfig:
         if max_error_retries is None:
             max_error_retries = max_env_retries
         return cls(
-            concurrency=_clamp_int(concurrency, default=3, lower=1, upper=20),
+            concurrency=_clamp_int(
+                concurrency, default=3, lower=1, upper=MAX_TASK_CONCURRENCY
+            ),
             qps_limit=_clamp_float(qps_limit, default=5.0, lower=0.1, upper=100.0),
             retry_on_error=bool(retry_on_error),
             max_error_retries=_clamp_int(

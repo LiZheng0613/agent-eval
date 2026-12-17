@@ -34,7 +34,7 @@ from agent_eval.core.schedule_time import normalize_local
 from agent_eval.core.search import keyword_condition
 from agent_eval.core.security import get_current_user
 from agent_eval.db.base import now
-from agent_eval.db.session import get_db
+from agent_eval.db.session import get_db, open_bypass_session
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.user import SysRole, SysUser
 from agent_eval.models.workspace import (
@@ -50,6 +50,7 @@ from agent_eval.services.maintenance.retention import RetentionPolicy
 from agent_eval.services.workspaces.access import resolve_workspace_access
 from agent_eval.services.workspaces.onboarding import (
     active_system_admin_user_ids_subquery,
+    complete_pending_access_approvals,
     complete_pending_join_approvals,
     create_invite,
     invite_out,
@@ -797,6 +798,7 @@ async def add_member(
         project_id=project_id,
         user_id=int(payload.user_id),
         reviewer=user,
+        role_id=int(role.id),
     )
     await db.commit()
     if completed_approvals:
@@ -870,7 +872,17 @@ async def update_member(
         resource_id=member.user_id,
         detail={"before": old_role_code, "after": role.code},
     )
+    # D3-01：直改角色后收口该用户对本项目的在途 ACCESS 审批单
+    completed_approvals = await complete_pending_access_approvals(
+        db, project_id=project_id, user_id=int(member.user_id), reviewer=user, role_id=int(role.id)
+    )
     await db.commit()
+    if completed_approvals:
+        from agent_eval.services.asset_collaboration import (
+            notify_completed_asset_approvals,
+        )
+
+        await notify_completed_asset_approvals(completed_approvals, user)
     await read_cache.bump_epoch("u", member.user_id)
     await read_cache.bump_epoch("p", project_id)
     await read_cache.bump_epoch("overview", "global")
@@ -931,7 +943,17 @@ async def delete_member(
         resource="project_member",
         resource_id=member.user_id,
     )
+    # D3-01：移出项目后，其在途的入组 / 升级申请自动失效
+    completed_approvals = await complete_pending_access_approvals(
+        db, project_id=project_id, user_id=int(member.user_id), reviewer=user, removed=True
+    )
     await db.commit()
+    if completed_approvals:
+        from agent_eval.services.asset_collaboration import (
+            notify_completed_asset_approvals,
+        )
+
+        await notify_completed_asset_approvals(completed_approvals, user)
     await read_cache.bump_epoch("u", member.user_id)
     await read_cache.bump_epoch("p", project_id)
     await read_cache.bump_epoch("overview", "global")
@@ -1251,9 +1273,15 @@ async def domains_overview(
 
     Key 强制 ``u{user_id}`` + 用户/角色/总览三重 Epoch，**严禁**复用项目级
     ``p{project_id}`` 统计键；命中同样只替代只读聚合，权限过滤仍由 DB 实时计算。
+
+    D3-05：总览是跨项目聚合，访问列表已由 ``resolve_workspace_access`` 硬过滤到用户
+    有权项目，聚合必须在 bypass 会话中执行；若沿用请求会话，TestCase / BatchTask /
+    ExecutionRecord 会被 ORM 租户守卫塌缩为当前 ``X-Project-Id`` 项目，且按用户缓存
+    的结果会被首次绑定的项目污染。
     """
+    compute = _compute_domains_overview_bypass
     if user.is_pat or not settings.cache_enabled:
-        return await _compute_domains_overview(db, user)
+        return await compute(user)
     eu = await read_cache.get_epoch("u", user.id)
     er = await read_cache.get_epoch("roles", "global")
     eo = await read_cache.get_epoch("overview", "global")
@@ -1261,11 +1289,16 @@ async def domains_overview(
     cached = await read_cache.get_json(key, domain="overview")
     if isinstance(cached, dict):
         return cached
-    payload = await _compute_domains_overview(db, user)
+    payload = await compute(user)
     await read_cache.set_json(
         key, payload, ttl=settings.cache_stats_ttl_seconds
     )
     return payload
+
+
+async def _compute_domains_overview_bypass(user: CurrentUser) -> dict:
+    async with open_bypass_session() as db:
+        return await _compute_domains_overview(db, user)
 
 
 async def _compute_domains_overview(
@@ -1449,7 +1482,14 @@ async def upsert_domain_member_api(
     )
     role = await db.get(SysRole, member.role_id)
     after_code = role.code if role else None
+    completed_approvals = list(getattr(member, "_completed_approvals", []) or [])
     await db.commit()
+    if completed_approvals:
+        from agent_eval.services.asset_collaboration import (
+            notify_completed_asset_approvals,
+        )
+
+        await notify_completed_asset_approvals(completed_approvals, user)
     await read_cache.bump_epoch("u", payload.user_id)
     await read_cache.bump_epoch("d", domain_id)
     await read_cache.bump_epoch("overview", "global")
@@ -1470,6 +1510,7 @@ async def update_domain_member_api(
         raise NotFoundError("业务域成员不存在")
     await _assert_not_platform_admin_account(db, await db.get(SysUser, member.user_id), action="调整业务域角色")
     await upsert_domain_member(db, domain_id=domain_id, user_id=member.user_id, role_id=payload.role_id, actor=user, action="domain.member_role_changed")
+    completed_approvals = list(getattr(member, "_completed_approvals", []) or [])
     await sync_tokens_after_membership_change(db, member.user_id, reason="domain_member_role_changed")
     await db.execute(
         SysUser.__table__.update()
@@ -1477,6 +1518,12 @@ async def update_domain_member_api(
         .values(token_version=SysUser.token_version + 1)
     )
     await db.commit()
+    if completed_approvals:
+        from agent_eval.services.asset_collaboration import (
+            notify_completed_asset_approvals,
+        )
+
+        await notify_completed_asset_approvals(completed_approvals, user)
     await read_cache.bump_epoch("u", member.user_id)
     await read_cache.bump_epoch("d", domain_id)
     await read_cache.bump_epoch("overview", "global")
@@ -1606,12 +1653,26 @@ async def redeem_invite_api(
     ):
         raise AppError("邀请码兑换过于频繁，请稍后再试", code="INVITE_REDEEM_RATE_LIMITED", status_code=429)
     result = await redeem_invite_code(db, raw_code=payload.code, user_id=user.id, actor=user)
+    completed_ids = list(result.get("completed_approvals") or [])
     write_audit(
         db, project_id=result.get("project_id"), domain_id=result.get("domain_id"), user=user,
         action="invite.redeem_api", resource="project_member", resource_id=user.id,
         detail={"target_type": result["target_type"]},
     )
     await db.commit()
+    if completed_ids:
+        # D3-01：兑换即成为成员，同步完结的在途审批单补发通知
+        from agent_eval.services.asset_collaboration import (
+            notify_completed_asset_approvals,
+        )
+
+        async with open_bypass_session() as notify_db:
+            rows = (
+                await notify_db.execute(
+                    select(ApprovalRequest).where(ApprovalRequest.id.in_(completed_ids))
+                )
+            ).scalars().all()
+        await notify_completed_asset_approvals(list(rows), user)
     await read_cache.bump_epoch("u", user.id)
     if result.get("domain_id") is not None:
         await read_cache.bump_epoch("d", result["domain_id"])

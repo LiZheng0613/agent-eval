@@ -162,11 +162,8 @@ AUDITED_MUTATION_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
         "case_flow",
         "case_flow.write",
     ),
-    (
-        re.compile(r"^/case-flow/candidates/(\d+)/transfer-to-dev$"),
-        "case_candidate",
-        "candidate.transfer",
-    ),
+    # D6-01：候选转交 DEV 的旧 MCP 路径从未注册为 REST 路由，
+    # 候选转交统一走 POST /approvals（kind=CASE_TRANSFER），死正则已移除。
     (re.compile(r"^/candidates/(\d+)/promote$"), "case_candidate", "candidate.promote"),
     (re.compile(r"^/candidates/(\d+)/reject$"), "case_candidate", "candidate.reject"),
     (re.compile(r"^/candidates/(\d+)/?$"), "case_candidate", "candidate.write"),

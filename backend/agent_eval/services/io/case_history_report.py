@@ -100,8 +100,15 @@ def _distribution(rows: list[dict[str, Any]], key: str) -> str:
     return "、".join(f"{value}×{count}" for value, count in counter.most_common())
 
 
+def _is_scored(row: dict[str, Any]) -> bool:
+    """是否有可计入通过率分母的判定：pass_flag 非空且非 ABORTED（AUDIT-022 / D2-02）。"""
+    if row.get("pass_flag") in (None, "—"):
+        return False
+    return str(row.get("status_code") or "").upper() != "ABORTED"
+
+
 def _pass_rate(rows: list[dict[str, Any]]) -> float:
-    scored = [row for row in rows if row.get("pass_flag") not in (None, "—")]
+    scored = [row for row in rows if _is_scored(row)]
     if not scored:
         return 0.0
     passed = sum(1 for row in scored if row.get("pass_flag") == "是")
@@ -122,8 +129,8 @@ def summarize_case_history(
     （pass_flag 非空，执行中 / 无裁判的记录不计入）。
     """
     near = rows[-near_window:] if near_window > 0 else []
-    scored = [row for row in rows if row.get("pass_flag") not in (None, "—")]
-    near_scored = [row for row in near if row.get("pass_flag") not in (None, "—")]
+    scored = [row for row in rows if _is_scored(row)]
+    near_scored = [row for row in near if _is_scored(row)]
     scores = [float(row["total_score"]) for row in rows if row.get("total_score") is not None]
     latencies = [float(row["latency_ms"]) for row in rows if row.get("latency_ms") is not None]
     near_pass_rate = _pass_rate(near)

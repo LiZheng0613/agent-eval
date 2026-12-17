@@ -60,7 +60,7 @@ async def pull_cases(
     user: CurrentUser = Depends(get_current_user),
 ) -> PullResult:
     raise AppError(
-        "直接拉取已停用；请由 QA 发起 QA→DEV 流转单（POST /api/v1/case-flow/transfers），由开发审批后合入",
+        "直接拉取已停用；请由 QA 发起 QA→DEV 流转单（POST /api/v1/approvals，kind=CASE_TRANSFER），由开发审批后合入",
         code="DIRECT_PULL_DISABLED",
         status_code=400,
     )

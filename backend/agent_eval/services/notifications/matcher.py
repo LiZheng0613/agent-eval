@@ -34,7 +34,7 @@ from agent_eval.models.workspace import (
     Project,
     ProjectMember,
 )
-from agent_eval.services.notifications.catalog import NotificationEventDef
+from agent_eval.services.notifications.catalog import NotificationEventDef, get_event_def
 from agent_eval.services.notifications.conditions import evaluate_conditions
 
 logger = get_logger(__name__)
@@ -251,6 +251,10 @@ async def _has_project_permission(
     project: Project,
     permission: str,
 ) -> bool:
+    if not permission:
+        # D5-01：与 _has_domain_permission 同口径——空权限表示「项目 / 域成员即可」，
+        # 候选人阶段（_default_candidate_ids）正是按此展开的，验权阶段不得只剩管理员。
+        return True
     if await _has_platform_permission(db, user_id, permission):
         return True
     direct = await db.scalar(
@@ -303,6 +307,36 @@ async def _has_project_permission(
         .limit(1)
     )
     return derived is not None
+
+
+def effective_event_def(event: NotificationEvent) -> NotificationEventDef | None:
+    """投递阶段复核权限时使用的「生效定义」。
+
+    D5-01：``approval.withdrawn`` 在发射时按审批 kind 继承对应提交通知的投递作用域 /
+    权限（P2-05），但该覆盖只存在于发射器局部变量，``notification_event`` 亦无作用域列。
+    WS / 外部渠道投递阶段若直接按目录定义复核，会把合法接收人判死（DEAD）。这里依据
+    事件 payload 中的 ``kind`` 用同一规则重推导，保证匹配与投递两阶段口径一致。
+    """
+    defn = get_event_def(event.event_type)
+    if defn is None or event.event_type != "approval.withdrawn":
+        return defn
+    payload = event.payload_json if isinstance(event.payload_json, dict) else {}
+    kind = str((payload or {}).get("kind") or "")
+    if not kind:
+        return defn
+    from dataclasses import replace
+
+    from agent_eval.services.approvals.service import _SUBMITTED_EVENT_BY_KIND
+
+    submitted_event = _SUBMITTED_EVENT_BY_KIND.get(kind)
+    submitted_def = get_event_def(submitted_event) if submitted_event else None
+    if submitted_def is None:
+        return defn
+    return replace(
+        defn,
+        scope=submitted_def.scope,
+        required_permission=submitted_def.required_permission,
+    )
 
 
 async def user_has_permission(

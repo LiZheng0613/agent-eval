@@ -351,6 +351,16 @@ _register(
     suggested_tools=("manage_approvals",),
 )
 _register(
+    "approval.stale",
+    CATEGORY_APPROVAL,
+    "审批单已失效",
+    "你提交的审批申请因源资产或目标状态变化已失效，请重新提交",
+    "",
+    scope="USER",
+    default_level="warning",
+    suggested_tools=("manage_approvals",),
+)
+_register(
     "approval.withdrawn",
     CATEGORY_APPROVAL,
     "审批申请已撤回",

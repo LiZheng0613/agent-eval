@@ -273,15 +273,18 @@ def coerce_judgement(
     return passed, total, dimensions, tags, reason, notes
 
 
-# 裁决输出的最低契约：评分相关字段至少出现一个即可（缺维度分时按总分折算）
-JUDGE_SCORE_KEYS = ("total_score", "dimension_scores", "pass")
+# 裁决输出的最低契约：必须带可审计的数值评分（total_score / dimension_scores 至少一个）。
+# D4-05：仅含 pass 的回复虽是「结论」，但没有分数证据——coerce_judgement 会把缺失的
+# data_accuracy 当 0 分并打上「数值错误/数据幻觉」红线标签，与 pass=true 自相矛盾；
+# 因此把仅 pass 视为格式不合格，交由 chat_json 的纠错重试要求模型补齐分数。
+JUDGE_SCORE_KEYS = ("total_score", "dimension_scores")
 
 
 def _validate_judge_payload(data: dict[str, Any]) -> str | None:
-    """校验裁判输出契约：出现任一评分相关字段即可，否则返回失败原因。"""
+    """校验裁判输出契约：出现任一评分字段即可，否则返回失败原因。"""
     if not any(key in data for key in JUDGE_SCORE_KEYS):
         return (
-            "缺少评分字段（total_score / dimension_scores / pass 至少出现一个）: "
+            "缺少评分字段（total_score / dimension_scores 至少出现一个，仅 pass 不足以构成可审计的裁决）: "
             f"{str(data)[:200]}"
         )
     return None

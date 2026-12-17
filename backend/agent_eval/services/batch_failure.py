@@ -38,6 +38,7 @@ from agent_eval.schemas.batch_failure import (
     BatchFailureTask,
     BatchFailureTrendPoint,
 )
+from agent_eval.services.engine.state_machine import EXECUTION_FINISHED_STATUSES
 
 FAILURE_STATUSES = (
     ExecutionStatus.FAIL.value,
@@ -45,11 +46,9 @@ FAILURE_STATUSES = (
     ExecutionStatus.MAX_TURNS_EXCEEDED.value,
     ExecutionStatus.REPETITION_ABORT.value,
 )
-TERMINAL_STATUSES = (
-    *FAILURE_STATUSES,
-    ExecutionStatus.PASS.value,
-    ExecutionStatus.ABORTED.value,
-)
+# D4-02：失败率分母与 /stats/overview、/executions/pass-rate 同口径——仅已判定终态
+# （EXECUTION_FINISHED_STATUSES，不含人工 / 系统终止的 ABORTED）。
+TERMINAL_STATUSES = tuple(EXECUTION_FINISHED_STATUSES)
 OPEN_STAGES = ("UNASSIGNED", "IN_PROGRESS", "PENDING_VERIFY")
 
 _RANGE_CONFIG: dict[str, tuple[timedelta, str, int]] = {

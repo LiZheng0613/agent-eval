@@ -541,10 +541,15 @@ async def validate_custom_fields(
     project_id: int | None = None,
     field_defs: list[CaseFieldDefinition] | None = None,
     incoming_keys: set[str] | None = None,
+    drop_unknown: bool = False,
+    validate_values: bool = True,
 ) -> dict[str, Any]:
     """校验并归一化 ``TestCase.custom_fields``。
 
-    - 未知 key（含历史已软删除之外的 key）返回 422；
+    - 未知 key（含历史已软删除之外的 key）返回 422；``drop_unknown=True`` 时改为静默丢弃
+      （D2-04：回滚 / 跨项目合流把快照写回目标项目时，目标字段目录可能不认识源项目的键）；
+    - ``validate_values=False`` 时只做键归一，已定义键的值原样保留（跨项目合流：不同项目对
+      同一键的选项 / 类型可能不同，不得因此阻塞审批）；
     - 已软删除字段保留历史值，但不再参与必填与类型校验；
     - 按 ``applies_to`` 决定字段是否适用于当前用例类型；
     - ``incoming_keys`` 限定“本次请求显式写入”的 key：只有这些 key 必须
@@ -567,6 +572,10 @@ async def validate_custom_fields(
         field.key: field for field in fields if field.deleted_at is None
     }
     deleted_keys = {field.key for field in fields if field.deleted_at is not None}
+    if drop_unknown:
+        values = {
+            key: value for key, value in values.items() if key in active_by_key or key in deleted_keys
+        }
     unknown = [
         key for key in values if key not in active_by_key and key not in deleted_keys
     ]
@@ -591,7 +600,7 @@ async def validate_custom_fields(
             cleaned[key] = value
             continue
         # 未在本次请求中修改的历史值原样保留，避免字段目录变更制造 422。
-        cleaned[key] = _validate_value(field, value) if is_incoming else value
+        cleaned[key] = _validate_value(field, value) if (is_incoming and validate_values) else value
     if enforce_required and case_type:
         missing = [
             field.label

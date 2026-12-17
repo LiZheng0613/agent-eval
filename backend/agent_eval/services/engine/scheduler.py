@@ -81,12 +81,53 @@ RETRYABLE_STATUSES = set(EXECUTION_RETRYABLE_STATUSES)
 UNFINISHED_STATUSES = set(EXECUTION_UNFINISHED_STATUSES)
 
 
+async def _terminal_event_uid(task: Any, status: str) -> str:
+    """AUDIT-027 去重键 + D5-04 运行实例维度。
+
+    同一任务的同一终态无论由 API abort 还是 N 个 Worker 的 ``finalize_task`` 补算触发
+    多少次，都只产生 1 条事件（uid 固定）。但「失败重跑 / 续做」会把同一 ``batch_task``
+    行重新置为 RUNNING 并再次以相同终态收口——这是新的一次运行，必须有新的通知：
+    若上一次同终态事件之后又出现了新的执行记录（started_at 晚于该事件），即视为新运行，
+    以本次收口时刻作为运行实例维度生成新的 uid。
+    """
+    canonical = f"task-terminal:{int(task.id)}:{status}"
+    try:
+        from agent_eval.models.notification import NotificationEvent
+
+        async with open_bypass_session() as db:
+            last_created = await db.scalar(
+                select(func.max(NotificationEvent.created_at)).where(
+                    NotificationEvent.resource_type == "batch_task",
+                    NotificationEvent.resource_id == str(int(task.id)),
+                    NotificationEvent.event_type == f"task.{status.lower()}",
+                )
+            )
+            if last_created is None:
+                return canonical
+            new_run = await db.scalar(
+                select(ExecutionRecord.id)
+                .where(
+                    ExecutionRecord.task_id == int(task.id),
+                    ExecutionRecord.started_at > last_created,
+                )
+                .limit(1)
+            )
+        if new_run is None:
+            return canonical
+        finished_at = getattr(task, "finished_at", None) or now()
+        return f"{canonical}:{int(finished_at.timestamp())}"
+    except Exception:
+        return canonical
+
+
 async def emit_task_terminal_notification(task, metrics=None) -> None:
     """ARCH-007：任务终态埋点（异常保护，绝不阻断调度器收口）。
 
     AUDIT-027：``event_uid`` 固定为 ``task-terminal:{task_id}:{status}``，依赖
     ``notification_event.event_uid`` 唯一键幂等去重——同一任务的同一终态无论由
     API abort 还是 N 个 Worker 的 ``finalize_task`` 补算触发多少次，都只产生 1 条事件。
+    D5-04：失败重跑 / 续做后的第二次同终态收口属于新运行，uid 追加运行实例维度，
+    不再被上一次运行的去重键吞掉；``quality.pass_rate_drop`` 同样按该 uid 去重。
     """
     try:
         status = str(getattr(task, "status", "")).upper()
@@ -97,6 +138,7 @@ async def emit_task_terminal_notification(task, metrics=None) -> None:
         }.get(status)
         if event_type is None:
             return
+        event_uid = await _terminal_event_uid(task, status)
         total = int(getattr(task, "total_cases", 0) or 0)
         pass_count = int(getattr(task, "pass_count", 0) or 0)
         fail_count = int(getattr(task, "fail_count", 0) or 0)
@@ -139,11 +181,13 @@ async def emit_task_terminal_notification(task, metrics=None) -> None:
             message=message,
             level=level,
             payload=payload,
-            event_uid=f"task-terminal:{int(task.id)}:{status}",
+            event_uid=event_uid,
         )
         if status == "COMPLETED" and total > 0:
             # AUDIT-057：发射端不再硬编码 95% 门槛；是否投递完全由订阅行的
             # pass_rate_below / min_fail_count 等条件决定（未订阅者不会收到）。
+            # D5-04：与终态事件共用运行实例维度去重。
+            run_suffix = event_uid.removeprefix(f"task-terminal:{int(task.id)}:")
             await emit_notification_event(
                 "quality.pass_rate_drop",
                 project_id=getattr(task, "project_id", None),
@@ -154,6 +198,7 @@ async def emit_task_terminal_notification(task, metrics=None) -> None:
                 message=message,
                 level="warning",
                 payload=payload,
+                event_uid=f"task-quality:{int(task.id)}:{run_suffix}",
             )
     except Exception:
         logger.exception("任务终态通知埋点失败（已忽略）")
@@ -2287,7 +2332,10 @@ class BatchScheduler:
                 status = await self._round_status(run_id)
                 if status != TaskStatus.PENDING.value:
                     return
-                if self.is_running(run_id) or await self.start(run_id):
+                # D1-02：生产模式（INLINE_WORKER_ENABLED=false）必须交给 Worker 池，与
+                # continue_failed_round / resume_round_chains 的 PENDING 分支同口径；直接
+                # self.start 会在 cron 进程内联跑完整轮，绕过租约 / 槽位 / 硬超时。
+                if self.is_running(run_id) or await self._start_or_enqueue(run_id):
                     logger.info("连续轮次已启动 task=%s", run_id)
                     return
                 logger.warning(
@@ -3256,7 +3304,9 @@ class BatchScheduler:
                     .where(ExecutionRecord.id.in_(task_bound_ids))
                     .values(
                         status=ExecutionStatus.ABORTED,
-                        pass_flag=False,
+                        # AUDIT-022 / D2-02：任务结束导致的自动收口不是被测 Agent 失败，
+                        # pass_flag 置 NULL，与 _mark_aborted / 调试终止口径一致，天然排除出通过率分母。
+                        pass_flag=None,
                         error_message="任务已结束，执行记录自动收口",
                         finished_at=now(),
                     )

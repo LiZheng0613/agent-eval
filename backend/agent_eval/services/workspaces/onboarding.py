@@ -512,39 +512,125 @@ async def complete_pending_join_approvals(
     project_id: int,
     user_id: int,
     reviewer: CurrentUser,
+    role_id: int | None = None,
 ) -> list[ApprovalRequest]:
     """AUDIT-060：管理员直加成员时，同事务完结该用户对该项目的在途 JOIN_PROJECT 审批单。"""
+    return await complete_pending_access_approvals(
+        db, project_id=project_id, user_id=user_id, reviewer=reviewer, role_id=role_id
+    )
+
+
+async def complete_pending_access_approvals(
+    db: AsyncSession,
+    *,
+    project_id: int | None = None,
+    domain_id: int | None = None,
+    user_id: int,
+    reviewer: CurrentUser | None = None,
+    actor_username: str | None = None,
+    role_id: int | None = None,
+    removed: bool = False,
+) -> list[ApprovalRequest]:
+    """D3-01：直改成员关系时，同事务收口该用户对同一目标的在途 ACCESS 审批单。
+
+    直改路径（邀请码兑换 / 域成员增改 / 项目角色变更 / 移除成员）与 ``add_member`` 一样
+    必须完结在途票据，否则审批通过时会因「用户已是成员 / 已不在项目」反复 409，
+    票据却永远停留在 PENDING 并计入 ``incoming_total``。
+
+    * ``JOIN_*``：已成为成员 → ``APPROVED``；被移除 → ``STALE``；
+    * ``UPGRADE_*``：直改后的角色已覆盖申请角色 → ``APPROVED``，否则 → ``STALE``
+      （申请人如仍需升级可重新提交）。
+    """
+    from agent_eval.core.project_scope import _role_permissions
+
+    conditions = [
+        ApprovalRequest.status == ApprovalStatus.PENDING.value,
+        ApprovalRequest.requested_by_id == int(user_id),
+        ApprovalRequest.kind.in_(
+            [
+                ApprovalKind.JOIN_PROJECT.value,
+                ApprovalKind.UPGRADE_PROJECT_ROLE.value,
+                ApprovalKind.JOIN_DOMAIN.value,
+                ApprovalKind.UPGRADE_DOMAIN_ROLE.value,
+            ]
+        ),
+    ]
+    if project_id is not None:
+        conditions.append(ApprovalRequest.target_project_id == int(project_id))
+    if domain_id is not None:
+        conditions.append(ApprovalRequest.target_domain_id == int(domain_id))
+    if project_id is None and domain_id is None:
+        return []
     rows = (
         await db.execute(
             select(ApprovalRequest)
-            .where(
-                ApprovalRequest.kind == ApprovalKind.JOIN_PROJECT.value,
-                ApprovalRequest.status == ApprovalStatus.PENDING.value,
-                ApprovalRequest.target_project_id == int(project_id),
-                ApprovalRequest.requested_by_id == int(user_id),
-            )
+            .where(*conditions)
             .order_by(ApprovalRequest.id)
             .with_for_update()
         )
     ).scalars().all()
+    new_perms: frozenset[str] | None = None
+    if role_id is not None:
+        role = await db.get(SysRole, int(role_id))
+        if role is not None and role.status == "ACTIVE":
+            new_perms = await _role_permissions(db, int(role.id), str(role.code))
+    reviewer_name = reviewer.username if reviewer is not None else (actor_username or "system")
+    reviewer_id = reviewer.id if reviewer is not None else None
     for row in rows:
-        row.status = ApprovalStatus.APPROVED.value
-        row.reviewer_id = reviewer.id
-        row.reviewer_name = reviewer.username
-        row.review_comment = "管理员已直接添加成员，审批单自动完结"
+        detail = row.detail_json if isinstance(row.detail_json, dict) else {}
+        requested_role_id = detail.get("requested_role_id")
+        is_join = str(row.kind) in {
+            ApprovalKind.JOIN_PROJECT.value,
+            ApprovalKind.JOIN_DOMAIN.value,
+        }
+        if removed:
+            final_status = ApprovalStatus.STALE.value
+            comment = "成员已被管理员直接移除，在途入组 / 升级申请自动失效"
+        elif is_join:
+            final_status = ApprovalStatus.APPROVED.value
+            comment = "管理员已直接添加成员，审批单自动完结"
+        else:
+            covered = False
+            if new_perms is not None and requested_role_id is not None:
+                requested = await db.get(SysRole, int(requested_role_id))
+                if requested is not None:
+                    requested_perms = await _role_permissions(
+                        db, int(requested.id), str(requested.code)
+                    )
+                    covered = requested_perms <= new_perms
+            if covered:
+                final_status = ApprovalStatus.APPROVED.value
+                comment = "管理员已直接将成员角色调整为不低于申请角色，审批单自动完结"
+            else:
+                final_status = ApprovalStatus.STALE.value
+                comment = (
+                    "成员角色已由管理员直接调整，升级申请不再适用；如仍需升级请重新提交"
+                )
+        row.status = final_status
+        row.reviewer_id = reviewer_id
+        row.reviewer_name = reviewer_name
+        row.review_comment = comment
         row.reviewed_at = now()
         row.last_error = None
         write_audit(
             db,
-            project_id=int(project_id),
+            project_id=row.target_project_id or row.source_project_id,
+            domain_id=row.target_domain_id or row.source_domain_id,
             user=reviewer,
-            action="approval.approved",
+            actor_id=None if reviewer is not None else int(user_id),
+            actor_username=None if reviewer is not None else actor_username,
+            action=(
+                "approval.approved"
+                if final_status == ApprovalStatus.APPROVED.value
+                else "approval.stale"
+            ),
             resource="approval_request",
             resource_id=int(row.id),
             detail={
                 "kind": row.kind,
                 "approval_id": int(row.id),
                 "auto_completed_by_direct_action": True,
+                "reason": comment,
             },
         )
     return list(rows)
@@ -675,6 +761,18 @@ async def redeem_invite_code(
         db.add(ProjectMember(project_id=project.id, user_id=user_id, role_id=role.id))
         result: dict[str, Any] = {"target_type": "PROJECT", "project_id": project.id, "role_code": role.code}
         audit_project_id, audit_domain_id = project.id, project.domain_id
+        # D3-01：兑换即成为成员，同事务完结该用户对该项目的在途 ACCESS 审批单
+        result["completed_approvals"] = [
+            int(row.id)
+            for row in await complete_pending_access_approvals(
+                db,
+                project_id=project.id,
+                user_id=user_id,
+                reviewer=actor,
+                actor_username=actor_username,
+                role_id=role.id,
+            )
+        ]
     else:
         domain = await _active_domain(db, int(invite.domain_id))
         role = await _active_role(db, invite.role_id, scope="DOMAIN")
@@ -691,6 +789,18 @@ async def redeem_invite_code(
         db.add(DomainMember(domain_id=domain.id, user_id=user_id, role_id=role.id))
         result = {"target_type": "DOMAIN", "domain_id": domain.id, "role_code": role.code}
         audit_project_id, audit_domain_id = None, domain.id
+        # D3-01：兑换即成为域成员，同事务完结该用户对该业务域的在途 ACCESS 审批单
+        result["completed_approvals"] = [
+            int(row.id)
+            for row in await complete_pending_access_approvals(
+                db,
+                domain_id=domain.id,
+                user_id=user_id,
+                reviewer=actor,
+                actor_username=actor_username,
+                role_id=role.id,
+            )
+        ]
     invite.used_count += 1
     write_audit(
         db,
@@ -860,6 +970,10 @@ async def upsert_domain_member(
         resource_id=user_id,
         detail={"domain_code": domain.code, "before_role": before_role, "after_role": role.code},
     )
+    # D3-01：直改域成员 / 角色后收口在途 ACCESS 审批单；调用方提交后负责通知。
+    member._completed_approvals = await complete_pending_access_approvals(  # type: ignore[attr-defined]
+        db, domain_id=domain.id, user_id=user_id, reviewer=actor, role_id=role.id
+    )
     await db.flush()
     return member
 
@@ -908,7 +1022,14 @@ async def remove_domain_member(
         resource="domain_member",
         resource_id=user_id,
     )
+    # D3-01：移出业务域后，其在途的入组 / 升级申请自动失效
+    closed_approvals = await complete_pending_access_approvals(
+        db, domain_id=domain_id, user_id=user_id, reviewer=actor, removed=True
+    )
     await db.commit()
+    from agent_eval.services.asset_collaboration import notify_completed_asset_approvals
+
+    await notify_completed_asset_approvals(closed_approvals, actor)
     await read_cache.bump_epoch("u", user_id)
     await read_cache.bump_epoch("d", domain_id)
     await read_cache.bump_epoch("overview", "global")

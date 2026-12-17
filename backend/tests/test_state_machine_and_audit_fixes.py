@@ -1055,8 +1055,12 @@ async def test_closed_loop_api_invariants() -> None:
                 )
                 assert content_edit.status_code == 200
                 assert content_edit.json()["review_status"] == "PENDING"
+                # D2-05：内容变更自动退回评审时同步清空冻结数据集版本（与合流失效路径同口径）
+                assert content_edit.json()["dataset_version"] is None
+                version_before_rollback = content_edit.json()["dataset_version"]
 
-                # 回滚到版本 1：内容恢复，但 review_status 不应被回滚篡改回旧态，dataset_version 保持不变
+                # 回滚到版本 1：内容恢复，但 review_status / dataset_version 等治理字段
+                # 不应被回滚篡改回旧态（dataset_version 以回滚前的值为准）。
                 rb_resp = await http.post(
                     f"/cases/{case_id}/rollback",
                     json={"version": 1},
@@ -1065,7 +1069,7 @@ async def test_closed_loop_api_invariants() -> None:
                 assert rb_resp.status_code == 200
                 assert rb_resp.json()["query"] == "查本月账单金额"
                 assert rb_resp.json()["review_status"] == "PENDING"
-                assert rb_resp.json()["dataset_version"] == "v-closed-loop"
+                assert rb_resp.json()["dataset_version"] == version_before_rollback
 
                 # 4. 候选晋升后禁止再修改或拒绝
                 cand_resp = await http.post(

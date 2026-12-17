@@ -44,6 +44,7 @@ from agent_eval.models.enums import (
     ExecutionSource,
     ExecutionStatus,
     TaskStatus,
+    TerminationStatus,
 )
 from agent_eval.models.environment import Environment
 from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
@@ -53,6 +54,7 @@ from agent_eval.models.task_retry import CaseRetryRequest
 from agent_eval.models.test_case import TestCase
 from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.services.capability.placeholders import redact_secrets
+from agent_eval.services.case_workbench.exec_stats import refresh_case_execution_stat
 from agent_eval.services.engine.error_policy import (
     ERROR_KIND_ENV,
     RETRYABLE_ERROR_KINDS,
@@ -159,8 +161,10 @@ def _allowed_statuses(
             # API 入口不传此开关，保持「运行中任务不可续做」的既有语义。
             allowed.add(TaskStatus.RUNNING.value)
         return allowed
-    # PENDING：普通启动；RUNNING：连续轮次/恢复重入（幂等）。
-    return {TaskStatus.PENDING.value, TaskStatus.RUNNING.value}
+    # D1-04：普通启动只接受 PENDING（与内联 scheduler.start 同口径）。RUNNING 任务的
+    # 「幂等重入」会把在途 QUEUED / RUNNING 行全部终止且不重排 QUEUED 用例，不再允许；
+    # 恢复重入必须显式走 resume / retry_failed / allow_running 语义。
+    return {TaskStatus.PENDING.value}
 
 
 async def _enqueue_locked(
@@ -1652,17 +1656,57 @@ async def _mark_execution_error(
             )
             .values(
                 status=ExecutionStatus.ERROR.value,
+                # D4-03：与执行器 _mark_error / 调试超时路径同口径——ERROR 终态是
+                # 被测失败判定，pass_flag=False 且 termination_status=ERROR，
+                # 否则工作台 / 趋势 / 失败摘要按 pass_flag 过滤时该执行会「消失」。
+                # 例外：kind="ABORTED"（Worker 进程退出 / 外部取消）是基础设施中断而非
+                # 被测 Agent 失败，按 AUDIT-022 口径保持 pass_flag=NULL，不计入失败统计。
+                pass_flag=None if kind == "ABORTED" else False,
+                termination_status=(
+                    None if kind == "ABORTED" else TerminationStatus.ERROR.value
+                ),
                 error_kind=kind,
                 error_message=str(safe_message)[:2000],
                 finished_at=now(),
             )
+            .returning(
+                ExecutionRecord.project_id,
+                ExecutionRecord.case_id,
+                ExecutionRecord.environment_id,
+                ExecutionRecord.source,
+            )
         )
+        closed = result.first()
         await db.commit()
-        if not result.rowcount:
+        if closed is not None:
+            await _refresh_stat_after_queue_error(db, closed)
+        else:
             logger.warning(
                 "STALE_RESULT_DISCARDED exec=%s reason=mark_error_after_fence_loss", execution_id
             )
-        return bool(result.rowcount)
+        return closed is not None
+
+
+async def _refresh_stat_after_queue_error(db: Any, closed: Any) -> None:
+    """D4-03：队列侧收口 ERROR 后同步重算用例执行态读模型（沙盒试跑除外，失败不阻断）。"""
+    project_id, case_id, environment_id, source = closed
+    if project_id is None or case_id is None:
+        return
+    if str(source or "") == ExecutionSource.SANDBOX.value:
+        return
+    try:
+        async with db.begin_nested():
+            await refresh_case_execution_stat(
+                db,
+                project_id=int(project_id),
+                case_id=int(case_id),
+                environment_id=int(environment_id) if environment_id is not None else None,
+            )
+        await db.commit()
+    except Exception:  # 读模型刷新失败不得影响已提交的执行终态
+        logger.warning(
+            "队列侧 ERROR 收口后刷新用例执行态失败 case=%s", case_id, exc_info=True
+        )
 
 
 async def _mark_hard_timeout(
@@ -1692,6 +1736,8 @@ async def _mark_missing_case(claim: ClaimedCase, worker_id: str) -> None:
             .where(ExecutionRecord.id == claim.id, _fence_filter(claim, worker_id))
             .values(
                 status=ExecutionStatus.ERROR.value,
+                pass_flag=False,
+                termination_status=TerminationStatus.ERROR.value,
                 error_kind="BUSINESS",
                 error_message="用例不存在或已删除",
                 finished_at=now(),
@@ -2171,6 +2217,19 @@ async def _publish_task_status(db: AsyncSession, task: BatchTask) -> None:
         await scheduler._publish_status(task)
 
 
+async def _pending_retry_request_exists(db: AsyncSession, task_id: int) -> bool:
+    """D1-03：任务下是否仍有 QUEUED / RUNNING 的单用例重试请求（尚未提升或执行中）。"""
+    found = await db.scalar(
+        select(CaseRetryRequest.id)
+        .where(
+            CaseRetryRequest.task_id == task_id,
+            CaseRetryRequest.status.in_(["QUEUED", "RUNNING"]),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def _reopen_if_active_rows(task_id: int) -> bool:
     """COMPLETED 任务若仍有活跃重试行（QUEUED/RUNNING/PENDING），收敛回 RUNNING。
 
@@ -2234,6 +2293,22 @@ async def finalize_task(task_id: int) -> str | None:
         if task is None or not task_is_run(task):
             return None
         if str(task.status) != TaskStatus.RUNNING.value:
+            if (
+                str(task.status) == TaskStatus.COMPLETED.value
+                and state not in {ControlState.ABORTING.value, ControlState.ABORTED.value}
+                and str(task.control_state) != ControlState.ABORTING.value
+                and await _pending_retry_request_exists(db, task_id)
+            ):
+                # D1-03 兜底：任务已收口但仍残留排队重试请求（历史窗口 / 进程异常），
+                # 收敛回 RUNNING 等待 Worker 提升，避免请求永久滞留且重新提交被唯一索引拒绝。
+                task.status = TaskStatus.RUNNING.value
+                task.control_state = ControlState.RUNNING.value
+                task.finished_at = None
+                task.error_message = None
+                await db.commit()
+                await control_store.set_state(task_id, ControlState.RUNNING.value)
+                logger.warning("任务收口后仍有排队重试请求，已收敛回 RUNNING task=%s", task_id)
+                return TaskStatus.RUNNING.value
             if str(task.status) == TaskStatus.ABORTED.value:
                 # P1-01：终止时快照的指标可能早于最后一条在途执行的收口；
                 # 活跃执行归零后补算一次最终汇总，保证任务汇总与执行明细一致。
@@ -2303,6 +2378,12 @@ async def finalize_task(task_id: int) -> str | None:
             if aborted:
                 await abort_retry_requests(task_id)
             return None
+        if not aborted and await _pending_retry_request_exists(db, task_id):
+            # D1-03：仍有 QUEUED / RUNNING 的单用例重试请求（Worker 饱和时 promote 会被
+            # 推迟），此时收口 COMPLETED 会让 promote_retry_requests（仅接受 RUNNING 任务）
+            # 永远无法提升它，且 ux_case_retry_active 会拒绝任何重新提交。保持 RUNNING 等待。
+            await db.commit()
+            return None
 
         unfinished_cases = 0
         if aborted:
@@ -2360,7 +2441,9 @@ async def finalize_task(task_id: int) -> str | None:
         except Exception:
             logger.exception("连续轮次派生失败 task=%s", task_id)
             next_id = None
-        if next_id is not None:
+        if next_id is not None and await scheduler._round_status(next_id) == TaskStatus.PENDING.value:
+            # D1-04：仅在子轮仍为 PENDING（刚派生或等待自愈）时启动；对已 RUNNING 的子轮
+            # 再次 request_task_start 会终止其在途 / 排队执行且不重排 QUEUED 用例。
             await request_task_start(next_id)
     return task.status
 
@@ -2441,6 +2524,9 @@ async def reclaim_orphans(
                     .where(ExecutionRecord.id == execution_id)
                     .values(
                         status=ExecutionStatus.ERROR.value,
+                        # D4-03：与 _mark_execution_error 同口径
+                        pass_flag=False,
+                        termination_status=TerminationStatus.ERROR.value,
                         error_kind="WORKER_LOST",
                         error_message=(
                             f"Worker 租约过期且已回收 {count} 次，判定 Worker 丢失"

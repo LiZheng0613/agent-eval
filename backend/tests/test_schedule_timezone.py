@@ -28,21 +28,29 @@ def test_same_instant_with_different_offsets_normalizes_identically() -> None:
 
 def test_compute_next_run_respects_timezone() -> None:
     base_local = datetime(2026, 12, 4, 12, 0, 0)  # 服务器本地 12:00
-    shanghai = compute_next_run(
-        schedule_type="DAILY", schedule_time="09:00", base=base_local, timezone="Asia/Shanghai"
-    )
-    tokyo = compute_next_run(
-        schedule_type="DAILY", schedule_time="09:00", base=base_local, timezone="Asia/Tokyo"
-    )
-    utc = compute_next_run(
-        schedule_type="DAILY", schedule_time="09:00", base=base_local, timezone="UTC"
-    )
-    # 同一墙钟 09:00 在不同时区对应不同瞬间；东京比上海早 1 小时，UTC 比上海晚 8 小时
-    assert shanghai - tokyo == timedelta(hours=1)
-    assert utc - shanghai == timedelta(hours=8)
-    # 结果为服务器本地 naive datetime
-    for value in (shanghai, tokyo, utc):
+    server_tz = base_local.astimezone().tzinfo
+    base_instant = base_local.replace(tzinfo=server_tz)
+    results = {
+        name: compute_next_run(
+            schedule_type="DAILY", schedule_time="09:00", base=base_local, timezone=name
+        )
+        for name in ("Asia/Shanghai", "Asia/Tokyo", "UTC")
+    }
+    # D1-01：期望值按真实瞬时独立推导——目标时区当天 09:00 若不晚于 base 则顺延次日。
+    # （旧断言 utc - shanghai == 8h 把「UTC 09:00 尚在未来却顺延到次日」固化成了预期。）
+    for name, value in results.items():
+        expected = datetime(2026, 12, 4, 9, 0, tzinfo=ZoneInfo(name))
+        if expected <= base_instant:
+            expected += timedelta(days=1)
+        assert value == expected.astimezone(server_tz).replace(tzinfo=None), name
         assert value.tzinfo is None
+    # 同一墙钟 09:00 在不同时区对应不同瞬间：东京比上海早 1 小时
+    assert (
+        results["Asia/Shanghai"].replace(tzinfo=server_tz)
+        - results["Asia/Tokyo"].replace(tzinfo=server_tz)
+        == timedelta(hours=1)
+    )
+    assert len(set(results.values())) == 3
 
 
 def test_compute_next_run_without_timezone_uses_server_local() -> None:

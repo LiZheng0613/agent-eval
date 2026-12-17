@@ -16,6 +16,7 @@ from agent_eval.core.schedule_time import (
 from agent_eval.models.enums import ExecutionIssueType, TaskScheduleType
 from agent_eval.schemas.case import CaseExecutionItem
 from agent_eval.schemas.common import ORMModel
+from agent_eval.services.engine.runtime_config import MAX_TASK_CONCURRENCY
 
 
 def _normalize_timezone(value: str | None) -> str | None:
@@ -34,7 +35,7 @@ class TaskCreate(BaseModel):
     # SELECTED：按 case_ids 执行；ALL_ACTIVE：忽略 case_ids，跨分页执行用例库全部启用用例
     case_scope: Literal["SELECTED", "ALL_ACTIVE"] = "SELECTED"
     case_ids: list[int] = Field(default_factory=list)
-    concurrency: int = Field(default=3, ge=1, le=200)
+    concurrency: int = Field(default=3, ge=1, le=MAX_TASK_CONCURRENCY)
     qps_limit: float = Field(default=5.0, gt=0, le=100)
     retry_on_env_error: bool = True
     max_env_retries: int = Field(default=2, ge=0, le=10)
@@ -123,7 +124,7 @@ class TaskScheduleUpdate(BaseModel):
 class TaskRuntimeUpdate(BaseModel):
     """运行中任务的动态配置：下一轮/下一次尝试立即生效。"""
 
-    concurrency: int | None = Field(default=None, ge=1, le=200)
+    concurrency: int | None = Field(default=None, ge=1, le=MAX_TASK_CONCURRENCY)
     qps_limit: float | None = Field(default=None, gt=0, le=100)
     retry_on_error: bool | None = None
     max_error_retries: int | None = Field(default=None, ge=0, le=10)

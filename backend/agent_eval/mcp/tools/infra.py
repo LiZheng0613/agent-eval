@@ -17,6 +17,7 @@ from agent_eval.mcp.tools import (
     project_scope,
     require,
     unmask_confirmation,
+    unmask_required,
 )
 
 _MANAGE = ToolAnnotations(
@@ -106,7 +107,7 @@ async def manage_environment(
     page_size: int = 20,
     confirm_token: str | None = None,
 ) -> McpToolResult:
-    if mask_secrets is False:
+    if unmask_required(mask_secrets, action):
         # MCP-08：关闭脱敏必须两阶段确认（门禁放在实现函数内，任何调用路径都无法绕过）
         pending = await unmask_confirmation(
             tool_name="manage_environment",
@@ -281,7 +282,7 @@ async def environment_variables_and_debug(
     mask_secrets: bool = True,
     confirm_token: str | None = None,
 ) -> McpToolResult:
-    if mask_secrets is False:
+    if unmask_required(mask_secrets, action):
         # MCP-08：关闭脱敏必须两阶段确认
         pending = await unmask_confirmation(
             tool_name="manage_environment_variables_and_debug",
@@ -362,7 +363,7 @@ async def manage_model(
     page_size: int = 20,
     confirm_token: str | None = None,
 ) -> McpToolResult:
-    if mask_secrets is False:
+    if unmask_required(mask_secrets, action):
         # MCP-08：关闭 API Key 脱敏必须两阶段确认
         pending = await unmask_confirmation(
             tool_name="manage_model",
@@ -626,7 +627,7 @@ async def manage_telemetry_provider(
     confirm_token: str | None = None,
 ) -> McpToolResult:
     """TelemetryProvider 管理（默认掩码 auth_config 密钥字段）。"""
-    if mask_secrets is False:
+    if unmask_required(mask_secrets, action):
         # MCP-08：关闭脱敏必须两阶段确认
         pending = await unmask_confirmation(
             tool_name="manage_telemetry_provider",

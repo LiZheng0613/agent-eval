@@ -43,7 +43,8 @@ def test_runtime_config_clamps_and_falls_back() -> None:
             retry_backoff_seconds=999,
         )
     )
-    assert runtime.concurrency == 20
+    # D1-05：钳制上限与 Schema（MAX_TASK_CONCURRENCY=200）同口径，999 仍被压到上限。
+    assert runtime.concurrency == 200
     assert runtime.qps_limit == 0.1
     assert runtime.retry_on_error is True
     assert runtime.max_error_retries == 4

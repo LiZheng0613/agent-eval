@@ -21,7 +21,7 @@ from agent_eval.services.grading.prompts import (
     SEMANTIC_EQUIVALENCE_USER,
 )
 from agent_eval.services.grading.types import FactOutcome
-from agent_eval.services.llm.client import LLMClient, ModelContext
+from agent_eval.services.llm.client import LLMClient, LLMError, ModelContext
 from agent_eval.services.llm.json_parser import parse_json_object
 
 logger = get_logger(__name__)
@@ -150,6 +150,14 @@ async def _chat_json(
         if token_counter is not None:
             token_counter.append(int(result.prompt_tokens or 0) + int(result.completion_tokens or 0))
         data = parse_json_object(result.content)
+    except LLMError as exc:
+        if not exc.retryable:
+            # D4-04：401/403/4xx 等不可重试的模型错误不得被降级为可重试的
+            # GRADING_UNVERIFIED（会白白触发任务级重跑且掩盖真实根因），原样抛出
+            # 交由 error_policy 归类为 BUSINESS。
+            raise
+        logger.warning("语义判定降级: %s", exc)
+        return None
     except Exception as exc:
         logger.warning("语义判定降级: %s", exc)
         return None
