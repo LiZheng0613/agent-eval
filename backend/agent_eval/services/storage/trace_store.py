@@ -251,7 +251,18 @@ def _mask_telemetry_keys(data: dict[str, Any]) -> None:
     """
     telemetry_root = data.get("telemetry")
     if isinstance(telemetry_root, dict):
-        data["telemetry"] = mask_nested(telemetry_root)
+        # R1-A27：runtime_secrets_discarded 等布尔元数据标记键名含 "secret" 字样，
+        # 不能被通用敏感键脱敏成 "***"；需保持原始布尔值供 refresh_guard 读取。
+        preserved_flags = {
+            key: telemetry_root[key]
+            for key in ("runtime_secrets_discarded",)
+            if key in telemetry_root
+        }
+        masked_root = mask_nested(telemetry_root)
+        for key, value in preserved_flags.items():
+            if isinstance(masked_root, dict):
+                masked_root[key] = value
+        data["telemetry"] = masked_root
     for _, track in _iter_telemetry_tracks(data):
         for key, value in list(track.items()):
             if isinstance(value, (dict, list)):

@@ -166,6 +166,12 @@ def _validate_simulator_payload(data: dict[str, Any]) -> str | None:
         return f"status 非法: {status!r}（仅允许 CONTINUE / GOAL_ACHIEVED / GIVE_UP）"
     if "thought" not in data and "status" not in data:
         return "缺少 thought / status 字段"
+    # R1-A26：CONTINUE 必须携带非空字符串 query，坏输出触发 JSON 纠错重试，
+    # 而不是通过校验后在主循环被当成 GIVE_UP 提前结束。
+    if status == "CONTINUE":
+        query = data.get("query")
+        if not isinstance(query, str) or not query.strip():
+            return "status=CONTINUE 时必须提供非空字符串 query"
     return None
 
 
@@ -195,6 +201,8 @@ class _RunProgress:
     fence: _ExecutionFence | None = None
     # 当前租约代数（用于模板运行时幂等键 exec-{id}-r{reclaim}-t{turn}）。
     reclaim_count: int = 0
+    # R1-A27：本执行是否曾携带运行期动态密钥（阶段 A 收口删除旁路文件时写冷盘标记）。
+    has_runtime_secrets: bool = False
 
 
 _INLINE_FENCE_STATUSES = frozenset(
@@ -648,6 +656,8 @@ class CaseExecutor:
         values = adapter.sensitive_values
         if not values:
             return
+        if progress is not None:
+            progress.has_runtime_secrets = True
         project_id = current_project_id()
         trace_ref = progress.trace_ref if progress is not None else None
         if project_id is None or not trace_ref:
@@ -2417,11 +2427,45 @@ class CaseExecutor:
         if outcome.telemetry_status not in {"PENDING", "PARTIAL"}:
             cleanup_project_id = current_project_id()
             if cleanup_project_id is not None and trace_ref:
+                cleanup_domain = current_domain_code_var.get()
+                cleanup_stage = current_project_stage_var.get()
+                # R1-A27：同步直接 ENRICHED 也会在阶段 A 删除旁路文件；曾携带运行期
+                # 动态密钥时必须在冷盘留下 discarded 标记，供 refresh_guard 拒绝重拉。
+                had_secrets = bool(
+                    getattr(progress, "has_runtime_secrets", False)
+                )
+                if not had_secrets:
+                    had_secrets = bool(
+                        await trace_store.read_execution_secrets(
+                            project_id=int(cleanup_project_id),
+                            ref=trace_ref,
+                            domain_code=cleanup_domain,
+                            stage=cleanup_stage,
+                        )
+                    )
+                if had_secrets:
+                    try:
+                        await trace_store.save_execution_trace(
+                            project_id=int(cleanup_project_id),
+                            execution_id=int(execution_id),
+                            task_id=task_id,
+                            trace_ref=trace_ref,
+                            payload={"telemetry": {"runtime_secrets_discarded": True}},
+                            merge=True,
+                            domain_code=cleanup_domain,
+                            stage=cleanup_stage,
+                        )
+                    except TraceStorageError:
+                        logger.warning(
+                            "阶段 A 运行期密钥丢弃标记写盘失败 execution=%s",
+                            execution_id,
+                            exc_info=True,
+                        )
                 await trace_store.delete_execution_secrets(
                     project_id=int(cleanup_project_id),
                     ref=trace_ref,
-                    domain_code=current_domain_code_var.get(),
-                    stage=current_project_stage_var.get(),
+                    domain_code=cleanup_domain,
+                    stage=cleanup_stage,
                 )
         return True
 

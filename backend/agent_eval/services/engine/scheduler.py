@@ -36,6 +36,7 @@ from agent_eval.models.enums import (
     ExecutionStatus,
     TaskScheduleType,
     TaskStatus,
+    TerminationStatus,
 )
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.task import BatchTask
@@ -1549,7 +1550,10 @@ class BatchScheduler:
                         if error_kind is None:
                             return
                         retry_limit = _retry_limit(error_kind)
-                        if retry_limit <= 0 or attempt >= retry_limit:
+                        # R1-D06：与队列侧 attempt_no 总上限语义对齐——当前执行的
+                        # attempt_no 超过 limit 后不再自动重试（续做/重跑不重置预算）。
+                        current_attempt_no = attempt_base + attempt + 1
+                        if retry_limit <= 0 or current_attempt_no > retry_limit:
                             return
                         attempt += 1
                         delay = retry_delay(attempt, runtime.retry_backoff_seconds)
@@ -1565,7 +1569,7 @@ class BatchScheduler:
                             return
                         # 退避期间配置可能已被调整：按最新配置重新计算上限。
                         current_limit = _retry_limit(error_kind)
-                        if current_limit <= 0 or attempt > current_limit:
+                        if current_limit <= 0 or (attempt_base + attempt) > current_limit:
                             return
 
             worker_tasks = [asyncio.create_task(worker(cid)) for cid in case_ids]
@@ -3049,6 +3053,7 @@ class BatchScheduler:
                 source=source,
                 status=ExecutionStatus.ERROR,
                 pass_flag=False,
+                termination_status=TerminationStatus.ERROR.value,
                 attempt_no=attempt_no,
                 # P2-19：缺失用例终态同样固化当前阶段，避免按 stage 过滤的任务详情消失。
                 project_stage=current_project_stage_var.get(),
@@ -3293,6 +3298,7 @@ class BatchScheduler:
                         status=ExecutionStatus.ERROR,
                         error_kind="HARD_TIMEOUT",
                         pass_flag=False,
+                        termination_status=TerminationStatus.ERROR.value,
                         error_message="调试执行超过 1 小时未收口，已自动关闭",
                         finished_at=now(),
                     )

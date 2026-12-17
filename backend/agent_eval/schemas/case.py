@@ -374,6 +374,29 @@ class CaseBase(BaseModel):
             raise ValueError("契约模式必须至少填写一条 Must 事实")
         if not self.as_of:
             raise ValueError("契约模式必须冻结 as_of（账期/日期）")
+        # R1-D07：非空 partial.required_facts 每项必须命中 Must 的 id 或 label，
+        # 配置写错直接 422 拒绝，不再静默退化为「不要求任何事实」。
+        partial = self.response_contract.partial if self.response_contract else None
+        if partial is not None and partial.required_facts:
+            valid_names = {
+                name
+                for fact in self.answer_envelope.must
+                for name in (
+                    str(fact.id).strip(),
+                    str(fact.label or "").strip(),
+                )
+                if name
+            }
+            unmatched = [
+                str(item)
+                for item in partial.required_facts
+                if str(item or "").strip() not in valid_names
+            ]
+            if unmatched:
+                raise ValueError(
+                    "partial.required_facts 未命中 answer_envelope.must 的 id 或 label: "
+                    + ", ".join(unmatched)
+                )
         if self.input_type != InputType.CLEAR:
             if self.response_contract is None:
                 raise ValueError("非清晰输入必须提供响应契约")

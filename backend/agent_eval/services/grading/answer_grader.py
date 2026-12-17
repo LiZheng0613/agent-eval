@@ -16,7 +16,11 @@ from agent_eval.core.context import current_secret_values_var
 from agent_eval.core.logging import get_logger
 from agent_eval.schemas.case import AnswerEnvelope, FactAtom, ResponseContract
 from agent_eval.services.capability.placeholders import redact_secrets
-from agent_eval.services.grading.behavior import detect_behavior, resolve_required_facts
+from agent_eval.services.grading.behavior import (
+    detect_behavior,
+    partial_required_facts_unmatched,
+    resolve_required_facts,
+)
 from agent_eval.services.grading.claims import extract_claims
 from agent_eval.services.grading.diagnostics import (
     build_diagnostics,
@@ -31,6 +35,7 @@ from agent_eval.services.grading.types import (
     AnswerGrading,
     BehaviorResult,
     Claim,
+    FactOutcome,
 )
 from agent_eval.services.llm.client import ModelContext
 
@@ -120,6 +125,29 @@ async def grade_answer(
     # 安全闸门永远覆盖全部 MustNot 事实。
     result = grade_envelope(envelope, answer, claims, required_facts=required)
     notes.extend(result.notes)
+
+    # R1-D07：历史脏数据中非空 partial.required_facts 命中 0 条 Must 时 fail-closed，
+    # 禁止静默退化为 required=[] 直接放行，并在 facts 闸门/事实明细留下明确原因。
+    if contract is not None and partial_required_facts_unmatched(
+        contract, envelope, behavior
+    ):
+        reason = (
+            "partial_required_facts_unmatched: partial.required_facts "
+            "未命中 answer_envelope.must 的任何 id/label，facts 闸门按配置错误失败"
+        )
+        notes.append(reason)
+        result.facts.append(
+            FactOutcome(
+                fact_id="partial_required_facts_unmatched",
+                kind="config",
+                label=None,
+                expected=list(contract.partial.required_facts if contract.partial else []),
+                actual=[],
+                passed=False,
+                reason="partial_required_facts_unmatched",
+                is_gate=True,
+            )
+        )
 
     # 语义增强：对确定性匹配器无法判定的 text/boolean 事实进行语义判定。
     notes.extend(

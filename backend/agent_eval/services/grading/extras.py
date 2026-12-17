@@ -53,7 +53,13 @@ def classify_extras(
 
         if numbers or dates:
             ungrounded = _ungrounded_numbers(numbers, anchor_numbers, envelope.tolerances)
-            ungrounded += _ungrounded_dates(dates, all_facts)
+            # R1-A22：strict 模式下无任何期望日期锚点时，答案中的显式完整日期
+            # 也视为无据编造（lenient 保持历史放行口径）。
+            ungrounded += _ungrounded_dates(
+                dates,
+                all_facts,
+                strict=envelope.extras_policy == "strict",
+            )
             if ungrounded:
                 items.append(
                     ExtraItem(
@@ -128,10 +134,18 @@ def _ungrounded_numbers(
     return ungrounded
 
 
-def _ungrounded_dates(dates: list[dict], facts: list[FactAtom]) -> list[str]:
+def _ungrounded_dates(
+    dates: list[dict], facts: list[FactAtom], *, strict: bool = False
+) -> list[str]:
     expected = {str(fact.value) for fact in facts if fact.kind == "date"}
     if not expected:
-        return []
+        if not strict:
+            return []
+        return [
+            str(atom.get("text") or atom.get("value") or "")
+            for atom in dates
+            if str(atom.get("text") or atom.get("value") or "")
+        ]
     return [str(atom.get("text")) for atom in dates if str(atom.get("value")) not in expected]
 
 

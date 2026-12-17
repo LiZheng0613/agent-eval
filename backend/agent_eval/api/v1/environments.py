@@ -87,6 +87,7 @@ from agent_eval.services.adapter.target_api import (
 from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.engine.debug_slot import build_debug_holder, debug_concurrency_slots
 from agent_eval.services.telemetry.secret_scope import (
+    collect_cookie_literals,
     collect_environment_secret_values,
     collect_sensitive_literals,
 )
@@ -153,10 +154,16 @@ def _env_secret_values(env: Environment) -> set[str]:
     return collect_environment_secret_values(env)
 
 
-def _has_masked_or_sensitive(node: Any) -> bool:
-    """headers_template / pre_hook 是否含有敏感明文或 ``***`` 掩码值（修改目标地址时须重新填写）。"""
+def _has_masked_or_sensitive(node: Any, *, cookie_map: bool = False) -> bool:
+    """模板 / 前置步骤是否含敏感明文或 ``***`` 掩码值（改目标地址时须重新填写）。
+
+    R1-A21：同时扫描敏感键名（headers/body）与 Cookie 层级（pre_hooks[*].cookies /
+    pre_hook.cookies / 主对话 cookies_template），确保无 reveal 权限的成员改为跨源
+    目标地址时无法把占位符合并后的真实 Cookie/凭据转发到新主机。
+    """
     found: set[str] = set()
     collect_sensitive_literals(node, found)
+    collect_cookie_literals(node, found, is_cookie_map=cookie_map)
     if found:
         return True
     return _contains_placeholder(node)
@@ -170,6 +177,26 @@ def _contains_placeholder(node: Any, *, depth: int = 0) -> bool:
     if isinstance(node, list):
         return any(_contains_placeholder(item, depth=depth + 1) for item in node)
     return False
+
+
+def _has_pre_hook_credentials(node: Any) -> bool:
+    """检查 pre_hook / pre_hooks[] 的 headers、body、cookies 是否携带凭据。
+
+    R1-A21：只扫描真正会随请求发出的字段，避免把 ``token_var`` / ``token_jsonpath``
+    等配置元数据误判为敏感明文；Cookie 映射按键值全量视为凭据。
+    """
+    if isinstance(node, list):
+        return any(_has_pre_hook_credentials(item) for item in node)
+    if not isinstance(node, dict):
+        return False
+    return bool(
+        _has_masked_or_sensitive(node.get("headers") or {})
+        or _has_masked_or_sensitive(node.get("body"))
+        or _has_masked_or_sensitive(node.get("cookies") or {}, cookie_map=True)
+        or _has_masked_or_sensitive(
+            node.get("cookies_template") or {}, cookie_map=True
+        )
+    )
 
 
 async def _get_env(
@@ -556,8 +583,36 @@ async def update_environment(
                 if "pre_hook" in data and isinstance(data["pre_hook"], dict)
                 else (env.pre_hook if isinstance(env.pre_hook, dict) else {})
             )
-            reused_hook_headers = merge_placeholders(merged_hook.get("headers") or {}, (env.pre_hook or {}).get("headers") or {})
-            reused_hook_body = merge_placeholders(merged_hook.get("body"), (env.pre_hook or {}).get("body"))
+            existing_hook = env.pre_hook if isinstance(env.pre_hook, dict) else {}
+            reused_hook_headers = merge_placeholders(
+                merged_hook.get("headers") or {}, existing_hook.get("headers") or {}
+            )
+            reused_hook_body = merge_placeholders(
+                merged_hook.get("body"), existing_hook.get("body")
+            )
+            reused_hook_cookies = merge_placeholders(
+                merged_hook.get("cookies") or {}, existing_hook.get("cookies") or {}
+            )
+            reused_hook = {
+                **merged_hook,
+                "headers": reused_hook_headers,
+                "body": reused_hook_body,
+                "cookies": reused_hook_cookies,
+            }
+            if "pre_hooks" in data:
+                raw_pre_hooks = data.get("pre_hooks")
+                reused_pre_hooks = (
+                    _merge_pre_hook_list_placeholders(raw_pre_hooks, env.pre_hooks)
+                    if raw_pre_hooks is not None
+                    else None
+                )
+            else:
+                reused_pre_hooks = env.pre_hooks
+            reused_cookies_template = (
+                merge_placeholders(data["cookies_template"], env.cookies_template)
+                if "cookies_template" in data
+                else env.cookies_template
+            )
             # AUDIT-018：源站变更守卫同步扫描 body_template（app_secret 等字面量会随请求体发往新地址）
             merged_body_template = (
                 merge_placeholders(data["body_template"], env.body_template)
@@ -566,8 +621,9 @@ async def update_environment(
             )
             reuses_template_secrets = (
                 _has_masked_or_sensitive(merged_headers)
-                or _has_masked_or_sensitive(reused_hook_headers)
-                or _has_masked_or_sensitive(reused_hook_body)
+                or _has_pre_hook_credentials(reused_hook)
+                or _has_pre_hook_credentials(reused_pre_hooks)
+                or _has_masked_or_sensitive(reused_cookies_template, cookie_map=True)
                 or _has_masked_or_sensitive(merged_body_template)
             )
             if reuses_basic or reuses_mtls or has_secret_vars or reuses_template_secrets:

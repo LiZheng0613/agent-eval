@@ -601,13 +601,48 @@ class TargetApiAdapter:
         if bool(step.get("forward_cookies_across_hosts", True)):
             self._sync_bridge_cookies(response)
 
+    def _compose_variables(
+        self,
+        *,
+        extra_variables: dict[str, Any] | None = None,
+        history: list[dict[str, str]] | None = None,
+        turn_no: int = 1,
+        runtime_core: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """按固定优先级重建变量（R1-A23 / R1-A24）。
+
+        优先级（低 → 高）：扩展运行时默认 < 环境变量池 < 前置提取变量
+        < 用例 request_variables < 核心运行时（query/session_id/history/turn/timestamp）。
+        """
+        variables: dict[str, Any] = {
+            "timestamp_iso": now_iso(),
+            **build_runtime_extra_variables(
+                env=self.env, history=history or [], turn=turn_no
+            ),
+        }
+        variables.update(self.env.variables)
+        variables.update(self._hook_variables)
+        variables.update(extra_variables or {})
+        variables.setdefault("request_variables", dict(extra_variables or {}))
+        if runtime_core:
+            variables.update(runtime_core)
+        return variables
+
     async def _ensure_token(
-        self, client: httpx.AsyncClient, extra_variables: dict[str, Any] | None = None
+        self,
+        client: httpx.AsyncClient,
+        extra_variables: dict[str, Any] | None = None,
+        *,
+        history: list[dict[str, str]] | None = None,
+        turn_no: int = 1,
+        runtime_core: dict[str, Any] | None = None,
     ) -> None:
         """执行有序前置鉴权流水线（每条执行一次，单执行内多轮粘性复用）。
 
         仅在完整成功后才置 ``_token_loaded = True``，避免瞬时网络/5xx 失败
         永久毒化同实例后续调用；提取变量写入适配器实例字段，绝不跨执行共享。
+        R1-A23：每步结束按固定优先级重建变量，确保用例 extra_variables 始终高于
+        前序 hook 提取变量，后续 hook 覆盖更早 hook，核心运行时变量始终最高。
         """
         if self._token_loaded:
             return
@@ -618,14 +653,12 @@ class TargetApiAdapter:
             if not steps:
                 self._token_loaded = True
                 return
-            # 变量优先级：扩展运行时默认 < 环境变量 < 前置提取（后步覆盖前步） < 用例 request_variables
-            variables: dict[str, Any] = {
-                "timestamp_iso": now_iso(),
-                **build_runtime_extra_variables(env=self.env),
-            }
-            variables.update(self.env.variables)
-            variables.update(self._hook_variables)
-            variables.update(extra_variables or {})
+            variables = self._compose_variables(
+                extra_variables=extra_variables,
+                history=history,
+                turn_no=turn_no,
+                runtime_core=runtime_core,
+            )
             for index, step in enumerate(steps, start=1):
                 if not bool(step.get("enabled", True)):
                     continue
@@ -641,7 +674,12 @@ class TargetApiAdapter:
                 await self._run_pre_hook_step(
                     client, step, variables, index=index
                 )
-                variables.update(self._hook_variables)
+                variables = self._compose_variables(
+                    extra_variables=extra_variables,
+                    history=history,
+                    turn_no=turn_no,
+                    runtime_core=runtime_core,
+                )
             self._token_loaded = True
 
     def _main_request_cookies(
@@ -1017,26 +1055,31 @@ class TargetApiAdapter:
         extra_variables: dict[str, Any] | None = None,
     ) -> TargetResponse:
         history = history or []
+        # R1-A24：先构造含 query/session_id/history/turn 的完整运行时变量再执行
+        # pre_hooks，使前置步骤模板可安全引用核心变量；首轮 session_id 保持空串语义。
+        turn_no = len(history) // 2 + 1
+        runtime_core: dict[str, Any] = {
+            "query": query,
+            "session_id": session_id or "",
+            "history": format_history(history, style="messages"),
+            "history_text": format_history(history, style="text"),
+            "turn": turn_no,
+            "timestamp_iso": now_iso(),
+        }
         async with self._reused_client() as client:
-            await self._ensure_token(client, extra_variables)
-            # 变量合并优先级：核心运行时 > 用例级 > 前置钩子提取 > 环境变量池 > 扩展运行时默认
-            turn_no = len(history) // 2 + 1
-            variables: dict[str, Any] = build_runtime_extra_variables(
-                env=self.env, history=history, turn=turn_no
+            await self._ensure_token(
+                client,
+                extra_variables,
+                history=history,
+                turn_no=turn_no,
+                runtime_core=runtime_core,
             )
-            variables.update(self.env.variables)
-            variables.update(self._hook_variables)
-            variables.update(extra_variables or {})
-            variables.setdefault("request_variables", dict(extra_variables or {}))
-            variables.update(
-                {
-                    "query": query,
-                    "session_id": session_id or "",
-                    "history": format_history(history, style="messages"),
-                    "history_text": format_history(history, style="text"),
-                    "turn": turn_no,
-                    "timestamp_iso": now_iso(),
-                }
+            # 变量合并优先级：核心运行时 > 用例级 > 前置钩子提取 > 环境变量池 > 扩展运行时默认
+            variables = self._compose_variables(
+                extra_variables=extra_variables,
+                history=history,
+                turn_no=turn_no,
+                runtime_core=runtime_core,
             )
             header_missing: list[str] = []
             header_errors: list[str] = []

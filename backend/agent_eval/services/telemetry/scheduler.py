@@ -327,9 +327,45 @@ async def _commit_result(
 
         if trace_ref:
             payload = telemetry_runner.patches_to_payload(result.patches)
+            # R1-A29：阶段 B 写盘保留/汇总阶段 A 已写入的 track_keys（并集），
+            # 避免 telemetry_meta.tracks 被阶段 B 的空补丁清空为 []。
+            existing_tracks: set[str] = set()
+            try:
+                past = await trace_store.read_execution_trace(
+                    project_id=project_id,
+                    ref=trace_ref,
+                    domain_code=domain_code,
+                    stage=stage,
+                )
+                past_telemetry = (past or {}).get("telemetry")
+                if isinstance(past_telemetry, dict):
+                    past_meta = past_telemetry.get("telemetry_meta")
+                    if isinstance(past_meta, dict) and isinstance(
+                        past_meta.get("tracks"), list
+                    ):
+                        existing_tracks.update(
+                            str(key)
+                            for key in past_meta["tracks"]
+                            if str(key).strip()
+                        )
+            except Exception:
+                logger.debug(
+                    "读取阶段 A telemetry_meta.tracks 失败 execution=%s",
+                    execution_id,
+                    exc_info=True,
+                )
+            stage_b_tracks = {
+                str(key)
+                for patch in result.patches
+                for key in patch.tracks
+                if str(key).strip()
+            }
             telemetry_payload = {
                 "provider_id": provider_id,
-                "telemetry_meta": telemetry_runner.result_meta(result),
+                "telemetry_meta": telemetry_runner.result_meta(
+                    result,
+                    track_keys=sorted(existing_tracks | stage_b_tracks),
+                ),
                 "last_error": result.reason if result.status != "COMPLETE" else None,
                 "attempts": attempts,
                 "status": new_status,

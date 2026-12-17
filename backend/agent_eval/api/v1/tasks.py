@@ -81,6 +81,7 @@ from agent_eval.models.task import BatchTask
 from agent_eval.models.task_retry import CaseRetryRequest as CaseRetryQueue
 from agent_eval.models.telemetry_provider import TelemetryProvider
 from agent_eval.models.test_case import TestCase
+from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.schemas.case import CaseExecutionItem
 from agent_eval.schemas.common import MessageResponse, Page
 from agent_eval.schemas.dashboard import TaskAnalysisProgress
@@ -161,6 +162,7 @@ from agent_eval.services.storage.hydrate import (
     plan_hydrate_chunks,
     release_hydrated_records,
 )
+from agent_eval.services.storage.trace_store import trace_store
 from agent_eval.services.telemetry.batch_refresh import (
     enqueue_task_telemetry_refresh,
     select_task_telemetry_targets,
@@ -225,6 +227,8 @@ async def _purge_task_executions(
                     ExecutionRecord.project_id,
                     ExecutionRecord.case_id,
                     ExecutionRecord.environment_id,
+                    ExecutionRecord.trace_blob_ref,
+                    ExecutionRecord.project_stage,
                 )
                 .where(ExecutionRecord.task_id == task_id)
                 .order_by(ExecutionRecord.id)
@@ -238,6 +242,59 @@ async def _purge_task_executions(
                 (project_id, case_id, sorted(envs))
                 for (project_id, case_id), envs in affected.items()
             ]
+        # R1-A25：热删执行行前同步清理冷盘 Trace / journal / .secrets.enc，
+        # 与维护清理同口径；冷盘清理失败仅告警，绝不阻断数据库删除。
+        project_ids = {
+            int(row[1]) for row in rows if row[1] is not None
+        }
+        domain_by_project: dict[int, str] = {}
+        if project_ids:
+            domain_rows = (
+                await db.execute(
+                    select(Project.id, AgentDomain.code)
+                    .join(AgentDomain, AgentDomain.id == Project.domain_id)
+                    .where(Project.id.in_(project_ids))
+                )
+            ).all()
+            domain_by_project = {
+                int(pid): str(code) for pid, code in domain_rows if code
+            }
+        for row in rows:
+            execution_id = int(row[0])
+            project_id = int(row[1]) if row[1] is not None else None
+            trace_ref = str(row[4]) if row[4] else None
+            stage = str(row[5]) if row[5] else current_project_stage_var.get()
+            domain_code = (
+                domain_by_project.get(project_id) if project_id else None
+            ) or current_domain_code_var.get()
+            if project_id is None:
+                continue
+            try:
+                if trace_ref:
+                    await trace_store.delete_execution_trace(
+                        project_id=project_id,
+                        ref=trace_ref,
+                        domain_code=domain_code,
+                        stage=stage,
+                    )
+                else:
+                    # trace_blob_ref 缺失的历史行按执行 id 兜底扫描清理。
+                    await trace_store.reset_execution_trace(
+                        project_id=project_id,
+                        execution_id=execution_id,
+                        trace_ref=None,
+                        domain_code=domain_code,
+                        stage=stage,
+                        task_id=task_id,
+                    )
+            except Exception:
+                logger.warning(
+                    "删除任务时清理冷盘 Trace 失败 task=%s execution=%s ref=%s",
+                    task_id,
+                    execution_id,
+                    trace_ref,
+                    exc_info=True,
+                )
         for row in rows:
             project_id = int(row[1]) if row[1] is not None else None
             case_id = int(row[2]) if row[2] is not None else None
@@ -1388,10 +1445,15 @@ async def update_schedule(
     task.scheduled_at = scheduled_at
     task.schedule_time = schedule_time
     task.schedule_weekdays = weekdays or None
-    # P2-18：仅周期计划保留时区；一次性 / 立即执行清空
-    schedule_timezone = (
-        payload.schedule_timezone if schedule_type in PERIODIC_SCHEDULE_TYPES else None
-    )
+    # P2-18：仅周期计划保留时区；一次性 / 立即执行清空。
+    # R1-A19：用 model_fields_set 区分「未传」与「显式 null」：
+    # 未传时保留原时区（局部更新/启停切换不漂移）；显式 null 或切非周期类型才清空。
+    if schedule_type not in PERIODIC_SCHEDULE_TYPES:
+        schedule_timezone = None
+    elif "schedule_timezone" in payload.model_fields_set:
+        schedule_timezone = payload.schedule_timezone
+    else:
+        schedule_timezone = task.schedule_timezone
     task.schedule_timezone = schedule_timezone
     # 未显式传 active 时保持现状：避免「只编辑时间的调用静默重启已停计划」。
     # 注意 activate 分支要求显式传 active=true（或原本就是激活态的编辑）。

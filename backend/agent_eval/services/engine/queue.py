@@ -2480,6 +2480,9 @@ async def reclaim_orphans(
                     ExecutionRecord.project_stage,
                     ExecutionRecord.claimed_by_worker_id,
                     ExecutionRecord.project_id,
+                    ExecutionRecord.case_id,
+                    ExecutionRecord.environment_id,
+                    ExecutionRecord.source,
                 )
                 .where(
                     ExecutionRecord.status == ExecutionStatus.RUNNING.value,
@@ -2494,6 +2497,7 @@ async def reclaim_orphans(
         task_ids: set[int] = set()
         stage_counts: dict[str, int] = {}
         lost_workers: list[tuple[str, int | None]] = []
+        terminal_closed: list[tuple[Any, ...]] = []
         for (
             execution_id,
             task_id,
@@ -2501,6 +2505,9 @@ async def reclaim_orphans(
             project_stage,
             claimed_worker_id,
             project_id,
+            case_id,
+            environment_id,
+            source,
         ) in rows:
             count = int(reclaim_count or 0)
             if task_id is not None:
@@ -2536,6 +2543,11 @@ async def reclaim_orphans(
                         finished_at=now(),
                     )
                 )
+                # R1-A28：终态行提交后刷新 case_execution_stat 读模型，避免工作台
+                # 执行态/ERROR 桶停留在旧值；终态 ERROR 不再参与 RUNNING 回收扫描。
+                terminal_closed.append(
+                    (project_id, case_id, environment_id, source)
+                )
                 if claimed_worker_id:
                     lost_workers.append((str(claimed_worker_id), project_id))
             reclaimed.append(int(execution_id))
@@ -2543,6 +2555,8 @@ async def reclaim_orphans(
             await db.commit()
         else:
             await db.rollback()
+        for closed in terminal_closed:
+            await _refresh_stat_after_queue_error(db, closed)
 
     for task_id in task_ids:
         with contextlib.suppress(Exception):

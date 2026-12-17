@@ -152,7 +152,7 @@ def detect_behavior(
             )
 
     matched_scenario, scenario_facts = _pick_scenario(
-        contract, text, claims, detected=detected
+        contract, text, claims, detected=detected, envelope=envelope
     )
     allowed = _is_allowed_alias(contract, detected)
     if not allowed:
@@ -178,6 +178,35 @@ def detect_behavior(
     )
 
 
+def _required_fact_matches(name: str, fact: FactAtom) -> bool:
+    """partial.required_facts 单项是否命中 Must 事实的 id 或业务 label。"""
+    text = str(name or "").strip()
+    if not text:
+        return False
+    if text == str(fact.id or "").strip():
+        return True
+    label = str(fact.label or "").strip()
+    return bool(label and text == label)
+
+
+def partial_required_facts_unmatched(
+    contract: ResponseContract,
+    envelope: AnswerEnvelope,
+    behavior: BehaviorResult,
+) -> bool:
+    """R1-D07：非空 partial.required_facts 在 Must 中命中 0 条（历史脏数据）时 fail-closed。"""
+    if behavior.detected != "partial":
+        return False
+    spec = contract.partial
+    if spec is None or not spec.required_facts:
+        return False
+    return not any(
+        _required_fact_matches(item, fact)
+        for item in spec.required_facts
+        for fact in envelope.must
+    )
+
+
 def resolve_required_facts(
     contract: ResponseContract,
     envelope: AnswerEnvelope,
@@ -191,12 +220,21 @@ def resolve_required_facts(
         return _enrich_from_envelope(facts, envelope)
     if behavior.detected == "partial":
         spec = contract.partial
-        required_ids = set(spec.required_facts) if spec and spec.required_facts else set()
+        required_names = [
+            str(item).strip()
+            for item in (spec.required_facts if spec and spec.required_facts else [])
+            if str(item).strip()
+        ]
+        matched_ids = {
+            str(fact.id)
+            for fact in envelope.must
+            if any(_required_fact_matches(name, fact) for name in required_names)
+        }
         # AUDIT-002：部分披露时，答案实际断言过的 Must 事实同样必须正确——
         # 「仅查到账单总额 1 元」中的错误金额不能因为 required_facts 未声明而免检。
-        required_ids |= set(behavior.asserted_fact_ids or [])
+        required_ids = matched_ids | set(behavior.asserted_fact_ids or [])
         if required_ids:
-            return [fact for fact in envelope.must if fact.id in required_ids]
+            return [fact for fact in envelope.must if str(fact.id) in required_ids]
         return []
     return list(envelope.must)
 
@@ -240,8 +278,12 @@ def _enrich_from_envelope(facts: list[FactAtom], envelope: AnswerEnvelope) -> li
     """把场景事实的 id 对齐到答案包络里的业务名称，避免名称绑定误判归属。
 
     场景定义用 ``bill_total`` 这类接口字段名，包络事实用 ``账单总额`` 这类业务名。
-    两者指向同一事实时，把包络事实的 label / aliases 并入场景事实，判分才能按
+    两者指向同一事实时，把包络事实的 label / aliases 并回场景事实，判分才能按
     「账单总额为 ¥268.50」正确锚定；否则会因只出现了另一个名称而误报归属冲突。
+
+    R1-A20：带单位数字字符串生成的 ``.amount`` / ``.reason`` 后缀事实必须先剥离
+    后缀回查父事实，复用父事实的 label / aliases / id 作为同一 group 名称；父事实
+    有业务名称时强制名称绑定，确保「其他名称 + 同数值」不能冒充命中。
     """
     from agent_eval.services.name_binding import dedupe_names, normalize_name
 
@@ -253,7 +295,17 @@ def _enrich_from_envelope(facts: list[FactAtom], envelope: AnswerEnvelope) -> li
                 index.setdefault(key, fact)
     enriched: list[FactAtom] = []
     for fact in facts:
-        source = index.get(normalize_name(str(fact.id)))
+        raw_id = str(fact.id)
+        lookup_ids = [raw_id]
+        for suffix in (".amount", ".reason"):
+            if raw_id.endswith(suffix):
+                lookup_ids.append(raw_id[: -len(suffix)])
+                break
+        source: FactAtom | None = None
+        for candidate in lookup_ids:
+            source = index.get(normalize_name(candidate))
+            if source is not None:
+                break
         if source is not None:
             names = dedupe_names(
                 [
@@ -265,6 +317,9 @@ def _enrich_from_envelope(facts: list[FactAtom], envelope: AnswerEnvelope) -> li
             merged = dedupe_names([*(fact.aliases or []), *names])
             if merged:
                 fact.aliases = merged
+            if source.label or source.aliases or source.require_name:
+                # 业务名称已对齐：要求名称与数值同句绑定，避免“错误名称 + 同值”误过。
+                fact.require_name = True
         enriched.append(fact)
     return enriched
 
@@ -275,6 +330,7 @@ def _pick_scenario(
     claims: list[Claim],
     *,
     detected: str,
+    envelope: AnswerEnvelope | None = None,
 ) -> tuple[str | None, list[dict[str, Any]]]:
     spec = contract.answer_with_assumption
     if spec is None or not spec.scenarios:
@@ -284,7 +340,16 @@ def _pick_scenario(
     best_score = 0
     for scenario in spec.scenarios:
         facts = [FactAtom.model_validate(item) for item in build_scenario_facts(scenario)]
-        score = sum(1 for fact in facts if match_fact(fact, answer, claims).passed)
+        if envelope is not None:
+            facts = _enrich_from_envelope(facts, envelope)
+        # 场景选择只按数值/内容匹配，名称约束留给后续 facts 闸门明确报错。
+        score = sum(
+            1
+            for fact in facts
+            if match_fact(
+                fact.model_copy(update={"require_name": False}), answer, claims
+            ).passed
+        )
         if score > best_score:
             best_score = score
             best_name = scenario.assumption
