@@ -14,7 +14,10 @@ from agent_eval.services.grading.normalize import (
     candidate_in,
     contains_any,
     contains_any_unnegated,
+    iter_unnegated_numbers,
     money_tolerance,
+    normalize_date_text,
+    normalize_for_token_match,
     normalize_text,
     to_decimal,
     variants,
@@ -171,9 +174,11 @@ def _answer_numbers(text: str) -> list[Decimal]:
     """提取答案中出现的全部数值（含千分位金额），用于集合 / MustNot 的数值等价比较。
 
     字母数字编码（如订单号 ``A2024001``）中的数字不计入，避免被误当作金额 / 笔数。
+    R6-A01：复用统一 token 归一化基座，使 ``1\\u200b0`` / ``1…0`` / ``1—0`` / ``1~0``
+    与 ``10`` 等价。
     """
     values: list[Decimal] = []
-    for match in _ANSWER_NUMBER_RE.finditer(text or ""):
+    for match in _ANSWER_NUMBER_RE.finditer(normalize_for_token_match(text)):
         parsed = to_decimal(match.group(0))
         if parsed is not None:
             values.append(parsed)
@@ -255,17 +260,21 @@ _DATE_YM_RE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*月?")
 
 def _canonical_dates(text: str) -> set[str]:
     """把文本中的常见日期/账期写法（如 2025年3月5日 / 2025/3/5 / 2025-03-05）归一化为标准 ISO 串。"""
+    normalized = normalize_date_text(text)
     found: set[str] = set()
-    for y, m, d in _DATE_YMD_RE.findall(text):
+    for y, m, d in _DATE_YMD_RE.findall(normalized):
         found.add(f"{int(y):04d}-{int(m):02d}-{int(d):02d}")
-    for y, m in _DATE_YM_RE.findall(text):
+    for y, m in _DATE_YM_RE.findall(normalized):
         found.add(f"{int(y):04d}-{int(m):02d}")
     return found
 
 
 def _full_dates(text: str) -> set[str]:
     """文本中的完整日期（年月日）归一化为 ``YYYY-MM-DD``。"""
-    return {f"{int(y):04d}-{int(m):02d}-{int(d):02d}" for y, m, d in _DATE_YMD_RE.findall(text)}
+    return {
+        f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+        for y, m, d in _DATE_YMD_RE.findall(normalize_date_text(text))
+    }
 
 
 def _match_date(
@@ -371,7 +380,8 @@ def match_banned(
             hit = False
             if expected_number is not None:
                 if answer_numbers is None:
-                    answer_numbers = _answer_numbers(answer)
+                    # R6-A02：数字等价命中同样遵守紧邻否定守卫（「不含10」不误报）。
+                    answer_numbers = iter_unnegated_numbers(answer)
                 hit = any(
                     abs(actual - expected_number) <= Decimal("1e-9")
                     for actual in answer_numbers
@@ -412,7 +422,8 @@ def match_banned(
         expected_number = to_decimal(fact.value)
         if expected_number is not None:
             tolerance = Decimal(str(money_tolerance(fact.unit, fact.tolerance, tolerances)))
-            for actual in _answer_numbers(text):
+            # R6-A01 / R6-A02：统一 token 归一化 + 紧邻否定守卫，覆盖变体与「不含10」。
+            for actual in iter_unnegated_numbers(text):
                 if abs(actual - expected_number) <= tolerance + Decimal("1e-9"):
                     return str(fact.value)
             return None

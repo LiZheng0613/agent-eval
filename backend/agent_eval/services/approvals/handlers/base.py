@@ -78,14 +78,37 @@ _NON_SECRET_EXACT_KEYS: frozenset[str] = frozenset(
 #: ``cookies_template`` 等模板键：键名放行，但其中写死的字面量值仍脱敏（见 redact_payload）
 _COOKIE_TEMPLATE_KEYS: frozenset[str] = frozenset({"cookies_template", "cookie_template"})
 
+#: R6-A05：显式非敏感计数/标识键，仅对这些键保留数值（其余敏感键数值一律掩码）。
+_NUMERIC_NON_SENSITIVE_KEYS: frozenset[str] = _NON_SECRET_EXACT_KEYS | frozenset(
+    {
+        "revoked_tokens",
+        "revoked_credentials",
+        "token_id",
+        "total",
+        "total_count",
+    }
+)
+
+
+def is_non_sensitive_numeric_key(key: str) -> bool:
+    """R6-A05：数值型字段是否属于显式放行的计数/标识白名单。"""
+    lowered = str(key or "").strip().lower()
+    if lowered in _NUMERIC_NON_SENSITIVE_KEYS:
+        return True
+    return lowered.endswith(("_count", "_keys", "_fields", "_total"))
+
 
 def is_secret_key(key: str) -> bool:
-    lowered = key.lower()
+    # 先按 CamelCase 拆分后统一小写，保证 ``userPin`` / ``pin_code`` 等也能识别。
+    split_key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key or ""))
+    lowered = split_key.lower()
     if lowered in _SECRET_FLAGS or lowered in _NON_SECRET_EXACT_KEYS:
         return False
     # 字段名本身是「键名清单 / 计数 / 布尔标记」时不是敏感值
     if lowered.endswith(("_keys", "_fields", "_count", "_keys_list")):
         return False
+    if "pin" in re.split(r"[^a-z0-9]+", lowered):
+        return True
     return any(marker in lowered for marker in _SECRET_KEY_MARKERS)
 
 
@@ -186,8 +209,11 @@ def redact_payload(value: Any) -> Any:
             if is_secret_key(key_text) and not key_text.lower().endswith("_encrypted"):
                 if isinstance(item, bool):
                     cleaned[key] = item
-                elif isinstance(item, (int, float)):
-                    # 计数 / 指标类数值（如 revoked_tokens）不是明文凭据，保留供审计排障。
+                elif isinstance(item, (int, float)) and is_non_sensitive_numeric_key(
+                    key_text
+                ):
+                    # R6-A05：仅显式白名单计数/标识键（revoked_tokens 等）保留数值，
+                    # 敏感键（phone/password/token/secret/api_key/pin 等）数值同样掩码。
                     cleaned[key] = item
                 elif item is not None and item != "":
                     cleaned[key] = "***"
@@ -278,6 +304,7 @@ __all__ = [
     "ApprovalHandler",
     "ReviewAction",
     "canonical_hash",
+    "is_non_sensitive_numeric_key",
     "is_secret_key",
     "redact_payload",
 ]

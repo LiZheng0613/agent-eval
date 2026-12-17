@@ -99,7 +99,8 @@ async def test_r5_a11_a12_composite_double_negation_and_text_boolean_guard() -> 
     assert contains_any_unnegated("不再包含税", ["含税"]) is None
     assert contains_any_unnegated("不再带有税", ["含税"]) is None
     assert contains_any_unnegated("不再含税", ["含税"]) is None
-    assert contains_any_unnegated("不再有税", ["含税"]) is None
+    assert contains_any_unnegated("不再有含税", ["含税"]) is None
+    assert contains_any_unnegated("不再有优惠，含税", ["含税"]) == "含税"
     assert contains_any_unnegated("不 含税", ["含税"]) is None
     assert contains_any_unnegated("不 包含税", ["含税"]) is None
     assert contains_any_unnegated("不是不含税", ["含税"]) == "含税"

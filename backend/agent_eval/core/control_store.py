@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import re
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -110,6 +111,17 @@ redis.call('del', KEYS[1])
 return value
 """
 
+# R6-A04：条件删除，仅当控制位仍等于期望值时才删除 control/progress，避免
+# get_state 与无条件 clear 之间并发写入的 ABORTING 被误删。
+_CLEAR_IF_STATE_SCRIPT = """
+local current = redis.call('get', KEYS[1])
+if (not current and ARGV[1] == 'NULL') or current == ARGV[1] then
+    redis.call('del', KEYS[1], KEYS[2])
+    return 1
+end
+return 0
+"""
+
 # ARCH-005 Fix-3：只读预检并发槽位余量（单 Key，O(log N)）。
 # 清理已过期成员后返回剩余可用槽位数；不写入任何成员，绝不饿死队列。
 _AVAILABLE_SLOTS_SCRIPT = """
@@ -184,6 +196,8 @@ class ControlStore:
         self._reconnect_attempts = 0
         self._local: OrderedDict[str, str] = OrderedDict()
         self._local_hash: OrderedDict[str, dict[str, str]] = OrderedDict()
+        # R6-A04：内存降级控制位的条件清理同步锁（判断与删除原子化）。
+        self._local_control_lock = threading.Lock()
         # 进程内运行锁：name -> (token, 过期时刻 monotonic 秒)
         self._local_locks: dict[str, tuple[str, float]] = {}
         # 进程内已吊销 JWT jti -> 过期时刻 monotonic 秒
@@ -473,6 +487,39 @@ class ControlStore:
         if self._redis is not None:
             with contextlib.suppress(Exception):
                 await self._redis.delete(key, self._key(task_id, "progress"))
+
+    async def clear_if_state(self, task_id: int, expected: str | None = "RUNNING") -> bool:
+        """R6-A04：仅当控制位仍等于 ``expected`` 时原子清理控制位与进度。
+
+        Redis 侧使用 Lua ``GET == expected`` 才 ``DEL``，彻底消除 ``get_state`` 与
+        无条件 ``clear`` 之间的并发写入窗口（如并发 abort 写入 ``ABORTING``）；
+        内存降级在同锁内完成判断与删除。返回是否真正清理。
+        """
+        key = self._key(task_id, "control")
+        progress_key = self._key(task_id, "progress")
+        if self._redis is not None:
+            expected_token = "NULL" if expected is None else str(expected)
+            try:
+                cleared = await self._redis.eval(
+                    _CLEAR_IF_STATE_SCRIPT, 2, key, progress_key, expected_token
+                )
+                self._connected = True
+                if cleared:
+                    with self._local_control_lock:
+                        self._local.pop(key, None)
+                        self._local_hash.pop(progress_key, None)
+                return bool(cleared)
+            except Exception as exc:
+                self._connected = False
+                logger.warning("条件清理 Redis 控制位失败（fail-closed）: %s", exc)
+                return False
+        with self._local_control_lock:
+            current = self._local.get(key)
+            if current != expected:
+                return False
+            self._local.pop(key, None)
+            self._local_hash.pop(progress_key, None)
+            return True
 
     # ------------------------------------------------------------------ #
     # 分布式运行锁：多实例部署下同一任务只允许一个实例执行。

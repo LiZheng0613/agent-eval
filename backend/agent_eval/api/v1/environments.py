@@ -208,11 +208,17 @@ def _path_param_has_credential(pair: str) -> bool:
     )
 
 
-def _bounded_url_decode(value: str, *, max_rounds: int = 2, max_length: int = 8192) -> str:
-    """有界 URL 解码（R4-A07 / R5-A04）：展开 ``%3B`` / ``%26`` 等编码分隔符与编码键名。
+#: R6-A09：达到解码轮次上限后仍残留的嵌套编码（``%25`` / ``%3b`` / ``%26`` / ``%3f`` 等）
+#: 直接 fail-closed 判为敏感，避免上游多轮解码链绕过路径守卫。
+_RESIDUAL_ENCODED_SEPARATOR_RE = re.compile(r"%25|%3[bf]|%26", re.IGNORECASE)
+
+
+def _bounded_url_decode(value: str, *, max_rounds: int = 5, max_length: int = 8192) -> str:
+    """有界 URL 解码（R4-A07 / R5-A04 / R6-A09）：展开 ``%3B`` / ``%26`` 等编码分隔符与编码键名。
 
     R5-A04：不再截断超长解码结果（截断会丢弃尾部 ``%3Bkey=SECRET``）；输入长度由
-    调用方上限守卫约束，这里仅限制解码轮次保持有界。
+    调用方上限守卫约束，这里仅限制解码轮次保持有界（R6-A09 提升至 5 轮以覆盖多层嵌套，
+    达到上限后残留的编码敏感分隔符由 ``_has_path_credentials`` fail-closed 拒绝）。
     """
     from urllib.parse import unquote
 
@@ -256,6 +262,12 @@ def _has_path_credentials(raw: Any) -> bool:
     decoded_path = _bounded_url_decode(parsed.path or "")
     decoded_query = _bounded_url_decode(parsed.query or "")
     decoded_fragment = _bounded_url_decode(parsed.fragment or "")
+    # R6-A09：达到有界解码上限后仍残留嵌套编码/编码敏感分隔符时 fail-closed。
+    if any(
+        _RESIDUAL_ENCODED_SEPARATOR_RE.search(section)
+        for section in (decoded_path, decoded_query, decoded_fragment)
+    ):
+        return True
     path_only, _sep, encoded_query = decoded_path.partition("?")
     for section in (decoded_query, decoded_fragment, encoded_query):
         for pair in re.split(r"[&;]", section):

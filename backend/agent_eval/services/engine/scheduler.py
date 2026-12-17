@@ -617,16 +617,18 @@ class BatchScheduler:
                         if changed:
                             await restore_db.commit()
                 if restore_control:
-                    current_state = await control_store.get_state(task_id)
-                    if current_state == ControlState.RUNNING.value:
-                        if previous_store_state is None:
-                            await control_store.clear(task_id)
-                        else:
-                            await control_store.transition(
-                                task_id,
-                                previous_store_state,
-                                expected={ControlState.RUNNING.value},
-                            )
+                    # R6-A04：条件原子清理/恢复，避免 get_state 与 clear 之间并发
+                    # 写入的 ABORTING 被无条件 clear 误删。
+                    if previous_store_state is None:
+                        await control_store.clear_if_state(
+                            task_id, expected=ControlState.RUNNING.value
+                        )
+                    else:
+                        await control_store.transition(
+                            task_id,
+                            previous_store_state,
+                            expected={ControlState.RUNNING.value},
+                        )
                 await self._release_run_lease(task_id, token)
                 await control_store.release_lock(self._task_lock_name(task_id), token)
 

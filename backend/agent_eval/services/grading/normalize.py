@@ -9,11 +9,25 @@ from typing import Any
 
 # 全角标点与常见分隔符（保留旧正则名兼容既有导入）
 _PUNCTUATION = re.compile(r"[\s,，。、；;：:！!？?（）()【】\[\]“”\"'‘’《》<>·|/\\]+")
-# R5-A10：显式不可见 / 零宽 / 格式控制字符与省略号、破折号、波浪号等分隔符。
+# R5-A10 / R6-A01 / R6-A03：显式不可见 / 零宽 / 格式控制字符与省略号、破折号、
+# 波浪号、数学负号/波浪号变体等分隔符。
+_SYMBOL_SEPARATOR_CHARS = frozenset(
+    "~～\u223c\u02dc"
+    "\u2212\uff0d\uff5e"
+    "\u2010\u2011\u2012\u2013\u2014\u2015"
+    "\u2026\u2796\ufe63\ufe58\u2043\u30fc"
+)
 _EXPLICIT_IGNORABLE = frozenset(
     "~～|<>·…—–―‒‐‑"
+    "\u2212\u223c\u02dc\uff0d\uff5e"
+    "\u2010\u2011\u2012\u2013\u2014\u2015"
+    "\u2796\ufe63\ufe58\u2043\u30fc"
     "\u200b\u200c\u200d\u200e\u200f"
     "\ufeff\u2060\u00ad\u180e\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+#: 日期解析中的破折号/连字符/数学负号变体，统一折叠为 ASCII ``-``。
+_DATE_DASH_CHARS = frozenset(
+    "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uff0d\ufe63\ufe58\u2043\u2796"
 )
 #: 数字 / 日期 / 标识符中有语义的标点，不按分隔符剥离。
 _KEEP_PUNCTUATION = frozenset(".-_+%@$#")
@@ -84,9 +98,17 @@ _NEGATION_BRIDGES = (
 )
 
 
+def _fold_char(char: str) -> str:
+    """R6-A01：单码点 NFKC 兼容折叠（覆盖全角数字/字母等未显式列出的变体）。"""
+    normalized = unicodedata.normalize("NFKC", char)
+    if len(normalized) == 1 and normalized != char:
+        return normalized
+    return char
+
+
 def _is_ignorable_char(char: str) -> bool:
-    """R5-A10：按 Unicode 类别统一识别空白 / 标点 / 不可见格式控制字符。"""
-    if char in _EXPLICIT_IGNORABLE:
+    """R5-A10 / R6-A01 / R6-A03：按 Unicode 类别与兼容折叠统一识别分隔/不可见字符。"""
+    if char in _EXPLICIT_IGNORABLE or char in _SYMBOL_SEPARATOR_CHARS:
         return True
     if char.isspace():
         return True
@@ -95,7 +117,21 @@ def _is_ignorable_char(char: str) -> bool:
         return True
     if category.startswith("P"):
         return char not in _KEEP_PUNCTUATION
-    return False
+    # R6-A03：未被显式集合覆盖的同类符号/修饰符（NFKC 折叠后等同分隔符）也忽略，
+    # 避免再次漏掉单个码点绕过 MustNot。
+    folded = unicodedata.normalize("NFKC", char)
+    return bool(
+        len(folded) == 1
+        and folded != char
+        and (folded in _EXPLICIT_IGNORABLE or folded in _SYMBOL_SEPARATOR_CHARS)
+    )
+
+
+def _is_in_token_separator(char: str) -> bool:
+    """R6-A01：数字/ASCII token 内部允许被剥离的分隔符（零宽/破折号/波浪号/省略号）。"""
+    if char in _SYMBOL_SEPARATOR_CHARS:
+        return True
+    return unicodedata.category(char) in {"Cf", "Cc", "Cs"}
 
 
 def normalize_text(text: str | None) -> str:
@@ -103,7 +139,38 @@ def normalize_text(text: str | None) -> str:
     if not text:
         return ""
     return "".join(
-        char for char in str(text) if not _is_ignorable_char(char)
+        _fold_char(char) for char in str(text) if not _is_ignorable_char(char)
+    ).lower()
+
+
+def normalize_date_text(text: str | None) -> str:
+    """R6-A01：日期匹配归一化：剥离零宽/控制字符，各类破折号/负号统一为 ``-``。"""
+    if not text:
+        return ""
+    chars: list[str] = []
+    for char in unicodedata.normalize("NFKC", str(text)):
+        if char in _DATE_DASH_CHARS or unicodedata.category(char) == "Pd":
+            chars.append("-")
+            continue
+        if unicodedata.category(char) in {"Cf", "Cc", "Cs"}:
+            continue
+        chars.append(char)
+    return re.sub(r"-{2,}", "-", "".join(chars)).lower()
+
+
+def normalize_for_token_match(text: str | None) -> str:
+    """R6-A01：数字/ASCII token 匹配专用归一化。
+
+    剥离零宽/不可见字符及 token 内部破折号/波浪号/省略号（``1\\u200b0`` /
+    ``1…0`` / ``1—0`` / ``1~0`` → ``10``），同时保留括号/逗号等结构标点作为
+    token 边界，避免 ``A2024001（2026-10）`` 被粘连而误伤整词边界。
+    """
+    if not text:
+        return ""
+    return "".join(
+        _fold_char(char)
+        for char in str(text)
+        if not _is_in_token_separator(char)
     ).lower()
 
 
@@ -144,12 +211,14 @@ def candidate_in(candidate: str, normalized_text: str, *, raw_text: str | None =
     if not candidate:
         return False
     if _NUMERIC_TOKEN.match(candidate):
-        lowered = str(raw_text if raw_text is not None else normalized_text).lower()
-        if _token_boundary_match(lowered, candidate.lower()):
+        token_text = normalize_for_token_match(
+            raw_text if raw_text is not None else normalized_text
+        )
+        if _token_boundary_match(token_text, candidate.lower()):
             return True
         # 千分位金额：1,234.50 需能命中 1234.50
-        if "," in lowered:
-            return _token_boundary_match(lowered.replace(",", ""), candidate.lower())
+        if "," in token_text:
+            return _token_boundary_match(token_text.replace(",", ""), candidate.lower())
         return False
     return candidate in normalized_text
 
@@ -229,7 +298,7 @@ def _normalize_with_index(text: str) -> tuple[str, list[int]]:
     for index, char in enumerate(str(text or "")):
         if _is_ignorable_char(char):
             continue
-        lowered = char.lower()
+        lowered = _fold_char(char).lower()
         if len(lowered) == 1:
             chars.append(lowered)
             index_map.append(index)
@@ -245,22 +314,42 @@ def _format_token_match(
     stripped: str,
     lowered: str,
 ) -> str | None:
-    """数字 / ASCII 整词匹配（保留原边界语义，并复用紧邻否定判断）。"""
+    """数字 / ASCII 整词匹配（R6-A01：统一归一化基座 + 保留整词边界与紧邻否定）。"""
     token = stripped.lower()
+    token_text = normalize_for_token_match(lowered)
+    if _unnegated_token_hit(token_text, token):
+        return term_text
+    if "," in token_text and _unnegated_token_hit(token_text.replace(",", ""), token):
+        return term_text
+    return None
+
+
+def _unnegated_token_hit(text: str, token: str) -> bool:
     regex = re.compile(
         r"(?<![0-9A-Za-z_.])" + re.escape(token) + r"(?![0-9A-Za-z_.])"
     )
-    for match in regex.finditer(lowered):
-        prefix = normalize_text(lowered[max(0, match.start() - 16) : match.start()])
+    for match in regex.finditer(text):
+        prefix = normalize_text(text[max(0, match.start() - 16) : match.start()])
         if not _is_immediately_negated(prefix):
-            return term_text
-    if "," in lowered:
-        compact = lowered.replace(",", "")
-        for match in regex.finditer(compact):
-            prefix = normalize_text(compact[max(0, match.start() - 16) : match.start()])
-            if not _is_immediately_negated(prefix):
-                return term_text
-    return None
+            return True
+    return False
+
+
+_ANSWER_NUMBER_RE = re.compile(r"(?<![0-9A-Za-z_.])-?\d+(?:,\d{3})*(?:\.\d+)?")
+
+
+def iter_unnegated_numbers(text: str) -> list[Decimal]:
+    """R6-A01 / R6-A02：提取文本中未被紧邻否定的数值（统一 token 归一化基座）。"""
+    token_text = normalize_for_token_match(text)
+    values: list[Decimal] = []
+    for match in _ANSWER_NUMBER_RE.finditer(token_text):
+        parsed = to_decimal(match.group(0))
+        if parsed is None:
+            continue
+        prefix = normalize_text(token_text[max(0, match.start() - 16) : match.start()])
+        if not _is_immediately_negated(prefix):
+            values.append(parsed)
+    return values
 
 
 def _ends_with_negation(prefix: str) -> bool:

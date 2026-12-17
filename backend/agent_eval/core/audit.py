@@ -112,7 +112,11 @@ def sanitize_audit_detail(detail: dict[str, Any] | None) -> dict[str, Any] | Non
     """
     if detail is None:
         return None
-    from agent_eval.services.approvals.handlers.base import is_secret_key, redact_payload
+    from agent_eval.services.approvals.handlers.base import (
+        is_non_sensitive_numeric_key,
+        is_secret_key,
+        redact_payload,
+    )
 
     def _post(node: Any) -> Any:
         if isinstance(node, dict):
@@ -120,10 +124,19 @@ def sanitize_audit_detail(detail: dict[str, Any] | None) -> dict[str, Any] | Non
             for key, value in node.items():
                 key_text = str(key)
                 normalized = _normalized_audit_key(key_text)
+                is_whitelisted_numeric = (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and is_non_sensitive_numeric_key(key_text)
+                )
+                is_maskable_value = isinstance(value, (str, dict, list)) or (
+                    isinstance(value, (int, float)) and not isinstance(value, bool)
+                )
                 if (
                     normalized not in _AUDIT_NON_SENSITIVE_NORMALIZED
+                    and not is_whitelisted_numeric
                     and not isinstance(value, bool)
-                    and isinstance(value, (str, dict, list))
+                    and is_maskable_value
                     and value not in (None, "")
                     and not is_placeholder(value)
                     and not is_template_reference(value)

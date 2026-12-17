@@ -54,6 +54,7 @@ SENSITIVE_KEY_TOKENS: frozenset[str] = frozenset(
         "bearer",
         "access",
         "sessionid",
+        "pin",
     }
 )
 
@@ -65,6 +66,7 @@ SENSITIVE_KEY_EXACT: frozenset[str] = frozenset(
         "signature",
         "accesstoken",
         "access_token",
+        "pin",
     }
 )
 
@@ -279,10 +281,10 @@ def _mask_delimited_params(section: str, *, separators: str = "&;") -> str:
 
 
 def _mask_path_matrix(path: str) -> str:
-    """掩码 URL path 中 ``;``（含编码 ``%3B``/``%26``）矩阵参数里的敏感键值（R5-A05）。"""
-    if not path or not re.search(r";|%3[bB]|%26", path):
+    """掩码 URL path 中 ``;`` / ``&``（含编码 ``%3B``/``%26``）矩阵参数里的敏感键值（R5-A05 / R6-A06）。"""
+    if not path or not re.search(r";|&|%3[bB]|%26", path):
         return path
-    parts = re.split(r"(;|%3[bB]|%26)", path)
+    parts = re.split(r"(;|&|%3[bB]|%26)", path)
     masked_parts: list[str] = []
     for index, part in enumerate(parts):
         if index % 2 == 1 or index == 0:
