@@ -19,7 +19,7 @@ JSONL 导出（kind 区分 meta / row）：行数据不做任何截断，完整�
 from __future__ import annotations
 
 import json
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import AsyncIterator
 from datetime import datetime
 from io import BytesIO
@@ -120,6 +120,158 @@ def _avg(rows: list[dict[str, Any]], key: str) -> float | None:
     return round(mean(values), 2) if values else None
 
 
+def _distribution_text(counter: Counter[str]) -> str:
+    if not counter:
+        return "—"
+    return "、".join(f"{value}×{count}" for value, count in counter.most_common())
+
+
+class CaseHistoryStatsAccumulator:
+    """流式/预聚合用统计累加器（R4-A11），输出与 :func:`summarize_case_history` 完全同口径。"""
+
+    def __init__(self, *, near_window: int = NEAR_WINDOW) -> None:
+        self.near_window = max(0, int(near_window))
+        self._total = 0
+        self._scored = 0
+        self._pass = 0
+        self._fail = 0
+        self._score_sum = 0.0
+        self._score_count = 0
+        self._max_score: float | None = None
+        self._min_score: float | None = None
+        self._latency_sum = 0.0
+        self._latency_count = 0
+        self._max_latency: float | None = None
+        self._started_count = 0
+        self._first_started: str | None = None
+        self._last_started: str | None = None
+        self._versions: Counter[str] = Counter()
+        self._sources: Counter[str] = Counter()
+        self._environments: Counter[str] = Counter()
+        self._near: deque[dict[str, Any]] = deque(maxlen=self.near_window or 0)
+
+    def add(self, row: dict[str, Any]) -> None:
+        self._total += 1
+        if _is_scored(row):
+            self._scored += 1
+            if row.get("pass_flag") == "是":
+                self._pass += 1
+            elif row.get("pass_flag") == "否":
+                self._fail += 1
+        score = row.get("total_score")
+        if score is not None:
+            value = float(score)
+            self._score_sum += value
+            self._score_count += 1
+            self._max_score = value if self._max_score is None else max(self._max_score, value)
+            self._min_score = value if self._min_score is None else min(self._min_score, value)
+        latency = row.get("latency_ms")
+        if latency is not None:
+            value = float(latency)
+            self._latency_sum += value
+            self._latency_count += 1
+            self._max_latency = (
+                value if self._max_latency is None else max(self._max_latency, value)
+            )
+        started = row.get("started_at")
+        if started:
+            self._started_count += 1
+            if self._first_started is None:
+                self._first_started = str(started)
+            self._last_started = str(started)
+        for key, counter in (
+            ("case_version", self._versions),
+            ("source", self._sources),
+            ("environment_name", self._environments),
+        ):
+            value = row.get(key)
+            if value is not None:
+                counter[str(value)] += 1
+        if self.near_window > 0:
+            self._near.append(
+                {
+                    "status_code": row.get("status_code"),
+                    "pass_flag": row.get("pass_flag"),
+                    "total_score": row.get("total_score"),
+                    "latency_ms": row.get("latency_ms"),
+                }
+            )
+
+    def result(self) -> dict[str, Any]:
+        near = list(self._near)
+        near_scored = [row for row in near if _is_scored(row)]
+        near_pass_rate = _pass_rate(near)
+        flaky = len(near_scored) >= 3 and 0 < near_pass_rate < 100
+        stability = (
+            "波动 / Flaky（近窗口内既有通过也有失败）"
+            if flaky
+            else (
+                "稳定（近窗口全部通过）"
+                if near_scored and near_pass_rate == 100
+                else (
+                    "存在失败（近窗口全部失败）"
+                    if near_scored
+                    else "样本不足（近窗口无有判定执行）"
+                )
+            )
+        )
+        span_days: str | None = None
+        if self._started_count >= 2 and self._first_started and self._last_started:
+            try:
+                first = datetime.strptime(self._first_started, "%Y-%m-%d %H:%M:%S")
+                last = datetime.strptime(self._last_started, "%Y-%m-%d %H:%M:%S")
+                span_days = f"{(last - first).total_seconds() / 86400:.1f} 天"
+            except ValueError:
+                span_days = None
+        pass_rate = (
+            round(self._pass / self._scored * 100, 2) if self._scored else 0.0
+        )
+        avg_score = (
+            round(self._score_sum / self._score_count, 2)
+            if self._score_count
+            else None
+        )
+        avg_latency = (
+            round(self._latency_sum / self._latency_count, 2)
+            if self._latency_count
+            else None
+        )
+        near_avg_score = _avg(near, "total_score")
+        near_avg_latency = _avg(near, "latency_ms")
+        return {
+            "total": self._total,
+            "scored_count": self._scored,
+            "no_verdict_count": self._total - self._scored,
+            "pass_count": self._pass,
+            "fail_count": self._fail,
+            "pass_rate": pass_rate,
+            "avg_score": avg_score,
+            "max_score": self._max_score,
+            "min_score": self._min_score,
+            "avg_latency_ms": avg_latency,
+            "max_latency_ms": self._max_latency,
+            "first_started_at": self._first_started,
+            "last_started_at": self._last_started,
+            "span_days": span_days,
+            "version_distribution": _distribution_text(self._versions),
+            "source_distribution": _distribution_text(self._sources),
+            "environment_distribution": _distribution_text(self._environments),
+            "near_total": len(near),
+            "near_pass_rate": near_pass_rate,
+            "near_avg_score": near_avg_score,
+            "near_avg_latency_ms": near_avg_latency,
+            "near_sequence": "".join(
+                "✓"
+                if row.get("pass_flag") == "是"
+                else ("✗" if row.get("pass_flag") == "否" else "－")
+                for row in near
+            )
+            or None,
+            "flaky": flaky,
+            "stability": stability,
+        }
+
+
 def summarize_case_history(
     rows: list[dict[str, Any]], *, near_window: int = NEAR_WINDOW
 ) -> dict[str, Any]:
@@ -128,61 +280,10 @@ def summarize_case_history(
     口径与 /cases/{id}/trend 对齐：通过率分母为「有判定」的执行
     （pass_flag 非空，执行中 / 无裁判的记录不计入）。
     """
-    near = rows[-near_window:] if near_window > 0 else []
-    scored = [row for row in rows if _is_scored(row)]
-    near_scored = [row for row in near if _is_scored(row)]
-    scores = [float(row["total_score"]) for row in rows if row.get("total_score") is not None]
-    latencies = [float(row["latency_ms"]) for row in rows if row.get("latency_ms") is not None]
-    near_pass_rate = _pass_rate(near)
-    flaky = len(near_scored) >= 3 and 0 < near_pass_rate < 100
-    stability = (
-        "波动 / Flaky（近窗口内既有通过也有失败）"
-        if flaky
-        else (
-            "稳定（近窗口全部通过）"
-            if near_scored and near_pass_rate == 100
-            else ("存在失败（近窗口全部失败）" if near_scored else "样本不足（近窗口无有判定执行）")
-        )
-    )
-    started_values = [row.get("started_at") for row in rows if row.get("started_at")]
-    span_days: str | None = None
-    if len(started_values) >= 2:
-        try:
-            first = datetime.strptime(str(started_values[0]), "%Y-%m-%d %H:%M:%S")
-            last = datetime.strptime(str(started_values[-1]), "%Y-%m-%d %H:%M:%S")
-            span_days = f"{(last - first).total_seconds() / 86400:.1f} 天"
-        except ValueError:
-            span_days = None
-    return {
-        "total": len(rows),
-        "scored_count": len(scored),
-        "no_verdict_count": len(rows) - len(scored),
-        "pass_count": sum(1 for row in scored if row.get("pass_flag") == "是"),
-        "fail_count": sum(1 for row in scored if row.get("pass_flag") == "否"),
-        "pass_rate": _pass_rate(rows),
-        "avg_score": _avg(rows, "total_score"),
-        "max_score": max(scores) if scores else None,
-        "min_score": min(scores) if scores else None,
-        "avg_latency_ms": _avg(rows, "latency_ms"),
-        "max_latency_ms": max(latencies) if latencies else None,
-        "first_started_at": started_values[0] if started_values else None,
-        "last_started_at": started_values[-1] if started_values else None,
-        "span_days": span_days,
-        "version_distribution": _distribution(rows, "case_version"),
-        "source_distribution": _distribution(rows, "source"),
-        "environment_distribution": _distribution(rows, "environment_name"),
-        "near_total": len(near),
-        "near_pass_rate": near_pass_rate,
-        "near_avg_score": _avg(near, "total_score"),
-        "near_avg_latency_ms": _avg(near, "latency_ms"),
-        "near_sequence": "".join(
-            "✓" if row.get("pass_flag") == "是" else ("✗" if row.get("pass_flag") == "否" else "－")
-            for row in near
-        )
-        or None,
-        "flaky": flaky,
-        "stability": stability,
-    }
+    accumulator = CaseHistoryStatsAccumulator(near_window=near_window)
+    for row in rows:
+        accumulator.add(row)
+    return accumulator.result()
 
 
 # ---------------------------------------------------------------- Excel
@@ -286,6 +387,43 @@ def _case_overview_sections(
     ]
 
 
+def case_history_notes_sections() -> list[tuple[str, list[tuple[str, Any]]]]:
+    """单用例历史导出口径说明页（完整版与流式版共用，R4-A11）。"""
+    return [
+        (
+            "统计口径",
+            [
+                ("行粒度", "一行 = 该用例的一次执行记录（含失败重试的全部尝试，按用例区分）"),
+                ("排序与序号", "按执行时间升序排列，「序号」即历史第 N 次执行"),
+                ("通过率分母", "只统计有判定结果的执行（pass_flag 非空）；执行中 / 未出裁判的记录不计入"),
+                ("草稿试跑", "默认排除（与用例趋势接口口径一致）；include_sandbox=true 时包含"),
+                ("稳定性判定", "近窗口内有判定的执行 ≥3 次且通过率在 (0,100) 区间 → 波动 / Flaky"),
+                ("用例版本", "每行取执行时绑定的 case_version；版本分布可判断失败是否由用例改版引入"),
+            ],
+        ),
+        (
+            "列说明",
+            [
+                ("执行状态 / 是否通过", "颜色填充：绿=通过、红=失败、黄=告警类（幸运通过 / 压线）"),
+                ("总分", "红→黄→绿色阶（0→60→100），一眼看出分数趋势"),
+                ("期望答案(执行时)", "取自该次执行的用例快照；用例改版后期望可能变化"),
+                ("裁判结论 / 错误标签", "聚合裁决备注，缺失时回退各裁判归因说明"),
+                ("未命中事实 / 规则未过项", "Must 事实未命中清单与规则硬校验失败项"),
+                ("末轮问答摘录 / 关键SQL摘录", "截断保留前 500 字符，完整内容见 JSONL 导出"),
+                ("建议排查方向", "由确定性规则生成（环境异常 / 幸运通过 / 事实未命中等），不调用 LLM"),
+            ],
+        ),
+        (
+            "导出说明",
+            [
+                ("Excel 截断", "单元格上限 32767 字符，超长字段（轮次轨迹等）截断加「…(已截断)」标记"),
+                ("JSONL 不截断", "format=jsonl 导出完整字段（轮次轨迹 / 裁决明细 / 用例快照）"),
+                ("超链接", "执行号 → /trace?execution=…；Trace UID → /trace?trace_uid=…"),
+            ],
+        ),
+    ]
+
+
 def build_case_history_xlsx(
     case: TestCase,
     rows: list[dict[str, Any]],
@@ -340,42 +478,7 @@ def build_case_history_xlsx(
 
     # ---- 第 3 页：口径说明 ----
     notes = workbook.create_sheet("口径说明")
-    write_overview(
-        notes,
-        [
-            (
-                "统计口径",
-                [
-                    ("行粒度", "一行 = 该用例的一次执行记录（含失败重试的全部尝试，按用例区分）"),
-                    ("排序与序号", "按执行时间升序排列，「序号」即历史第 N 次执行"),
-                    ("通过率分母", "只统计有判定结果的执行（pass_flag 非空）；执行中 / 未出裁判的记录不计入"),
-                    ("草稿试跑", "默认排除（与用例趋势接口口径一致）；include_sandbox=true 时包含"),
-                    ("稳定性判定", "近窗口内有判定的执行 ≥3 次且通过率在 (0,100) 区间 → 波动 / Flaky"),
-                    ("用例版本", "每行取执行时绑定的 case_version；版本分布可判断失败是否由用例改版引入"),
-                ],
-            ),
-            (
-                "列说明",
-                [
-                    ("执行状态 / 是否通过", "颜色填充：绿=通过、红=失败、黄=告警类（幸运通过 / 压线）"),
-                    ("总分", "红→黄→绿色阶（0→60→100），一眼看出分数趋势"),
-                    ("期望答案(执行时)", "取自该次执行的用例快照；用例改版后期望可能变化"),
-                    ("裁判结论 / 错误标签", "聚合裁决备注，缺失时回退各裁判归因说明"),
-                    ("未命中事实 / 规则未过项", "Must 事实未命中清单与规则硬校验失败项"),
-                    ("末轮问答摘录 / 关键SQL摘录", "截断保留前 500 字符，完整内容见 JSONL 导出"),
-                    ("建议排查方向", "由确定性规则生成（环境异常 / 幸运通过 / 事实未命中等），不调用 LLM"),
-                ],
-            ),
-            (
-                "导出说明",
-                [
-                    ("Excel 截断", "单元格上限 32767 字符，超长字段（轮次轨迹等）截断加「…(已截断)」标记"),
-                    ("JSONL 不截断", "format=jsonl 导出完整字段（轮次轨迹 / 裁决明细 / 用例快照）"),
-                    ("超链接", "执行号 → /trace?execution=…；Trace UID → /trace?trace_uid=…"),
-                ],
-            ),
-        ],
-    )
+    write_overview(notes, case_history_notes_sections())
 
     buffer = BytesIO()
     workbook.save(buffer)
@@ -460,9 +563,31 @@ async def iter_case_history_jsonl(
     exported_by: str | None = None,
     exported_at: datetime | None = None,
     row_count: int | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
-    """逐行产出单用例历史执行 JSONL；meta 先行，行数据按游标批次生成。"""
+    """逐行产出单用例历史执行 JSONL；meta 先行，行数据按游标批次生成。
+
+    R4-A11：``meta.stats`` 必须为完整统计而非 ``null``。API 层会在流式输出前
+    用轻量 SQL/流式预聚合计算并传入 ``stats``；未传入时仅在内存中缓冲一次以
+    兜底计算（保持向后兼容，不输出 ``null``）。
+    """
     exported_at = exported_at or datetime.now()
+    row_source: AsyncIterator[dict[str, Any]] = rows
+    if stats is None:
+        buffered: list[dict[str, Any]] = []
+        async for item in rows:
+            buffered.append(item)
+        stats = summarize_case_history(buffered)
+        if row_count is None:
+            row_count = len(buffered)
+
+        async def _replay() -> AsyncIterator[dict[str, Any]]:
+            for item in buffered:
+                yield item
+
+        row_source = _replay()
+    elif row_count is None:
+        row_count = stats.get("total")
     yield (
         _dump_line(
             _build_meta(
@@ -471,12 +596,12 @@ async def iter_case_history_jsonl(
                 exported_by=exported_by,
                 exported_at=exported_at,
                 row_count=row_count,
-                stats=None,
+                stats=stats,
             )
         )
         + "\n"
     )
     index = 0
-    async for item in rows:
+    async for item in row_source:
         index += 1
         yield _dump_line(_row_record(item, index)) + "\n"

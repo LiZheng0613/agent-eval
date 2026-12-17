@@ -186,6 +186,9 @@ class _TicketClient:
     async def download_ticket(self):
         return {"ticket": "ticket-123", "expires_in": 60}
 
+    async def export_preflight(self, target, target_id):
+        return {"ok": True, "target": target, "target_id": target_id}
+
 
 @pytest.mark.asyncio
 async def test_export_xlsx_uses_dedicated_download_base(monkeypatch) -> None:

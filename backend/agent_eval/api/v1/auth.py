@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_eval.core.authz import is_platform_admin
+from agent_eval.core.authz import effective_permissions, is_platform_admin
 from agent_eval.core.client_ip import resolve_client_ip
 from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser, current_project_id_var
@@ -24,6 +26,8 @@ from agent_eval.core.security import (
     load_user_auth,
 )
 from agent_eval.db.session import get_db
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase
 from agent_eval.models.user import SysUser
 from agent_eval.schemas.auth import (
     ChangePasswordRequest,
@@ -323,6 +327,51 @@ async def me(
         # 仅真实超管（非令牌）回显 SYSTEM_ADMIN；受限 ae_adm_ 不得被识别为管理员身份
         role=primary_role,
     )
+
+
+@router.get("/export-preflight", summary="导出权限与目标存在性预检")
+async def export_preflight(
+    target: Literal["task_results", "task_rounds", "case_executions"] = Query(...),
+    target_id: int = Query(..., gt=0),
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """R4-A08：MCP 工具签发短时下载票据前的权限与目标存在性预检。
+
+    与真实导出接口保持同一权限口径并在当前项目 RLS 上下文内校验目标存在性：
+    无导出权限返回 403，目标不存在 / 跨项目返回 404，绝不先签发带票链接。
+    """
+    permissions = effective_permissions(user)
+    if target in {"task_results", "task_rounds"}:
+        if "task:export" not in permissions:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="没有执行该操作的权限",
+            )
+        exists = await db.scalar(
+            select(BatchTask.id).where(BatchTask.id == int(target_id))
+        )
+        if exists is None:
+            raise NotFoundError("批量任务不存在")
+    else:
+        # 与 /cases/{id}/export/executions 真实路由一致：模块读权限 case:read +
+        # 任一导出权限（execution:export / case:export）。
+        if "case:read" not in permissions or not permissions.intersection(
+            {"execution:export", "case:export"}
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="没有执行该操作的权限",
+            )
+        exists = await db.scalar(
+            select(TestCase.id).where(
+                TestCase.id == int(target_id),
+                TestCase.deleted_at.is_(None),
+            )
+        )
+        if exists is None:
+            raise NotFoundError("测试用例不存在或已删除")
+    return {"ok": True, "target": target, "target_id": int(target_id)}
 
 
 @router.post("/download-ticket", summary="创建导出下载凭证")

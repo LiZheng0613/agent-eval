@@ -1,17 +1,17 @@
 """大数据量 Excel 导出：openpyxl write-only + 磁盘临时文件。
 
 普通报表继续走 ``execution_excel`` / ``case_history_report`` 的完整样式渲染；
-当行数超过阈值时，API 切换到本模块：
+API 导出固定走本模块的 write-only 流式路径：
 - ``Workbook(write_only=True)`` 逐行写盘，不把所有单元格留在内存；
-- 工作表直接写临时文件，响应再用 FileResponse 流式回传；
-- 保留核心列、状态底色、超链接与自动筛选，超大数据下优先保证内存安全。
+- 概览/统计/口径说明与完整版保持同一口径（R4-A11），边读边聚合；
+- 问题清单按完整集合排序输出并保留下拉校验；
+- 保留核心列、状态底色、超链接，超大数据下优先保证内存安全。
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from typing import Any
@@ -24,23 +24,35 @@ from openpyxl.utils import get_column_letter
 from agent_eval.models.task import BatchTask
 from agent_eval.models.test_case import TestCase
 from agent_eval.schemas.task import TaskMetrics
-from agent_eval.services.io.case_history_report import CASE_HISTORY_COLUMNS
+from agent_eval.services.io.case_history_report import (
+    CASE_HISTORY_COLUMNS,
+    CaseHistoryStatsAccumulator,
+    _case_overview_sections,
+    case_history_notes_sections,
+)
 from agent_eval.services.io.execution_excel import (
+    ERROR_KIND_LABELS,
     HEADER_ALIGNMENT,
     HEADER_FILL,
     HEADER_FONT,
     ISSUE_COLUMNS,
     LINK_FONT,
+    MANUAL_ISSUE_TYPE_LABELS,
+    OWNERSHIP_OPTIONS,
     RESULT_KEY_COLUMNS,
+    ROOT_CAUSE_LABELS,
     STATUS_FILLS,
     TASK_RESULT_COLUMNS,
     WRAP_ALIGNMENT,
+    _overview_sections,
     _raw_rows,
     _result_key_rows,
+    apply_dropdown,
     build_issue_rows,
     cell_text,
     exec_url_builder,
-    format_datetime,
+    issue_candidate_meta,
+    task_results_notes_sections,
     trace_url_builder,
 )
 
@@ -104,62 +116,92 @@ def _append_overview(worksheet: Any, sections: list[tuple[str, list[tuple[str, A
             worksheet.append([_cell(worksheet, label, font=Font(bold=True, size=10)), _cell(worksheet, value)])
 
 
-def _task_overview_sections(
-    task: BatchTask,
-    metrics: TaskMetrics,
-    *,
-    environment_name: str | None,
-    scope_label: str,
-    exported_by: str | None,
-    exported_at: datetime,
-    total_rows: int,
-    counters: dict[str, Any],
-) -> list[tuple[str, list[tuple[str, Any]]]]:
-    return [
-        (
-            "基本信息",
-            [
-                ("任务 ID", task.id),
-                ("任务编号", task.code),
-                ("任务名称", task.name),
-                ("任务状态", task.status),
-                ("执行环境", environment_name),
-                ("导出范围", scope_label),
-                ("导出人", exported_by),
-                ("导出时间", format_datetime(exported_at)),
-                ("明细行数", total_rows),
-            ],
-        ),
-        (
-            "结果概览",
-            [
-                ("用例总数", metrics.total_cases),
-                ("已完成用例数", metrics.finished_cases),
-                ("通过数", metrics.status_distribution.PASS),
-                ("失败数", metrics.status_distribution.FAIL),
-                ("异常数", metrics.status_distribution.ERROR),
-                ("通过率(%)", metrics.pass_rate),
-                ("平均分", metrics.avg_score),
-                ("平均耗时(ms)", metrics.avg_latency_ms),
-                ("P95 耗时(ms)", metrics.p95_latency_ms),
-                ("总 Tokens", metrics.total_tokens),
-            ],
-        ),
-        (
-            "人工标记",
-            [
-                ("人工标记数", counters["manual"]),
-                ("幸运通过数", counters["lucky"]),
-                ("人工问题归属分布", _counter_text(counters["issue_types"])),
-                ("失败根因分布", _counter_text(counters["root_causes"])),
-                ("错误分类分布", _counter_text(counters["error_kinds"])),
-            ],
-        ),
-    ]
+def _distribution_text(counter: dict[str, int]) -> str:
+    return " · ".join(f"{key} {value}" for key, value in counter.items()) or "—"
 
 
-def _counter_text(counter: Counter[str]) -> str:
-    return " · ".join(f"{key} {value}" for key, value in counter.most_common()) or "—"
+class _TaskStreamAccumulator:
+    """任务结果流式导出期间边读边聚合概览/问题清单所需数据（R4-A11）。"""
+
+    def __init__(self, *, borderline_score: float) -> None:
+        self.borderline_score = borderline_score
+        self.version_info: dict[str, Any] = {
+            "simulator_template_version": None,
+            "judge_template_version": None,
+            "grader_version": None,
+            "judge_model": None,
+        }
+        self.quality: dict[str, Any] = {
+            "lucky_count": 0,
+            "manual_count": 0,
+            "issue_types": {},
+            "root_causes": {},
+            "error_kinds": {},
+            "self_check_done": 0,
+            "self_check_skipped": 0,
+            "self_check_error": 0,
+        }
+        self.issue_candidates: list[tuple[tuple[int, int, str], list[Any]]] = []
+
+    def add(self, row: dict[str, Any]) -> None:
+        for key in (
+            "simulator_template_version",
+            "judge_template_version",
+            "grader_version",
+        ):
+            if self.version_info.get(key) in (None, ""):
+                value = row.get(key)
+                if value not in (None, ""):
+                    self.version_info[key] = value
+        if not self.version_info.get("judge_model"):
+            judges = row.get("judges")
+            if isinstance(judges, list) and judges:
+                first = judges[0]
+                if isinstance(first, dict) and first.get("model_name"):
+                    self.version_info["judge_model"] = str(first["model_name"])
+
+        if (
+            row.get("manual_issue_type")
+            or row.get("manual_root_cause")
+            or row.get("manual_note")
+        ):
+            self.quality["manual_count"] += 1
+        if row.get("lucky_pass") == "是":
+            self.quality["lucky_count"] += 1
+        self_check = row.get("self_check_status_code")
+        if self_check == "DONE":
+            self.quality["self_check_done"] += 1
+        elif self_check == "SKIPPED":
+            self.quality["self_check_skipped"] += 1
+        elif self_check == "ERROR":
+            self.quality["self_check_error"] += 1
+
+        if str(row.get("status_code") or "") != "PASS":
+            for key, labels, bucket_key in (
+                ("manual_issue_type", MANUAL_ISSUE_TYPE_LABELS, "issue_types"),
+                ("root_cause", ROOT_CAUSE_LABELS, "root_causes"),
+                ("error_kind", ERROR_KIND_LABELS, "error_kinds"),
+            ):
+                value = row.get(key)
+                if value in (None, "", "否"):
+                    continue
+                text = labels.get(str(value), str(value)) if isinstance(value, str) else str(value)
+                bucket = self.quality[bucket_key]
+                bucket[text] = bucket.get(text, 0) + 1
+
+        meta = issue_candidate_meta(row, borderline_score=self.borderline_score)
+        if meta is not None:
+            issue_rows = build_issue_rows([row], borderline_score=self.borderline_score)
+            if issue_rows:
+                self.issue_candidates.append(((meta[0], meta[1], meta[2]), issue_rows[0]))
+
+    def quality_view(self) -> dict[str, Any]:
+        return {
+            **self.quality,
+            "issue_types": _distribution_text(self.quality["issue_types"]),
+            "root_causes": _distribution_text(self.quality["root_causes"]),
+            "error_kinds": _distribution_text(self.quality["error_kinds"]),
+        }
 
 
 async def write_task_results_workbook(
@@ -177,6 +219,7 @@ async def write_task_results_workbook(
     borderline_score: float = 70.0,
     history_rates: dict[int, str] | None = None,
     base_url: str = "",
+    plan_context: dict[str, Any] | None = None,
 ) -> None:
     """把任务结果写成 write-only 工作簿；行数据由异步游标逐批提供。"""
     workbook = Workbook(write_only=True)
@@ -198,41 +241,18 @@ async def write_task_results_workbook(
     issue_links = {key: value for key, value in hyperlinks.items() if value}
     result_links = dict(issue_links)
 
-    counters: dict[str, Any] = {
-        "manual": 0,
-        "lucky": 0,
-        "issue_types": Counter(),
-        "root_causes": Counter(),
-        "error_kinds": Counter(),
-    }
+    accumulator = _TaskStreamAccumulator(borderline_score=borderline_score)
     row_count = 0
-    issue_count = 0
 
     def _flush_batch(batch: list[dict[str, Any]]) -> None:
-        nonlocal row_count, issue_count
+        nonlocal row_count
         for row in batch:
             row_count += 1
-            if row.get("manual_issue_type") or row.get("manual_root_cause") or row.get("manual_note"):
-                counters["manual"] += 1
-            if row.get("lucky_pass") == "是":
-                counters["lucky"] += 1
-            if row.get("status_code") != "PASS":
-                if row.get("manual_issue_type"):
-                    counters["issue_types"][str(row["manual_issue_type"])] += 1
-                if row.get("root_cause"):
-                    counters["root_causes"][str(row["root_cause"])] += 1
-                if row.get("error_kind"):
-                    counters["error_kinds"][str(row["error_kind"])] += 1
+            accumulator.add(row)
 
             result_values = _result_key_rows([row])[0]
             result_values[0] = row_count
             _append_row(result_sheet, RESULT_KEY_COLUMNS, result_values, hyperlinks=result_links)
-            for issue_row in build_issue_rows(
-                [row], borderline_score=borderline_score, history_rates=history_rates
-            ):
-                issue_count += 1
-                issue_row[0] = issue_count
-                _append_row(issue_sheet, ISSUE_COLUMNS, issue_row, hyperlinks=issue_links)
             if raw_sheet is not None:
                 raw_values = _raw_rows([row])[0]
                 raw_values[0] = row_count
@@ -248,32 +268,49 @@ async def write_task_results_workbook(
     if pending:
         await asyncio.to_thread(_flush_batch, pending)
 
+    # 问题清单按完整集合排序口径输出，并恢复「问题归属」下拉校验。
+    sorted_issues = sorted(
+        accumulator.issue_candidates, key=lambda item: item[0]
+    )
+
+    def _flush_issues() -> None:
+        for index, (_sort_key, issue_row) in enumerate(sorted_issues, start=1):
+            values = list(issue_row)
+            values[0] = index
+            _append_row(issue_sheet, ISSUE_COLUMNS, values, hyperlinks=issue_links)
+
+    await asyncio.to_thread(_flush_issues)
+    apply_dropdown(
+        issue_sheet,
+        ISSUE_COLUMNS,
+        len(sorted_issues),
+        "问题归属",
+        OWNERSHIP_OPTIONS,
+    )
+
     _append_overview(
         overview,
-        _task_overview_sections(
+        _overview_sections(
             task,
             metrics,
+            [],
             environment_name=environment_name,
             scope_label=scope_label,
             exported_by=exported_by,
             exported_at=exported_at,
-            total_rows=total_rows,
-            counters=counters,
+            include_raw=include_raw,
+            plan_context=plan_context,
+            row_count=total_rows,
+            version_info=accumulator.version_info,
+            quality=accumulator.quality_view(),
         ),
     )
     _append_overview(
         notes_sheet,
-        [
-            (
-                "流式导出说明",
-                [
-                    ("生成方式", "大数据量 write-only 逐行写盘，内存占用与导出行数无关。"),
-                    ("列口径", "核心字段与普通 Excel 导出一致；超长文本按 Excel 上限截断。"),
-                    ("完整字段", "轮次轨迹 / 用例快照 / 自检报文等完整 JSON 请使用 JSONL 导出。"),
-                    ("实际行数", row_count),
-                ],
-            )
-        ],
+        task_results_notes_sections(
+            base_url=base_url,
+            borderline_score=borderline_score,
+        ),
     )
     try:
         await asyncio.to_thread(workbook.save, path)
@@ -308,11 +345,13 @@ async def write_case_history_workbook(
 
     row_count = 0
     history_columns = list(CASE_HISTORY_COLUMNS)
+    stats_accumulator = CaseHistoryStatsAccumulator()
 
     def _flush_history_batch(batch: list[dict[str, Any]]) -> None:
         nonlocal row_count
         for row in batch:
             row_count += 1
+            stats_accumulator.add(row)
             # 列顺序与 CASE_HISTORY_COLUMNS 一致；序号由导出位置生成。
             values = [
                 index if key == "seq" else row.get(key)
@@ -331,37 +370,18 @@ async def write_case_history_workbook(
     if pending:
         await asyncio.to_thread(_flush_history_batch, pending)
 
+    stats = stats_accumulator.result()
     _append_overview(
         overview,
-        [
-            (
-                "用例信息",
-                [
-                    ("用例 ID", case.id),
-                    ("用例编号", case.code),
-                    ("用例名称", case.name),
-                    ("当前版本", f"v{case.current_version}"),
-                    ("总执行次数", total_rows),
-                    ("数据口径", "全部历史执行" + ("（含草稿试跑）" if include_sandbox else "（不含草稿试跑）")),
-                    ("导出人", exported_by),
-                    ("导出时间", format_datetime(exported_at)),
-                ],
-            )
-        ],
+        _case_overview_sections(
+            case,
+            stats,
+            exported_by=exported_by,
+            exported_at=exported_at,
+            include_sandbox=include_sandbox,
+        ),
     )
-    _append_overview(
-        notes,
-        [
-            (
-                "流式导出说明",
-                [
-                    ("生成方式", "大数据量 write-only 逐行写盘，内存占用与导出行数无关。"),
-                    ("完整字段", "轮次轨迹 / 裁判明细 / 用例快照等完整 JSON 请使用 JSONL 导出。"),
-                    ("实际行数", row_count),
-                ],
-            )
-        ],
-    )
+    _append_overview(notes, case_history_notes_sections())
     try:
         await asyncio.to_thread(workbook.save, path)
     finally:

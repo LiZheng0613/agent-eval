@@ -330,6 +330,9 @@ class _TicketClient(FakeClient):
     async def download_ticket(self) -> dict[str, Any]:
         return {"ticket": "ticket-123", "expires_in": 60}
 
+    async def export_preflight(self, target: str, target_id: int) -> dict[str, Any]:
+        return {"ok": True, "target": target, "target_id": target_id}
+
 
 @pytest.mark.asyncio
 async def test_a42_task_export_info_defaults_and_summary(monkeypatch: pytest.MonkeyPatch) -> None:

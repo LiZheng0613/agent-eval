@@ -560,3 +560,12 @@ class InternalBackendClient:
         """签发 60 秒下载凭证，用于生成浏览器可直点的 Excel 导出链接。"""
         result = await self.request_json("POST", "/auth/download-ticket")
         return dict(result or {})
+
+    async def export_preflight(self, target: str, target_id: int) -> dict[str, Any]:
+        """R4-A08：签发下载票据前预检导出权限与目标存在性（403/404 直接抛错）。"""
+        result = await self.request_json(
+            "GET",
+            "/auth/export-preflight",
+            params={"target": target, "target_id": int(target_id)},
+        )
+        return dict(result or {})

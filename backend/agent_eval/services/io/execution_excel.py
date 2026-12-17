@@ -822,7 +822,7 @@ def apply_dropdown(
     header: str,
     options: list[str],
 ) -> None:
-    """给某列加下拉校验（问题归属等人工跟进字段）。"""
+    """给某列加下拉校验（问题归属等人工跟进字段）；兼容普通与 write-only 工作表。"""
     names = [c[1] for c in columns]
     if header not in names or row_count < 1:
         return
@@ -830,7 +830,10 @@ def apply_dropdown(
     validation = DataValidation(
         type="list", formula1='"' + ",".join(options) + '"', allow_blank=True
     )
-    sheet.add_data_validation(validation)
+    if hasattr(sheet, "add_data_validation"):
+        sheet.add_data_validation(validation)
+    else:  # openpyxl Workbook(write_only=True)
+        sheet.data_validations.append(validation)
     validation.add(f"{letter}2:{letter}{row_count + 1}")
 
 
@@ -892,8 +895,49 @@ def _overview_sections(
     exported_at: datetime,
     include_raw: bool,
     plan_context: dict[str, Any] | None,
+    row_count: int | None = None,
+    version_info: dict[str, Any] | None = None,
+    quality: dict[str, Any] | None = None,
 ) -> list[tuple[str, list[tuple[str, Any]]]]:
+    """完整版执行概览分区（R4-A11：普通与流式导出共用同一口径）。
+
+    ``row_count`` / ``version_info`` / ``quality`` 允许流式写入端传入边读边算的
+    聚合结果，避免为了概览把全量行驻留内存，同时保持概览字段完全一致。
+    """
     distribution = metrics.status_distribution
+    if version_info is None:
+        version_info = {
+            "simulator_template_version": first_value(rows, "simulator_template_version"),
+            "judge_template_version": first_value(rows, "judge_template_version"),
+            "grader_version": first_value(rows, "grader_version"),
+            "judge_model": judge_model_name(rows),
+        }
+    if quality is None:
+        quality = {
+            "lucky_count": sum(1 for r in rows if r.get("lucky_pass") == "是"),
+            "manual_count": sum(
+                1
+                for r in rows
+                if r.get("manual_issue_type")
+                or r.get("manual_root_cause")
+                or r.get("manual_note")
+            ),
+            "issue_types": distribution_text(
+                rows, "manual_issue_type", MANUAL_ISSUE_TYPE_LABELS
+            ),
+            "root_causes": distribution_text(rows, "root_cause", ROOT_CAUSE_LABELS),
+            "error_kinds": distribution_text(rows, "error_kind", ERROR_KIND_LABELS),
+            "self_check_done": sum(
+                1 for r in rows if r.get("self_check_status_code") == "DONE"
+            ),
+            "self_check_skipped": sum(
+                1 for r in rows if r.get("self_check_status_code") == "SKIPPED"
+            ),
+            "self_check_error": sum(
+                1 for r in rows if r.get("self_check_status_code") == "ERROR"
+            ),
+        }
+    total_row_count = len(rows) if row_count is None else int(row_count)
     sections: list[tuple[str, list[tuple[str, Any]]]] = [
         (
             "基本信息",
@@ -924,10 +968,13 @@ def _overview_sections(
         (
             "版本信息",
             [
-                ("模拟器模板版本", first_value(rows, "simulator_template_version")),
-                ("裁判模板版本", first_value(rows, "judge_template_version")),
-                ("判分器版本", first_value(rows, "grader_version")),
-                ("裁判模型", judge_model_name(rows)),
+                (
+                    "模拟器模板版本",
+                    version_info.get("simulator_template_version"),
+                ),
+                ("裁判模板版本", version_info.get("judge_template_version")),
+                ("判分器版本", version_info.get("grader_version")),
+                ("裁判模型", version_info.get("judge_model")),
             ],
         ),
         (
@@ -979,32 +1026,14 @@ def _overview_sections(
         (
             "质量辅助",
             [
-                ("幸运通过数", sum(1 for r in rows if r.get("lucky_pass") == "是")),
-                (
-                    "人工标记数",
-                    sum(
-                        1
-                        for r in rows
-                        if r.get("manual_issue_type")
-                        or r.get("manual_root_cause")
-                        or r.get("manual_note")
-                    ),
-                ),
-                ("人工问题归属分布", distribution_text(rows, "manual_issue_type", MANUAL_ISSUE_TYPE_LABELS)),
-                ("失败根因分布", distribution_text(rows, "root_cause", ROOT_CAUSE_LABELS)),
-                ("错误分类分布", distribution_text(rows, "error_kind", ERROR_KIND_LABELS)),
-                (
-                    "追问自检已追问数",
-                    sum(1 for r in rows if r.get("self_check_status_code") == "DONE"),
-                ),
-                (
-                    "追问自检未触发数",
-                    sum(1 for r in rows if r.get("self_check_status_code") == "SKIPPED"),
-                ),
-                (
-                    "追问自检失败数",
-                    sum(1 for r in rows if r.get("self_check_status_code") == "ERROR"),
-                ),
+                ("幸运通过数", quality.get("lucky_count", 0)),
+                ("人工标记数", quality.get("manual_count", 0)),
+                ("人工问题归属分布", quality.get("issue_types", "—")),
+                ("失败根因分布", quality.get("root_causes", "—")),
+                ("错误分类分布", quality.get("error_kinds", "—")),
+                ("追问自检已追问数", quality.get("self_check_done", 0)),
+                ("追问自检未触发数", quality.get("self_check_skipped", 0)),
+                ("追问自检失败数", quality.get("self_check_error", 0)),
                 ("任务错误信息", task.error_message),
             ],
         ),
@@ -1016,7 +1045,7 @@ def _overview_sections(
             "导出信息",
             [
                 ("导出范围", scope_label),
-                ("明细行数", len(rows)),
+                ("明细行数", total_row_count),
                 (
                     "原始明细",
                     "已包含" if include_raw else "未包含（导出时勾选「包含原始明细」可附加）",
@@ -1030,7 +1059,73 @@ def _overview_sections(
     return sections
 
 
+def task_results_notes_sections(
+    *,
+    base_url: str = "",
+    borderline_score: float = 70.0,
+) -> list[tuple[str, list[tuple[str, Any]]]]:
+    """任务结果导出口径说明页（完整版与流式版共用，R4-A11）。"""
+    return [
+        (
+            "口径速览",
+            [
+                ("通过率分母", "只统计已产生终态结果的执行；执行中 / 等待中不计入。"),
+                ("尝试口径", "默认每用例取最新一次尝试，失败自动重跑不重复计数；导出时可展开全部尝试。"),
+                (
+                    "风险类型",
+                    "失败 / 异常 / 轮次超限 / 复读熔断 / 幸运通过（答案对但无取数证据）"
+                    f"/ 压线通过（通过但总分低于 {borderline_score:g}）。",
+                ),
+                ("近10次通过率(全库)", "该用例在所有任务中的最近 10 次执行通过率，用于区分新 / 老问题。"),
+                ("执行轮次 vs 对话轮次", "执行轮次 = 计划中的第 k/N 批次；对话轮次 = 会话内交互轮数。"),
+                (
+                    "超链接",
+                    f"执行号 / Trace UID 可点击跳转平台详情页（基址 {base_url or '未配置'}）。",
+                ),
+                (
+                    "人工跟进列",
+                    "处理人 / 处理结论 / 问题归属（下拉：用例问题、系统问题、环境问题、待定）"
+                    "/ 缺陷单号，留空供人工填写。",
+                ),
+                ("长文本截断", "问题清单摘录列截断并标注，完整内容见原始明细页或 JSONL 导出。"),
+            ],
+        )
+    ]
+
+
 # ---------------------------------------------------------------- 问题清单
+def issue_candidate_meta(
+    row: dict[str, Any], *, borderline_score: float = 70.0
+) -> tuple[int, int, str, str] | None:
+    """问题清单候选判定与完整集合排序键（严重度, 优先级序, 用例编号, 风险类型）。
+
+    D4-01：人工 / 系统终止（ABORTED）不是被测 Agent 的问题，不进入问题清单。
+    R4-A11：流式导出按完整集合排序时复用同一判定/排序口径。
+    """
+    status_code = str(row.get("status_code") or "")
+    if status_code == ExecutionStatus.ABORTED.value:
+        return None
+    score = row.get("total_score")
+    if status_code != "PASS":
+        risk = status_label(status_code) or status_code
+        severity = ISSUE_SEVERITY.get(status_code, 4)
+    elif row.get("lucky_pass") == "是":
+        risk = "幸运通过"
+        severity = ISSUE_SEVERITY["RISK_PASS"]
+    elif isinstance(score, (int, float)) and score < borderline_score:
+        risk = "压线通过"
+        severity = ISSUE_SEVERITY["RISK_PASS"]
+    else:
+        return None
+    priority = str(row.get("priority") or "P3")
+    return (
+        severity,
+        PRIORITY_ORDER.get(priority, 9),
+        str(row.get("case_code") or ""),
+        risk,
+    )
+
+
 def build_issue_rows(
     rows: list[dict[str, Any]],
     *,
@@ -1044,31 +1139,11 @@ def build_issue_rows(
     history = history_rates or {}
     candidates: list[tuple[int, int, str, dict[str, Any], str]] = []
     for row in rows:
-        status_code = str(row.get("status_code") or "")
-        score = row.get("total_score")
-        if status_code == ExecutionStatus.ABORTED.value:
+        meta = issue_candidate_meta(row, borderline_score=borderline_score)
+        if meta is None:
             continue
-        if status_code != "PASS":
-            risk = status_label(status_code) or status_code
-            severity = ISSUE_SEVERITY.get(status_code, 4)
-        elif row.get("lucky_pass") == "是":
-            risk = "幸运通过"
-            severity = ISSUE_SEVERITY["RISK_PASS"]
-        elif isinstance(score, (int, float)) and score < borderline_score:
-            risk = "压线通过"
-            severity = ISSUE_SEVERITY["RISK_PASS"]
-        else:
-            continue
-        priority = str(row.get("priority") or "P3")
-        candidates.append(
-            (
-                severity,
-                PRIORITY_ORDER.get(priority, 9),
-                str(row.get("case_code") or ""),
-                row,
-                risk,
-            )
-        )
+        severity, priority_rank, code, risk = meta
+        candidates.append((severity, priority_rank, code, row, risk))
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
 
     issue_rows: list[list[Any]] = []
@@ -1207,32 +1282,10 @@ def build_task_results_xlsx(
 
     write_overview(
         workbook.create_sheet("口径说明"),
-        [
-            (
-                "口径速览",
-                [
-                    ("通过率分母", "只统计已产生终态结果的执行；执行中 / 等待中不计入。"),
-                    ("尝试口径", "默认每用例取最新一次尝试，失败自动重跑不重复计数；导出时可展开全部尝试。"),
-                    (
-                        "风险类型",
-                        "失败 / 异常 / 轮次超限 / 复读熔断 / 幸运通过（答案对但无取数证据）"
-                        f"/ 压线通过（通过但总分低于 {borderline_score:g}）。",
-                    ),
-                    ("近10次通过率(全库)", "该用例在所有任务中的最近 10 次执行通过率，用于区分新 / 老问题。"),
-                    ("执行轮次 vs 对话轮次", "执行轮次 = 计划中的第 k/N 批次；对话轮次 = 会话内交互轮数。"),
-                    (
-                        "超链接",
-                        f"执行号 / Trace UID 可点击跳转平台详情页（基址 {base_url or '未配置'}）。",
-                    ),
-                    (
-                        "人工跟进列",
-                        "处理人 / 处理结论 / 问题归属（下拉：用例问题、系统问题、环境问题、待定）"
-                        "/ 缺陷单号，留空供人工填写。",
-                    ),
-                    ("长文本截断", "问题清单摘录列截断并标注，完整内容见原始明细页或 JSONL 导出。"),
-                ],
-            )
-        ],
+        task_results_notes_sections(
+            base_url=base_url,
+            borderline_score=borderline_score,
+        ),
     )
 
     buffer = BytesIO()

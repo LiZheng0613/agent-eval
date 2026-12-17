@@ -107,13 +107,37 @@ def _execution_in_time_window(
     return not (until is not None and finished_at > until)
 
 
-def _latest_exec_subquery(task_id: int):
+def _latest_exec_subquery(
+    task_id: int,
+    *,
+    environment_id: int | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+):
+    """按筛选范围求每个用例最新一次终态执行（R4-A09）。
+
+    R4-A09：环境（含 ``0``=UNBOUND）与时间窗必须与 BatchFailure 同口径下推到
+    子查询内部，先过滤再按 case 取 max(id)，避免同一用例跨环境重试时先取全局
+    最新再外层过滤导致漏用例/与 BatchFailure 聚类不一致。
+    """
+    conditions = [
+        ExecutionRecord.task_id == task_id,
+        ExecutionRecord.status.in_(FINISHED_STATUSES),
+    ]
+    if environment_id is not None:
+        if int(environment_id) == 0:
+            conditions.append(ExecutionRecord.environment_id.is_(None))
+        else:
+            conditions.append(ExecutionRecord.environment_id == int(environment_id))
+    if since is not None or until is not None:
+        conditions.append(ExecutionRecord.finished_at.is_not(None))
+        if since is not None:
+            conditions.append(ExecutionRecord.finished_at >= since)
+        if until is not None:
+            conditions.append(ExecutionRecord.finished_at <= until)
     return (
         select(func.max(ExecutionRecord.id))
-        .where(
-            ExecutionRecord.task_id == task_id,
-            ExecutionRecord.status.in_(FINISHED_STATUSES),
-        )
+        .where(*conditions)
         .group_by(ExecutionRecord.case_id)
         .scalar_subquery()
     )
@@ -318,6 +342,7 @@ async def _ensure_triage_rows(
     allow_write: bool = True,
     since: datetime | None = None,
     until: datetime | None = None,
+    environment_id: int | None = None,
 ) -> None:
     """幂等补齐当前任务最新失败执行的 triage 记录。
 
@@ -328,7 +353,12 @@ async def _ensure_triage_rows(
     if not allow_write:
         return
     task_id = int(task.id)
-    latest = _latest_exec_subquery(task_id)
+    latest = _latest_exec_subquery(
+        task_id,
+        environment_id=environment_id,
+        since=since,
+        until=until,
+    )
     stmt = (
         select(
             ExecutionRecord.id,
@@ -501,11 +531,19 @@ async def _load_triage_entries(
         allow_write=allow_write,
         since=effective_since,
         until=effective_until,
+        environment_id=environment_id,
     )
     exec_conditions = [
         ExecutionRecord.task_id == task_id,
         ExecutionRecord.status.in_(TRIAGE_STATUSES),
-        ExecutionRecord.id.in_(_latest_exec_subquery(task_id)),
+        ExecutionRecord.id.in_(
+            _latest_exec_subquery(
+                task_id,
+                environment_id=environment_id,
+                since=effective_since,
+                until=effective_until,
+            )
+        ),
     ]
     if environment_id is not None:
         if int(environment_id) == 0:

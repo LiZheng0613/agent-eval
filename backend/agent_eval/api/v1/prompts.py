@@ -975,6 +975,12 @@ async def create_version(
                     domain_id=locked.domain_id,
                 )
             )
+            await db.flush()
+            # R4 回归：在事务内、提交前构建响应，确保并发发布时每个请求返回自己
+            # 刚创建的版本号；避免提交后 reload 读到后一个并发请求的新版本。
+            response_snapshot = PromptOut.model_validate(
+                await _reload_template(db, template_id)
+            )
             if target.scope == "DOMAIN":
                 info = current_project_var.get()
                 write_audit(
@@ -999,8 +1005,7 @@ async def create_version(
         except IntegrityError as exc:
             await db.rollback()
             raise ConflictError("Prompt 版本并发冲突，请刷新后重试") from exc
-    # versions 关系在插入新版本前已随模板加载，需强制重新查询以带回最新版本列表
-    return PromptOut.model_validate(await _reload_template(db, template_id))
+    return response_snapshot
 
 
 @router.post(

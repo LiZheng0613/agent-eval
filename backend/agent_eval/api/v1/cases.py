@@ -132,7 +132,10 @@ from agent_eval.services.facts import (
     find_fact,
     iter_envelope_facts,
 )
-from agent_eval.services.io.case_history_report import iter_case_history_jsonl
+from agent_eval.services.io.case_history_report import (
+    CaseHistoryStatsAccumulator,
+    iter_case_history_jsonl,
+)
 from agent_eval.services.io.case_import import (
     extract_custom_fields,
     normalize_record,
@@ -3644,6 +3647,46 @@ async def _count_case_history_rows(
     )
 
 
+async def _build_case_history_stats(
+    db: AsyncSession, case: TestCase, *, include_sandbox: bool
+) -> dict[str, Any]:
+    """R4-A11：轻量 SQL 流式预聚合完整 JSONL ``meta.stats``（不读取重字段）。"""
+    conditions = [ExecutionRecord.case_id == case.id]
+    if not include_sandbox:
+        conditions.append(ExecutionRecord.source != ExecutionSource.SANDBOX)
+    stmt = (
+        select(
+            ExecutionRecord.status,
+            ExecutionRecord.pass_flag,
+            ExecutionRecord.total_score,
+            ExecutionRecord.latency_ms,
+            ExecutionRecord.case_version,
+            ExecutionRecord.source,
+            ExecutionRecord.started_at,
+            Environment.name,
+        )
+        .outerjoin(Environment, Environment.id == ExecutionRecord.environment_id)
+        .where(*conditions)
+        .order_by(ExecutionRecord.id.asc())
+    )
+    accumulator = CaseHistoryStatsAccumulator()
+    result = await db.stream(stmt)
+    async for row in result:
+        accumulator.add(
+            {
+                "status_code": row.status,
+                "pass_flag": bool_text(row.pass_flag),
+                "total_score": row.total_score,
+                "latency_ms": row.latency_ms,
+                "case_version": row.case_version,
+                "source": source_label(row.source),
+                "environment_name": row.name,
+                "started_at": format_datetime(row.started_at),
+            }
+        )
+    return accumulator.result()
+
+
 @router.get(
     "/{case_id}/export/executions",
     summary="导出用例历史执行记录（趋势报表 Excel / 完整 JSONL）",
@@ -3674,6 +3717,9 @@ async def export_case_executions(
     exported_at = now()
     code_part = _safe_filename_part(case.code)
     if format == "jsonl":
+        stats = await _build_case_history_stats(
+            db, case, include_sandbox=include_sandbox
+        )
         db.expunge_all()
         await db.rollback()
         return StreamingResponse(
@@ -3688,6 +3734,7 @@ async def export_case_executions(
                 exported_by=operator,
                 exported_at=exported_at,
                 row_count=row_count,
+                stats=stats,
             ),
             media_type="application/x-ndjson; charset=utf-8",
             headers={

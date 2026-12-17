@@ -83,10 +83,11 @@ def page_params(
 
 
 #: D6-05：仅豁免自身即覆盖 / 销毁上下文且响应绝不回显密钥的动作（delete /
-#: publish_to_domain / create_version），避免与 unmask 指纹叠加消费同一 token。
+#: publish_to_domain / create_version / deprecate），避免与 unmask 指纹叠加消费同一 token。
 #: R2-A38：replace_variables 响应可返回 value_plain 明文，不再豁免。
+#: R4-A10：deprecate 资产序列化使用 reveal=False 不回显明文密钥，纳入豁免避免两层确认重复消费。
 UNMASK_EXEMPT_ACTIONS: frozenset[str] = frozenset(
-    {"delete", "publish_to_domain", "create_version"}
+    {"delete", "publish_to_domain", "create_version", "deprecate"}
 )
 
 

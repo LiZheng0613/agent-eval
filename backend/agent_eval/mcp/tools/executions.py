@@ -427,6 +427,8 @@ async def task_export_info(
         verdict=verdict,
         include=include,
     )
+    # R4-A08：先校验 task:export 与任务存在性/项目归属，再签发短时下载票据。
+    await client.export_preflight("task_results", int(task_id))
     base = (settings.mcp_download_base_url or settings.report_base_url or "").strip().rstrip("/")
     if not base:
         raise BackendError(
@@ -499,6 +501,8 @@ async def export_results(
         )
 
     if format == "xlsx":
+        # R4-A08：所有 target 的 xlsx 票据签发前统一做权限与存在性预检。
+        await client.export_preflight(target, int(target_id))
         base = (
             settings.mcp_download_base_url or settings.report_base_url or ""
         ).strip().rstrip("/")
