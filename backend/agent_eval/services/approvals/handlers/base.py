@@ -19,6 +19,7 @@ from agent_eval.core.secret_masker import (
 #: 严禁写入快照 / 哈希 / 通知 / 审计的明文字段名片段
 _SECRET_KEY_MARKERS: tuple[str, ...] = (
     "api_key",
+    "apikey",
     "password",
     "passwd",
     "secret",
@@ -33,6 +34,10 @@ _SECRET_KEY_MARKERS: tuple[str, ...] = (
     "mobile",
     "email",
 )
+#: R7-A03 / R7-A07：字段名统一归一化（CamelCase 拆词、`-`/空白 → `_`、小写）。
+def _normalize_approval_key(key: Any) -> str:
+    split_key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key or ""))
+    return re.sub(r"[\s-]+", "_", split_key.strip()).lower()
 #: 允许透传的「是否配置了密钥」布尔标记
 _SECRET_FLAGS: frozenset[str] = frozenset(
     {
@@ -71,6 +76,15 @@ _NON_SECRET_EXACT_KEYS: frozenset[str] = frozenset(
         "timeout_seconds",
         "token_estimate",
         "estimated_tokens",
+        # R7-A03：对齐 mcp/formatter.py 的 LLM / 统计类 token 键，数值保留不脱敏
+        "simulator_tokens",
+        "judge_tokens",
+        "simulator_prompt_tokens",
+        "simulator_completion_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
     }
 )
 
@@ -91,17 +105,17 @@ _NUMERIC_NON_SENSITIVE_KEYS: frozenset[str] = _NON_SECRET_EXACT_KEYS | frozenset
 
 
 def is_non_sensitive_numeric_key(key: str) -> bool:
-    """R6-A05：数值型字段是否属于显式放行的计数/标识白名单。"""
-    lowered = str(key or "").strip().lower()
+    """R6-A05 / R7-A03：数值型字段是否属于显式放行的计数/标识白名单。"""
+    lowered = _normalize_approval_key(key)
     if lowered in _NUMERIC_NON_SENSITIVE_KEYS:
         return True
     return lowered.endswith(("_count", "_keys", "_fields", "_total"))
 
 
 def is_secret_key(key: str) -> bool:
-    # 先按 CamelCase 拆分后统一小写，保证 ``userPin`` / ``pin_code`` 等也能识别。
-    split_key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key or ""))
-    lowered = split_key.lower()
+    # R7-A03 / R7-A07：先按 CamelCase 拆分并将 `-` / 空白归一化为 `_` 后小写，
+    # 保证 ``userPin`` / ``X-API-Key`` / ``api-key`` / ``apikey`` 等都能识别。
+    lowered = _normalize_approval_key(key)
     if lowered in _SECRET_FLAGS or lowered in _NON_SECRET_EXACT_KEYS:
         return False
     # 字段名本身是「键名清单 / 计数 / 布尔标记」时不是敏感值

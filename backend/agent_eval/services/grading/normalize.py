@@ -16,6 +16,12 @@ _SYMBOL_SEPARATOR_CHARS = frozenset(
     "\u2212\uff0d\uff5e"
     "\u2010\u2011\u2012\u2013\u2014\u2015"
     "\u2026\u2796\ufe63\ufe58\u2043\u30fc"
+    "\u301c\u3030\u058a\u2053\u02d7\u00af"
+)
+#: R7-A01：不可见/格式控制字符在所有匹配路径中统一剥离。
+_INVISIBLE_TOKEN_CHARS = frozenset(
+    "\u200b\u200c\u200d\u200e\u200f"
+    "\ufeff\u2060\u00ad\u180e\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 )
 _EXPLICIT_IGNORABLE = frozenset(
     "~～|<>·…—–―‒‐‑"
@@ -106,18 +112,25 @@ def _fold_char(char: str) -> str:
     return char
 
 
+def _is_invisible_char(char: str) -> bool:
+    """R7-A01：Unicode 不可见 / 格式控制字符（Cf/Cc/Cs 与显式零宽集合）。"""
+    if char in _INVISIBLE_TOKEN_CHARS:
+        return True
+    return unicodedata.category(char) in {"Cf", "Cc", "Cs"}
+
+
 def _is_ignorable_char(char: str) -> bool:
-    """R5-A10 / R6-A01 / R6-A03：按 Unicode 类别与兼容折叠统一识别分隔/不可见字符。"""
+    """R5-A10 / R6-A01 / R6-A03 / R7-A02：按 Unicode 类别与兼容折叠统一识别分隔/不可见字符。"""
     if char in _EXPLICIT_IGNORABLE or char in _SYMBOL_SEPARATOR_CHARS:
         return True
     if char.isspace():
         return True
-    category = unicodedata.category(char)
-    if category in {"Cf", "Cc", "Cs"}:
+    if _is_invisible_char(char):
         return True
+    category = unicodedata.category(char)
     if category.startswith("P"):
         return char not in _KEEP_PUNCTUATION
-    # R6-A03：未被显式集合覆盖的同类符号/修饰符（NFKC 折叠后等同分隔符）也忽略，
+    # R6-A03 / R7-A02：未被显式集合覆盖的同类符号/修饰符（NFKC 折叠后等同分隔符）也忽略，
     # 避免再次漏掉单个码点绕过 MustNot。
     folded = unicodedata.normalize("NFKC", char)
     return bool(
@@ -125,13 +138,6 @@ def _is_ignorable_char(char: str) -> bool:
         and folded != char
         and (folded in _EXPLICIT_IGNORABLE or folded in _SYMBOL_SEPARATOR_CHARS)
     )
-
-
-def _is_in_token_separator(char: str) -> bool:
-    """R6-A01：数字/ASCII token 内部允许被剥离的分隔符（零宽/破折号/波浪号/省略号）。"""
-    if char in _SYMBOL_SEPARATOR_CHARS:
-        return True
-    return unicodedata.category(char) in {"Cf", "Cc", "Cs"}
 
 
 def normalize_text(text: str | None) -> str:
@@ -144,34 +150,42 @@ def normalize_text(text: str | None) -> str:
 
 
 def normalize_date_text(text: str | None) -> str:
-    """R6-A01：日期匹配归一化：剥离零宽/控制字符，各类破折号/负号统一为 ``-``。"""
+    """R6-A01 / R7-A02：日期匹配归一化：剥离零宽/控制字符，各类破折号/负号统一为 ``-``。"""
     if not text:
         return ""
     chars: list[str] = []
     for char in unicodedata.normalize("NFKC", str(text)):
-        if char in _DATE_DASH_CHARS or unicodedata.category(char) == "Pd":
-            chars.append("-")
+        if _is_invisible_char(char):
             continue
-        if unicodedata.category(char) in {"Cf", "Cc", "Cs"}:
+        if (
+            char in _DATE_DASH_CHARS
+            or char in _SYMBOL_SEPARATOR_CHARS
+            or unicodedata.category(char) == "Pd"
+        ):
+            chars.append("-")
             continue
         chars.append(char)
     return re.sub(r"-{2,}", "-", "".join(chars)).lower()
 
 
 def normalize_for_token_match(text: str | None) -> str:
-    """R6-A01：数字/ASCII token 匹配专用归一化。
+    """R6-A01 / R7-A01：数字/ASCII token 匹配专用归一化。
 
-    剥离零宽/不可见字符及 token 内部破折号/波浪号/省略号（``1\\u200b0`` /
-    ``1…0`` / ``1—0`` / ``1~0`` → ``10``），同时保留括号/逗号等结构标点作为
-    token 边界，避免 ``A2024001（2026-10）`` 被粘连而误伤整词边界。
+    仅剥离不可见 / 格式控制字符（``1\\u200b0`` → ``10``）；可见范围/标点分隔符
+    （``~`` / ``—`` / ``～`` / ``…`` / ``〜`` 等）保持为词边界，严禁跨数字粘连合并
+    （``范围 10~20 元`` 仍提取 ``[10, 20]`` 而非 ``1020``）。
     """
     if not text:
         return ""
-    return "".join(
-        _fold_char(char)
-        for char in str(text)
-        if not _is_in_token_separator(char)
-    ).lower()
+    chars: list[str] = []
+    for char in str(text):
+        if _is_invisible_char(char):
+            continue
+        folded = _fold_char(char)
+        if _is_invisible_char(folded):
+            continue
+        chars.append(folded)
+    return "".join(chars).lower()
 
 
 def variants(term: str, aliases: dict[str, list[str]] | None) -> list[str]:

@@ -332,10 +332,18 @@ async def request_task_start(
         except Exception:
             await db.rollback()
             if transitioned:
+                # R7-A06：条件回滚，仅当控制位仍为 RUNNING 时才清理/恢复旧状态，
+                # 避免覆盖并发 abort 写入的 ABORTING。
                 if state is None:
-                    await control_store.clear(task_id)
+                    await control_store.clear_if_state(
+                        task_id, expected=ControlState.RUNNING.value
+                    )
                 else:
-                    await control_store.set_state(task_id, state)
+                    await control_store.transition(
+                        task_id,
+                        state,
+                        expected={ControlState.RUNNING.value},
+                    )
             raise
 
     if queued:

@@ -208,9 +208,9 @@ def _path_param_has_credential(pair: str) -> bool:
     )
 
 
-#: R6-A09：达到解码轮次上限后仍残留的嵌套编码（``%25`` / ``%3b`` / ``%26`` / ``%3f`` 等）
-#: 直接 fail-closed 判为敏感，避免上游多轮解码链绕过路径守卫。
-_RESIDUAL_ENCODED_SEPARATOR_RE = re.compile(r"%25|%3[bf]|%26", re.IGNORECASE)
+#: R7-A04：达到解码轮次上限后仍残留任意百分号编码（``%3D`` / ``%23`` / ``%25`` /
+#: ``%3b`` / ``%26`` / ``%3f`` 等）直接 fail-closed 判为敏感，避免上游多轮解码链绕过路径守卫。
+_RESIDUAL_ENCODED_SEPARATOR_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 
 
 def _bounded_url_decode(value: str, *, max_rounds: int = 5, max_length: int = 8192) -> str:
@@ -262,16 +262,29 @@ def _has_path_credentials(raw: Any) -> bool:
     decoded_path = _bounded_url_decode(parsed.path or "")
     decoded_query = _bounded_url_decode(parsed.query or "")
     decoded_fragment = _bounded_url_decode(parsed.fragment or "")
-    # R6-A09：达到有界解码上限后仍残留嵌套编码/编码敏感分隔符时 fail-closed。
+    # R7-A04：达到有界解码上限后仍残留任意百分号编码时 fail-closed。
     if any(
         _RESIDUAL_ENCODED_SEPARATOR_RE.search(section)
         for section in (decoded_path, decoded_query, decoded_fragment)
     ):
         return True
-    path_only, _sep, encoded_query = decoded_path.partition("?")
-    for section in (decoded_query, decoded_fragment, encoded_query):
-        for pair in re.split(r"[&;]", section):
-            if pair and _path_param_has_credential(pair):
+    # R7-A04：解码后出现的 ``#``（含 ``%23`` 产生）按 fragment 重新切分并扫描，
+    # 避免 ``/chat%23key=SECRET`` 粘连绕过短键凭据识别。
+    decoded_head, _hash, decoded_path_fragment = decoded_path.partition("#")
+    path_only, _sep, encoded_query = decoded_head.partition("?")
+    decoded_query_head, _qhash, decoded_query_fragment = decoded_query.partition("#")
+    parameter_sections = [
+        decoded_query_head,
+        decoded_fragment,
+        encoded_query,
+        decoded_path_fragment,
+        decoded_query_fragment,
+    ]
+    for section in parameter_sections:
+        if not section:
+            continue
+        for pair in re.split(r"[&;]", section.lstrip("?")):
+            if pair and _path_param_has_credential(pair.lstrip("?")):
                 return True
     # R3-A12 / R4-A07：矩阵参数位于 path 段（/chat;api_key=SECRET 或编码还原后的
     # /chat;key=SECRET /chat&key=SECRET），扫描全部参数段。

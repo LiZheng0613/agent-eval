@@ -56,8 +56,9 @@ def test_r6_a01_a03_must_not_text_numeric_date_normalization() -> None:
     ):
         assert contains_any_unnegated(f"含{variant}税", ["含税"]) == "含税", repr(variant)
 
-    numeric_variants = ("\u200b", "\u2026", "—", "~", "－", "\u2212", "\u223c", "\u2010")
-    for variant in numeric_variants:
+    # R7-A01：不可见/格式控制字符统一剥离；可见范围/标点分隔符保持词边界，不得粘连为 10。
+    invisible_variants = ("\u200b", "\ufeff", "\u2060", "\u00ad", "\u180e")
+    for variant in invisible_variants:
         text = f"1{variant}0"
         for kind, fact in (
             ("set", FactAtom(id="b", kind="set", values=["10"])),
@@ -74,6 +75,21 @@ def test_r6_a01_a03_must_not_text_numeric_date_normalization() -> None:
         assert contains_any_unnegated(text, ["10"]) == "10"
         assert contains_any_unnegated("100", ["10"]) is None
         assert contains_any_unnegated("10.5", ["10"]) is None
+
+    for variant in ("\u2026", "—", "~", "－", "\u2212", "\u223c", "\u2010", "\u301c"):
+        text = f"1{variant}0"
+        for kind, fact in (
+            ("set", FactAtom(id="b", kind="set", values=["10"])),
+            ("topk", FactAtom(id="b", kind="topk", values=["10"])),
+            ("text", FactAtom(id="b", kind="text", value="10")),
+            ("boolean", FactAtom(id="b", kind="boolean", value="10")),
+            (
+                "scalar",
+                FactAtom(id="b", kind="scalar", value=10, unit=None, tolerance=0),
+            ),
+        ):
+            assert match_banned(fact, f"共{text}笔") is None, (kind, repr(variant))
+        assert contains_any_unnegated(text, ["10"]) is None
 
     banned_date = FactAtom(id="b.date", kind="date", value="2025-03-05")
     for variant in ("—", "－", "\u2212", "–", "\u2010", "\u2014"):

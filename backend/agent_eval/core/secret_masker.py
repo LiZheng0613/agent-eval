@@ -262,29 +262,57 @@ def mask_cookies_template(mapping: dict[str, Any] | None) -> dict[str, Any] | No
 
 _URL_CREDENTIAL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s@]*:)[^/\s@]+(@)")
 
+#: R7-A05：单层 / 多层百分号编码的矩阵 / 查询 / 片段分隔符（``%3B`` / ``%26`` /
+#: ``%23`` / ``%253B`` / ``%2526`` / ``%2523`` 等）。
+_ENCODED_SEPARATOR_PATTERN = r"%(?:25)*(?:3[bB]|26|23)"
+_PARAM_ASSIGN_RE = re.compile(r"=|%(?:25)*3[dD]", re.IGNORECASE)
+
+
+def _bounded_unquote_key(value: str, *, rounds: int = 4) -> str:
+    """R7-A05：对参数键做有界解码，覆盖多层编码键名。"""
+    text = value
+    for _ in range(rounds):
+        decoded = unquote_plus(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
 
 def _mask_delimited_params(section: str, *, separators: str = "&;") -> str:
-    """按 ``&`` / ``;`` 分隔扫描参数并掩码敏感键值（R5-A05）。"""
+    """按字面 / 编码分隔符扫描参数并掩码敏感键值（R5-A05 / R7-A05）。"""
     if not section:
         return section
-    split_re = re.compile(rf"([{re.escape(separators)}])")
+    split_re = re.compile(
+        rf"([{re.escape(separators)}]|{_ENCODED_SEPARATOR_PATTERN})",
+        re.IGNORECASE,
+    )
     parts = split_re.split(section)
     for index in range(0, len(parts), 2):
         pair = parts[index]
-        if not pair or "=" not in pair:
+        match = _PARAM_ASSIGN_RE.search(pair)
+        if match is None:
             continue
-        key, _, value = pair.partition("=")
-        decoded_key = unquote_plus(key).strip()
-        if value and is_sensitive_key(decoded_key):
-            parts[index] = f"{key}={quote_plus(MASK)}"
+        key = pair[: match.start()]
+        assign = match.group(0)
+        value = pair[match.end() :]
+        if not value:
+            continue
+        decoded_key = _bounded_unquote_key(key).strip()
+        if is_sensitive_key(decoded_key):
+            parts[index] = f"{key}{assign}{quote_plus(MASK)}"
     return "".join(parts)
 
 
 def _mask_path_matrix(path: str) -> str:
-    """掩码 URL path 中 ``;`` / ``&``（含编码 ``%3B``/``%26``）矩阵参数里的敏感键值（R5-A05 / R6-A06）。"""
-    if not path or not re.search(r";|&|%3[bB]|%26", path):
+    """掩码 URL path 中 ``;`` / ``&`` 与编码 ``%3B``/``%26``/``%23``（含多层嵌套）矩阵参数里的敏感键值（R5-A05 / R6-A06 / R7-A05）。"""
+    if not path or not re.search(
+        rf"[;&]|{_ENCODED_SEPARATOR_PATTERN}", path, re.IGNORECASE
+    ):
         return path
-    parts = re.split(r"(;|&|%3[bB]|%26)", path)
+    parts = re.split(
+        rf"([;&]|{_ENCODED_SEPARATOR_PATTERN})", path, flags=re.IGNORECASE
+    )
     masked_parts: list[str] = []
     for index, part in enumerate(parts):
         if index % 2 == 1 or index == 0:
