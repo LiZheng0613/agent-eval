@@ -366,6 +366,14 @@ useNotificationStream(
   (frame) => {
     // 新通知只合并头部；已读状态由本地操作即时更新，跨端未读数交给 onUnread。
     if (frame.type === 'notification.created') void refreshInboxHead()
+    if (
+      frame.type === 'notification.replay_truncated' ||
+      frame.type === 'replay_truncated' ||
+      frame.data?.replay_truncated === true
+    ) {
+      // R2-A44 / R2-D13：补推截断时以 REST 收件箱与未读数为准。
+      void loadInbox()
+    }
   },
   { onUnread: (count) => { unreadCount.value = count } },
 )

@@ -1556,6 +1556,7 @@ function capabilityRowActions(item: Capability): RowActionItem[] {
 
 function workerRowActions(item: WorkerInfo): RowActionItem[] {
   if (item.status === 'DRAINING') return []
+  if (!auth.isAdmin && !canPlatform('ops:workers:drain')) return []
   return [
     {
       key: 'drain',
@@ -1835,13 +1836,22 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
         </div>
       </div>
 
-      <div v-if="logStats || auth.isAdmin || canPlatform('ops:cleanup')" class="card flex flex-wrap items-center justify-between gap-3 p-4 text-xs">
+      <div
+        v-if="logStats || auth.isAdmin || canPlatform('ops:cleanup') || canPlatform('ops:workers:drain')"
+        class="card flex flex-wrap items-center justify-between gap-3 p-4 text-xs"
+      >
         <div class="flex flex-wrap items-center gap-4 text-slate-600">
           <span class="font-semibold text-ink">日志与全平台数据清理</span>
           <span v-if="logStats">日志文件 {{ logStats.total_files ?? 0 }} 个 · 占用 {{ (((logStats.total_bytes ?? 0) / 1024 / 1024)).toFixed(1) }} MB</span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <button class="btn-ghost btn-xs" @click="drainOldWorkers">排空旧版</button>
+          <button
+            v-if="auth.isAdmin || canPlatform('ops:workers:drain')"
+            class="btn-ghost btn-xs"
+            @click="drainOldWorkers"
+          >
+            排空旧版
+          </button>
           <template v-if="auth.isAdmin || canPlatform('ops:cleanup')">
             <button class="btn-ghost btn-xs" :disabled="opsActionBusy" @click="triggerLogCleanup(true)">预演日志清理</button>
             <button class="btn-ghost btn-xs" :disabled="opsActionBusy" @click="triggerLogCleanup(false)">清理过期日志</button>

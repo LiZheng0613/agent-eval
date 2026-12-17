@@ -703,6 +703,7 @@ export function applyFacetSelection(
   runtime: CaseRuntimeFilters,
   field: string,
   value: string,
+  fieldType?: string,
 ): CaseRuntimeFilters {
   const next = copyConfig({ ...runtime, customFilters: { ...runtime.customFilters } })
   if (!value) {
@@ -728,8 +729,12 @@ export function applyFacetSelection(
   else if (field === 'case_type') next.customFilters.case_type = value
   else if (field.startsWith('custom:')) {
     const key = field.slice(7)
-    // R1-A09：MULTI_SELECT 分面返回 JSON 数组文本（如 ["A"]），必须还原为数组提交；
-    // 单选 / 文本分面仍是普通字符串（如 "A"）。
+    // R2-A14 / R2-A17：分面桶已按单选项展开；仅 MULTI_SELECT 允许认识 JSON 数组文本，
+    // 普通 TEXT/SELECT 的 `["..."]` 字面量必须保持字符串语义。
+    if (fieldType && fieldType !== 'MULTI_SELECT') {
+      next.customFilters[key] = sentinel
+      return next
+    }
     const parts = facetValueParts(value)
     if (parts) {
       if (parts.length) next.customFilters[key] = parts
@@ -789,6 +794,17 @@ function facetValueParts(value: string): string[] | null {
   } catch {
     return null
   }
+}
+
+/** R2-A17：分面选中态统一比较口径，兼容带空格/紧凑 JSON 数组与单选项值。 */
+export function normalizeFacetValueToken(value: string): string {
+  const parts = facetValueParts(value)
+  if (parts) {
+    if (parts.length === 0) return EMPTY_FILTER_VALUE
+    if (parts.length === 1) return parts[0]
+    return JSON.stringify(parts)
+  }
+  return value
 }
 
 /** 选项值 → 展示 label，找不到时回退原值。 */

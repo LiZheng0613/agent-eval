@@ -46,6 +46,7 @@ const analytics = ref<BatchFailureAnalytics | null>(null)
 const loading = ref(false)
 const error = ref(false)
 const drawerCluster = ref<BatchFailureCluster | null>(null)
+const drawerTaskId = ref<number | null>(null)
 const knownEnvs = ref<Array<{ id: number; name: string }>>([])
 const drawerRef = ref<HTMLElement | null>(null)
 const drawerCloseRef = ref<HTMLButtonElement | null>(null)
@@ -211,7 +212,10 @@ async function load(): Promise<void> {
     analytics.value = result
     const options = result.environments ?? []
     knownEnvs.value = options
-    if (environmentId.value && !options.some((item) => item.id === environmentId.value)) {
+    if (
+      environmentId.value !== null &&
+      !options.some((item) => item.id === environmentId.value)
+    ) {
       environmentId.value = null
     }
   } catch (exc) {
@@ -275,14 +279,30 @@ function openTask(task: BatchFailureTaskItem, triage = false): void {
   })
 }
 
+function drawerClusterTasks(cluster: BatchFailureCluster): Array<{ task_id: number; label: string }> {
+  const seen = new Set<number>()
+  const tasks: Array<{ task_id: number; label: string }> = []
+  for (const sample of cluster.samples) {
+    if (!sample.task_id || seen.has(sample.task_id)) continue
+    seen.add(sample.task_id)
+    tasks.push({
+      task_id: sample.task_id,
+      label: sample.task_name ? `#${sample.task_id} ${sample.task_name}` : `#${sample.task_id}`,
+    })
+  }
+  return tasks
+}
+
 function openDrawer(cluster: BatchFailureCluster): void {
   lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
   drawerCluster.value = cluster
+  drawerTaskId.value = cluster.samples.find((item) => item.task_id)?.task_id ?? null
   window.setTimeout(() => drawerCloseRef.value?.focus(), 0)
 }
 
 function closeDrawer(): void {
   drawerCluster.value = null
+  drawerTaskId.value = null
   window.setTimeout(() => lastFocused?.focus(), 0)
 }
 
@@ -320,17 +340,22 @@ async function copySignature(): Promise<void> {
   }
 }
 
-function goTriage(cluster: BatchFailureCluster | null): void {
+function goTriage(cluster: BatchFailureCluster | null, preferredTaskId?: number | null): void {
   if (!cluster) return
   if (!canTriage.value) {
     toast.info('没有处理权限，仅可查看任务详情')
     return
   }
-  const sample = cluster.samples.find((item) => item.task_id)
+  const requestedTaskId = preferredTaskId ?? drawerTaskId.value
+  const sample =
+    (requestedTaskId
+      ? cluster.samples.find((item) => item.task_id === requestedTaskId)
+      : null) ?? cluster.samples.find((item) => item.task_id)
   if (!sample?.task_id) {
     toast.info('该聚类暂无可跳转的任务')
     return
   }
+  const taskIds = drawerClusterTasks(cluster).map((item) => item.task_id)
   void router.push({
     name: 'task-detail',
     params: { id: String(sample.task_id) },
@@ -338,6 +363,7 @@ function goTriage(cluster: BatchFailureCluster | null): void {
       tab: 'processing',
       // R1-A32 / R1-A33：统一由 buildTriageProcessingQuery 生成 triage_* 键，
       // 携带 issue_type / error_code / tag / keyword 与处理视图解析器和后端过滤口径对齐。
+      // R2-A49 / R2-D15：同时携带时间窗与聚类涉及的多任务上下文。
       ...buildTriageProcessingQuery({
         page: 1,
         pageSize: 50,
@@ -348,8 +374,16 @@ function goTriage(cluster: BatchFailureCluster | null): void {
           error_code: cluster.error_code || '',
           tag: cluster.tag || '',
           keyword: keyword.value.trim(),
+          range: range.value,
         },
       }),
+      ...(cluster.tasks > 1
+        ? {
+            cluster_tasks: String(cluster.tasks),
+            cluster_failures: String(cluster.failures),
+            cluster_task_ids: taskIds.join(','),
+          }
+        : {}),
     },
   })
 }
@@ -732,6 +766,25 @@ onBeforeUnmount(() => {
             <div v-for="item in [['失败执行', drawerCluster.failures], ['影响用例', drawerCluster.cases], ['涉及任务', drawerCluster.tasks], ['未闭环', drawerCluster.open]]" :key="item[0]" class="min-w-0 rounded-lg border border-line bg-slate-50/60 px-2 py-1.5">
               <p class="truncate text-[9px] text-slate-500">{{ item[0] }}</p>
               <p class="mt-0.5 text-sm font-semibold tabular-nums text-slate-800">{{ num(Number(item[1])) }}</p>
+            </div>
+          </div>
+          <div v-if="drawerCluster.tasks > 1" class="rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2.5 text-[11px] text-indigo-800">
+            <p>
+              该聚类跨 <b>{{ drawerCluster.tasks }}</b> 个任务（共 <b>{{ drawerCluster.failures }}</b> 条失败），
+              当前查看任务 <b>#{{ drawerTaskId ?? '—' }}</b>；可切换样本任务后下钻：
+            </p>
+            <div class="mt-1.5 flex flex-wrap gap-1.5">
+              <button
+                v-for="task in drawerClusterTasks(drawerCluster)"
+                :key="task.task_id"
+                type="button"
+                class="rounded-md border px-2 py-0.5 text-[10px] font-medium"
+                :class="task.task_id === drawerTaskId ? 'border-indigo-300 bg-white text-indigo-700' : 'border-indigo-200 bg-indigo-50 text-indigo-500'"
+                :aria-pressed="task.task_id === drawerTaskId"
+                @click="drawerTaskId = task.task_id"
+              >
+                {{ task.label }}
+              </button>
             </div>
           </div>
           <div>

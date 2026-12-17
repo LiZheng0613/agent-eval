@@ -31,6 +31,7 @@ export interface TriageQueueQuery {
   priority: string
   keyword: string
   mine: boolean
+  range: '' | '24h' | '7d' | '30d'
 }
 
 export const DEFAULT_TRIAGE_QUEUE_QUERY: TriageQueueQuery = {
@@ -45,7 +46,10 @@ export const DEFAULT_TRIAGE_QUEUE_QUERY: TriageQueueQuery = {
   priority: '',
   keyword: '',
   mine: false,
+  range: '',
 }
+
+const TRIAGE_RANGES = new Set(['24h', '7d', '30d'])
 
 const TRIAGE_STAGES = new Set(['UNASSIGNED', 'IN_PROGRESS', 'PENDING_VERIFY', 'DONE', 'IGNORED'])
 const TRIAGE_PRIORITIES = new Set(['P0', 'P1', 'P2'])
@@ -278,6 +282,7 @@ export function normalizeTriageQueueQuery(
   const scopeRaw = first(rawQuery.triage_scope) || input.scope || 'queue'
   const stageRaw = first(rawQuery.triage_stage) || input.stage || ''
   const priorityRaw = first(rawQuery.triage_priority) || input.priority || ''
+  const rangeRaw = first(rawQuery.triage_range) || input.range || ''
   return {
     scope: scopeRaw === 'actionable' ? 'actionable' : 'queue',
     stage: TRIAGE_STAGES.has(stageRaw) ? stageRaw : '',
@@ -304,6 +309,7 @@ export function normalizeTriageQueueQuery(
       rawQuery.triage_mine !== undefined
         ? ['1', 'true'].includes(first(rawQuery.triage_mine).toLowerCase())
         : Boolean(input.mine),
+    range: TRIAGE_RANGES.has(rangeRaw) ? (rangeRaw as TriageQueueQuery['range']) : '',
   }
 }
 
@@ -321,6 +327,7 @@ export function triageQueueQuerySignature(query: TriageQueueQuery): string {
     normalized.priority,
     normalized.keyword,
     normalized.mine,
+    normalized.range,
   ])
 }
 
@@ -438,6 +445,7 @@ export function buildTriageProcessingQuery(
   if (query.priority) result.triage_priority = query.priority
   if (query.keyword) result.triage_keyword = query.keyword
   if (query.mine) result.triage_mine = '1'
+  if (query.range) result.triage_range = query.range
   return result
 }
 
@@ -534,6 +542,7 @@ export function triageQueueApiQuery(query: TriageQueueQuery): {
   priority: string | undefined
   keyword: string | undefined
   mine: boolean
+  range: '24h' | '7d' | '30d' | undefined
 } {
   const normalized = normalizeTriageQueueQuery(query)
   return {
@@ -548,6 +557,7 @@ export function triageQueueApiQuery(query: TriageQueueQuery): {
     priority: normalized.priority || undefined,
     keyword: normalized.keyword || undefined,
     mine: normalized.mine,
+    range: normalized.range || undefined,
   }
 }
 

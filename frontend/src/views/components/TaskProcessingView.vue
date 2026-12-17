@@ -49,6 +49,38 @@ const canTriage = computed(
   () => canInProject('task:triage') || canInProject('execution:annotate'),
 )
 
+function queryFirst(value: unknown): string {
+  if (Array.isArray(value)) return value.length ? String(value[0] ?? '') : ''
+  return value === null || value === undefined ? '' : String(value)
+}
+
+const clusterContext = computed(() => {
+  const tasks = Number(queryFirst(route.query.cluster_tasks))
+  const failures = Number(queryFirst(route.query.cluster_failures))
+  const taskIds = queryFirst(route.query.cluster_task_ids)
+    .split(',')
+    .map((item) => Number(item.trim()))
+    .filter((item) => Number.isFinite(item) && item > 0)
+  if (!Number.isFinite(tasks) || tasks <= 1) {
+    return { tasks: 0, failures: 0, taskIds: [] as number[] }
+  }
+  return {
+    tasks,
+    failures: Number.isFinite(failures) ? failures : 0,
+    taskIds: Array.from(new Set(taskIds)),
+  }
+})
+
+function switchClusterTask(taskId: number): void {
+  if (!taskId || taskId === props.task.id) return
+  const routeName = typeof route.name === 'string' ? route.name : 'task-detail'
+  void router.push({
+    name: routeName,
+    params: { ...route.params, id: String(taskId) },
+    query: { ...route.query },
+  })
+}
+
 const summary = ref<TriageSummary | null>(null)
 const items = ref<TriageItem[]>([])
 const assignees = ref<TriageAssignee[]>([])
@@ -73,6 +105,7 @@ const clusterIssueUnset = ref(INITIAL_TRIAGE_ROUTE.query.issue_type_unset)
 const priority = ref(INITIAL_TRIAGE_ROUTE.query.priority)
 const keyword = ref(INITIAL_TRIAGE_ROUTE.query.keyword)
 const mine = ref(INITIAL_TRIAGE_ROUTE.query.mine)
+const triageRange = ref<'' | '24h' | '7d' | '30d'>(INITIAL_TRIAGE_ROUTE.query.range)
 const page = ref(INITIAL_TRIAGE_ROUTE.page)
 const pageSize = ref(
   pageSizeOptions.includes(INITIAL_TRIAGE_ROUTE.pageSize)
@@ -216,7 +249,9 @@ function selectionIds(): number[] {
 async function loadSummary(): Promise<void> {
   const seq = ++summarySeq
   try {
-    const result = await api.tasks.triageSummary(props.task.id)
+    const result = await api.tasks.triageSummary(props.task.id, {
+      range: triageRange.value || undefined,
+    })
     if (seq === summarySeq) summary.value = result
   } catch (exc) {
     if (seq === summarySeq) toast.error(errorMessage(exc))
@@ -246,6 +281,7 @@ function currentTriageQuery(): TriageQueueQuery {
     priority: priority.value,
     keyword: keyword.value.trim(),
     mine: mine.value,
+    range: triageRange.value,
   }
 }
 
@@ -269,6 +305,7 @@ function applyTriageRoute(): void {
   priority.value = parsed.query.priority
   keyword.value = parsed.query.keyword
   mine.value = parsed.query.mine
+  triageRange.value = parsed.query.range
   page.value = parsed.page
   pageSize.value = pageSizeOptions.includes(parsed.pageSize) ? parsed.pageSize : 50
   focusExecutionId.value = parsed.focusId
@@ -336,6 +373,7 @@ function triageBaseQuery(): {
   priority: string | undefined
   keyword: string | undefined
   mine: boolean
+  range: '24h' | '7d' | '30d' | undefined
 } {
   return {
     scope: scope.value,
@@ -348,6 +386,7 @@ function triageBaseQuery(): {
     priority: priority.value || undefined,
     keyword: keyword.value.trim() || undefined,
     mine: mine.value,
+    range: triageRange.value || undefined,
   }
 }
 
@@ -445,7 +484,9 @@ async function loadClusters(): Promise<void> {
   const seq = ++requestSeq
   clustersLoading.value = true
   try {
-    clusters.value = await api.tasks.triageClusters(props.task.id)
+    clusters.value = await api.tasks.triageClusters(props.task.id, {
+      range: triageRange.value || undefined,
+    })
   } catch (exc) {
     if (seq === requestSeq) toast.error(errorMessage(exc))
   } finally {
@@ -510,6 +551,7 @@ function resetFilters(): void {
   priority.value = ''
   keyword.value = ''
   mine.value = false
+  triageRange.value = ''
   clearFocusedExecution()
   page.value = 1
   resetSelection()
@@ -1107,6 +1149,28 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
       </div>
     </section>
 
+    <div v-if="clusterContext.tasks > 1" class="rounded-tile border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-[11px] text-indigo-800">
+      <div class="flex flex-wrap items-center gap-2">
+        <span>
+          跨 <b>{{ clusterContext.tasks }}</b> 个任务（共 <b>{{ clusterContext.failures }}</b> 条），
+          当前查看任务 <b>#{{ task.id }}</b>（<b>{{ summary?.total ?? total }}</b> 条）
+        </span>
+        <span class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-for="taskId in clusterContext.taskIds"
+            :key="taskId"
+            type="button"
+            class="rounded-md border px-2 py-0.5 text-[10px] font-medium"
+            :class="taskId === task.id ? 'border-indigo-300 bg-white text-indigo-700' : 'border-indigo-200 bg-indigo-50 text-indigo-500'"
+            :aria-pressed="taskId === task.id"
+            @click="switchClusterTask(taskId)"
+          >
+            任务 #{{ taskId }}
+          </button>
+        </span>
+      </div>
+    </div>
+
     <div class="flex flex-wrap items-center gap-2">
       <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]" role="group" aria-label="数据范围">
         <button class="rounded-md px-2.5 py-1" :aria-pressed="scope === 'queue'" :class="scope === 'queue' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" title="全部未关闭的需处理项（待分派 / 处理中 / 待复核），可用「只看我的」过滤到本人" @click="changeScope('queue')">
@@ -1133,6 +1197,12 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
       <select v-model="priority" class="input w-[100px]" aria-label="按优先级筛选" @change="applyFilters">
         <option value="">优先级</option>
         <option v-for="item in priorityOptions" :key="item" :value="item">{{ item }}</option>
+      </select>
+      <select v-model="triageRange" class="input w-[116px]" aria-label="按时间范围筛选" @change="applyFilters">
+        <option value="">全部时间</option>
+        <option value="24h">近 24h</option>
+        <option value="7d">近 7 天</option>
+        <option value="30d">近 30 天</option>
       </select>
       <button v-if="clusterTag || clusterTagUnset" class="tag border-indigo-200 bg-indigo-50 text-indigo-700" :aria-label="`清除标签筛选 ${clusterTag || '未打标签'}`" @click="clearTagFilter">
         {{ clusterTag ? `#${clusterTag}` : '未打标签' }} ✕

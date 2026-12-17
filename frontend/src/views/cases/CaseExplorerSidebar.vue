@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { CaseFacetItem, CaseFacetTagItem, CaseFieldOption } from '../../types'
-import { formatFacetValue } from '../../utils/caseWorkbench'
+import { formatFacetValue, normalizeFacetValueToken } from '../../utils/caseWorkbench'
 
 const props = withDefaults(
   defineProps<{
@@ -53,8 +53,18 @@ const emit = defineEmits<{
           :key="item.value"
           type="button"
           class="case-explorer-row"
-          :class="{ 'is-active': activeFacetValue === item.value }"
-          @click="emit('select-facet', item.value)"
+          :class="{
+            'is-active':
+              normalizeFacetValueToken(activeFacetValue) === normalizeFacetValueToken(item.value),
+          }"
+          @click="
+            emit(
+              'select-facet',
+              normalizeFacetValueToken(activeFacetValue) === normalizeFacetValueToken(item.value)
+                ? ''
+                : item.value,
+            )
+          "
         >
           <span class="case-explorer-dot" style="background: #6366f1" />
           <span class="case-explorer-row__name" :title="facetValueLabel(item.value)">

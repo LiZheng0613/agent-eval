@@ -38,6 +38,7 @@ import {
   applyFacetSelection,
   emptyRuntimeFilters,
   formatFacetValue,
+  mergeFilters,
   toCaseListQuery,
 } from '../../utils/caseWorkbench'
 import {
@@ -178,7 +179,11 @@ const activeFacetValue = computed(() => {
   if (field === 'owner') return runtimeFilters.owner
   if (field.startsWith('custom:')) {
     const value = runtimeFilters.customFilters[field.slice(7)]
-    if (Array.isArray(value)) return JSON.stringify(value.map(String))
+    if (Array.isArray(value)) {
+      if (value.length === 0) return ''
+      if (value.length === 1) return String(value[0])
+      return JSON.stringify(value.map(String))
+    }
     return value === null || value === undefined ? '' : String(value)
   }
   return ''
@@ -249,9 +254,11 @@ async function loadFacets(): Promise<void> {
   const run = facetsLatest.begin()
   facetsLoading.value = true
   try {
+    // R2-A18：facets 与列表同口径合并视图 presetRules 中的 exec_env_id。
+    const execEnvId = mergeFilters(effective.value, runtimeFilters).execEnvId
     const data = await caseWorkbenchApi.facets(
       effective.value.explorer.facetField,
-      runtimeFilters.execEnvId,
+      execEnvId,
     )
     if (!run.isLatest()) return
     facets.value = data
@@ -334,9 +341,13 @@ function clearRuntimeFilters(): void {
 }
 
 function onFacetSelect(value: string): void {
+  const field = effective.value.explorer.facetField
+  const fieldType = field.startsWith('custom:')
+    ? workbench.fields.find((item) => `custom:${item.key}` === field)?.field_type
+    : undefined
   Object.assign(
     runtimeFilters,
-    applyFacetSelection(runtimeFilters, effective.value.explorer.facetField, value),
+    applyFacetSelection(runtimeFilters, field, value, fieldType),
   )
   clearSelection()
   reloadWorkbench()
@@ -606,7 +617,21 @@ async function submitCase(payload: CasePayload): Promise<void> {
     copySource.value = null
     await Promise.all([loadCases(), loadFacets()])
   } catch (exc) {
-    toast.error(errorMessage(exc))
+    if (exc instanceof ApiError && exc.status === 409 && exc.message.includes('回收站')) {
+      const openTrashNow = await confirm({
+        title: '用例编号已被回收站用例占用',
+        message: exc.message,
+        detail: '可前往用例回收站恢复原用例，或更换编号后重新保存。',
+        confirmText: '去回收站恢复',
+        cancelText: '更换编号',
+      })
+      if (openTrashNow) {
+        drawerOpenCase.value = false
+        openTrash()
+      }
+    } else {
+      toast.error(errorMessage(exc))
+    }
   } finally {
     saving.value = false
   }
@@ -677,7 +702,7 @@ async function openUpstreamDiffById(caseId: number): Promise<void> {
 
 async function ignoreUpstreamVersion(): Promise<void> {
   const data = diffData.value
-  if (!data) return
+  if (!data || !canUpdateCase.value) return
   try {
     await api.caseFlow.ignoreUpstream(data.dev_case_id, diffIgnoreReason.value)
     toast.success('已忽略该上游版本，本地调测稿保持不变')
@@ -899,7 +924,9 @@ const importHasWrites = computed(
 const importHasDeletedCodeConflict = computed(() =>
   (importPreview.value?.items ?? []).some(
     (item) =>
-      item.action === 'failed' && (item.message || '').includes('已删除的历史用例占用'),
+      item.action === 'failed' &&
+      ((item.message || '').includes('已删除的历史用例占用') ||
+        (item.message || '').includes('回收站')),
   ),
 )
 
@@ -2089,9 +2116,23 @@ onBeforeUnmount(() => {
         </table>
       </div>
       <template #footer>
-        <input v-model="diffIgnoreReason" class="input mr-auto max-w-xs text-xs" maxlength="200" placeholder="忽略原因（可选，记入审计）" />
+        <span v-if="!canUpdateCase" class="mr-auto text-[11px] text-slate-500">只读：仅可查看上游 Diff，无忽略权限</span>
+        <input
+          v-if="canUpdateCase"
+          v-model="diffIgnoreReason"
+          class="input mr-auto max-w-xs text-xs"
+          maxlength="200"
+          placeholder="忽略原因（可选，记入审计）"
+        />
         <button class="btn-ghost" @click="diffOpen = false">关闭</button>
-        <button class="btn-ghost" :disabled="diffSyncing || !diffData" @click="ignoreUpstreamVersion">忽略此版本</button>
+        <button
+          v-if="canUpdateCase"
+          class="btn-ghost"
+          :disabled="diffSyncing || !diffData"
+          @click="ignoreUpstreamVersion"
+        >
+          忽略此版本
+        </button>
       </template>
     </BaseModal>
 

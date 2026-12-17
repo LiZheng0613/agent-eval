@@ -134,6 +134,7 @@ const selectedRunId = ref<number | null>(null)
 
 let socket: WebSocket | null = null
 let socketTaskId: number | null = null
+let socketGeneration = 0
 let reconnectTimer: number | null = null
 let reconnectAttempts = 0
 let candidateRefreshTimer: number | null = null
@@ -792,10 +793,12 @@ function connectSocket(id: number): void {
   if (!wsToken) return
   if (socket && socketTaskId === id) return
   if (socket) disconnectSocket()
+  const generation = ++socketGeneration
   // P2-11：先申请一次性票据再握手，JWT 不再出现在 URL 中
   void openWebSocket(`/ws/tasks/${id}`)
     .then((ws) => {
-      if (unmounted) {
+      // R2-A45：任务切换/卸载后迟到的握手结果必须丢弃，不得关闭或覆盖新连接。
+      if (unmounted || generation !== socketGeneration || task.value?.id !== id) {
         ws.close()
         return
       }
@@ -876,6 +879,7 @@ function scheduleReconnect(): void {
 }
 
 function disconnectSocket(): void {
+  socketGeneration += 1
   if (reconnectTimer !== null) {
     window.clearTimeout(reconnectTimer)
     reconnectTimer = null

@@ -238,4 +238,50 @@ describe('TaskProcessingView', () => {
     })
     wrapper.unmount()
   })
+
+  it('R2-A49 / R2-D15：携带时间窗请求并显示跨多任务提示与样本任务切换', async () => {
+    const { api } = await import('../../src/api')
+    const TaskProcessingView = (await import('../../src/views/components/TaskProcessingView.vue')).default
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/p/:projectCode/tasks/:id', name: 'task-detail', component: { template: '<div />' } },
+      ],
+    })
+    await router.push(
+      '/p/demo/tasks/1?tab=processing&triage_view=board&triage_range=7d&cluster_tasks=5&cluster_failures=30&cluster_task_ids=1,2',
+    )
+    await router.isReady()
+    vi.mocked(api.tasks.triageSummary).mockClear()
+    vi.mocked(api.tasks.triageItems).mockClear()
+    const wrapper = mount(TaskProcessingView, {
+      props: {
+        task: {
+          id: 1,
+          code: 'TASK-1',
+          name: '演示任务',
+          status: 'COMPLETED',
+          total_cases: 2,
+          fail_count: 2,
+          error_count: 0,
+          max_turns_count: 0,
+        } as never,
+      },
+      global: {
+        plugins: [createPinia(), router],
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('跨 5 个任务（共 30 条）')
+    expect(wrapper.text()).toContain('当前查看任务 #1（2 条）')
+    expect(api.tasks.triageSummary).toHaveBeenCalledWith(1, { range: '7d' })
+    expect(vi.mocked(api.tasks.triageItems).mock.calls[0][1]).toMatchObject({ range: '7d' })
+    const switchButton = wrapper.findAll('button').find((item) => item.text().trim() === '任务 #2')
+    expect(switchButton).toBeTruthy()
+    await switchButton!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.params.id).toBe('2')
+    wrapper.unmount()
+  })
 })

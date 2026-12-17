@@ -342,6 +342,7 @@ test('处理视图 URL 上下文：来源、视图、筛选与分页独立解析
     priority: 'P0',
     keyword: '金额',
     mine: true,
+    range: '',
   })
 })
 
@@ -467,6 +468,7 @@ test('处理视图 API 参数：只下发非默认筛选', () => {
     priority: undefined,
     keyword: undefined,
     mine: false,
+    range: undefined,
   })
   const api = triageQueueApiQuery({
     ...DEFAULT_TRIAGE_QUEUE_QUERY,

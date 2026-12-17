@@ -22,8 +22,9 @@ const emit = defineEmits<{
   (e: 'sync-upstream'): void
   (e: 'promote-platform'): void
   (e: 'deprecate'): void
-(e: 'view-usage'): void
+  (e: 'view-usage'): void
   (e: 'sandbox', version?: number): void
+  (e: 'rollback', version: number): void
   (e: 'edit-meta'): void
   (e: 'delete'): void
 }>()
@@ -85,6 +86,13 @@ watch(
           </div>
           <p class="mt-1 font-mono text-[11px] text-slate-500">{{ template.code }}</p>
           <div class="mt-1"><ScopeBadge :scope="template.scope_type" /></div>
+          <p
+            v-if="template.forked_from_id"
+            class="mt-1 text-[11px] text-amber-700"
+          >
+            派生自父模板 #{{ template.forked_from_id }}<template v-if="template.forked_from_version">（基于 v{{ template.forked_from_version }}）</template>；
+            共享到项目/同步上游将回写父模板目标标识。
+          </p>
           <p v-if="template.description" class="mt-1 text-xs text-slate-500">{{ template.description }}</p>
         </div>
         <div class="flex flex-wrap gap-2">
@@ -186,13 +194,22 @@ watch(
                 <span class="text-[11px] text-slate-600">{{ version.changelog || '无变更说明' }}</span>
                 <span class="text-[10px] text-slate-500">{{ version.created_by || 'system' }} · {{ formatDateTime(version.created_at) }}</span>
               </div>
-              <button
-                v-if="canInProject('prompt:write')"
-                class="btn-ghost btn-xs"
-                @click="emit('sandbox', version.version)"
-              >
-                用此版本试用
-              </button>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-if="canInProject('prompt:write')"
+                  class="btn-ghost btn-xs"
+                  @click="emit('sandbox', version.version)"
+                >
+                  用此版本试用
+                </button>
+                <button
+                  v-if="version.version !== template.current_version && canInProject('prompt:rollback')"
+                  class="btn-ghost btn-xs text-amber-700"
+                  @click="emit('rollback', version.version)"
+                >
+                  回滚到此版本
+                </button>
+              </div>
             </div>
             <div v-if="version.variables?.length" class="flex flex-wrap gap-1 px-3 pb-2">
               <span v-for="variable in version.variables" :key="variable" class="tag font-mono">

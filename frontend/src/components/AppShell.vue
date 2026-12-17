@@ -199,6 +199,13 @@ useNotificationStream(
       }
     } else if (frame.type === 'notification.read' || frame.type === 'notification.read_all') {
       void loadNotifications()
+    } else if (
+      frame.type === 'notification.replay_truncated' ||
+      frame.type === 'replay_truncated' ||
+      frame.data?.replay_truncated === true
+    ) {
+      void loadNotifications()
+      void loadPendingApprovals()
     }
   },
   {

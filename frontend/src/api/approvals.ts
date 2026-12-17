@@ -1,4 +1,4 @@
-import { http } from './client'
+import { http, platformHttp } from './client'
 import type {
   ApprovalCategory,
   ApprovalDetail,
@@ -55,24 +55,25 @@ export interface ApprovalDecisionBody {
 const base = '/approvals'
 
 export const approvalsApi = {
+  // R2-D16：全局审批读接口不携带无关 X-Project-Id；写/提交接口仍按需携带项目头。
   list: (
     query: Record<string, string | number | null | undefined>,
     signal?: AbortSignal,
-  ) => http.get<ApprovalListResponse>(base, query, signal),
-  summary: () => http.get<ApprovalSummary>(`${base}/summary`),
+  ) => platformHttp.get<ApprovalListResponse>(base, query, signal),
+  summary: () => platformHttp.get<ApprovalSummary>(`${base}/summary`),
   pendingMap: (
     resourceType: string,
     resourceIds: number[],
     options?: { includeActionable?: boolean },
   ) =>
-    http.get<{ items: Record<string, ApprovalPendingMapItem> }>(`${base}/pending-map`, {
+    platformHttp.get<{ items: Record<string, ApprovalPendingMapItem> }>(`${base}/pending-map`, {
       resource_type: resourceType,
       resource_ids_csv: resourceIds.join(','),
       include_actionable: options?.includeActionable ? true : undefined,
     }),
-  detail: (id: number) => http.get<ApprovalDetail>(`${base}/${id}`),
+  detail: (id: number) => platformHttp.get<ApprovalDetail>(`${base}/${id}`),
   evidenceTrace: (id: number) =>
-    http.get<PromotionEvidenceTrace>(`${base}/${id}/evidence-trace`),
+    platformHttp.get<PromotionEvidenceTrace>(`${base}/${id}/evidence-trace`),
   submit: (body: ApprovalSubmitBody) =>
     http.post<{ created: ApprovalItem[]; count: number }>(base, body),
   approve: (id: number, body: ApprovalDecisionBody) =>

@@ -39,12 +39,34 @@ function currentUnread(frame: NotificationStreamFrame): number | null {
   return typeof value === 'number' ? value : null
 }
 
+function isReplayTruncatedFrame(frame: NotificationStreamFrame): boolean {
+  if (frame.type === 'notification.replay_truncated' || frame.type === 'replay_truncated') {
+    return true
+  }
+  return frame.data?.replay_truncated === true
+}
+
 function dispatch(frame: NotificationStreamFrame): void {
   if (frame.type === 'notification.created') {
     const data = frame.data ?? {}
-    if (typeof data.delivery_id === 'number') {
-      lastDeliveryId = data.delivery_id
+    // R2-A44 / R2-D13：游标语义统一为 INBOX 投递行 id，优先 inbox_delivery_id。
+    const inboxId =
+      typeof data.inbox_delivery_id === 'number'
+        ? data.inbox_delivery_id
+        : typeof data.delivery_id === 'number'
+          ? data.delivery_id
+          : null
+    if (inboxId !== null && (lastDeliveryId === null || inboxId > lastDeliveryId)) {
+      lastDeliveryId = inboxId
     }
+  }
+  if (isReplayTruncatedFrame(frame)) {
+    // 补推窗口被截断：通知消费方通过 REST 收件箱补齐缺失事件与未读数。
+    window.dispatchEvent(
+      new CustomEvent('notifications:replay-truncated', {
+        detail: { missed_count: Number(frame.data?.missed_count ?? 0) },
+      }),
+    )
   }
   const unread = currentUnread(frame)
   if (unread !== null) {
@@ -170,6 +192,11 @@ export function sendPing(): boolean {
 
 export function lastDelivery(): number | null {
   return lastDeliveryId
+}
+
+/** 测试与重连场景下重置游标。 */
+export function resetLastDelivery(): void {
+  lastDeliveryId = null
 }
 
 export function isManualClose(): boolean {

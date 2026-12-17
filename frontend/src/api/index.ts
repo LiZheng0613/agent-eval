@@ -426,6 +426,8 @@ export const api = {
     remove: (id: number) => http.delete<MessageResponse>(`/prompts/${id}`),
     createVersion: (id: number, content: string, changelog?: string | null) =>
       http.post<PromptTemplate>(`/prompts/${id}/versions`, { content, changelog }),
+    rollback: (id: number, payload: { target_version: number; changelog?: string | null }) =>
+      http.post<PromptTemplate>(`/prompts/${id}/rollback`, payload),
     fork: (id: number, payload?: { code?: string; name?: string; version?: number }) =>
       http.post<PromptTemplate>(`/prompts/${id}/fork`, payload ?? {}),
     publishToDomain: (id: number, payload?: { overwrite_existing?: boolean; changelog?: string | null }) =>
@@ -723,7 +725,10 @@ export const api = {
         page_size?: number
       },
     ) => http.get<Page<CaseExecutionItem>>(`/tasks/${id}/executions`, query),
-    triageSummary: (id: number) => http.get<TriageSummary>(`/tasks/${id}/triage/summary`),
+    triageSummary: (
+      id: number,
+      query?: { range?: '24h' | '7d' | '30d'; since?: string; until?: string },
+    ) => http.get<TriageSummary>(`/tasks/${id}/triage/summary`, query),
     triageItems: (
       id: number,
       query?: {
@@ -738,6 +743,9 @@ export const api = {
         priority?: string
         keyword?: string
         mine?: boolean
+        range?: '24h' | '7d' | '30d'
+        since?: string
+        until?: string
         page?: number
         page_size?: number
       },
@@ -750,7 +758,10 @@ export const api = {
       http.get<TriageAssignee[]>(`/tasks/${id}/triage/assignees`),
     triageEvents: (id: number, executionId: number) =>
       http.get<TriageEvent[]>(`/tasks/${id}/triage/items/${executionId}/events`),
-    triageClusters: (id: number) => http.get<TriageCluster[]>(`/tasks/${id}/triage/clusters`),
+    triageClusters: (
+      id: number,
+      query?: { range?: '24h' | '7d' | '30d'; since?: string; until?: string },
+    ) => http.get<TriageCluster[]>(`/tasks/${id}/triage/clusters`, query),
     exportResults: (
       id: number,
       latestPerCase: boolean,

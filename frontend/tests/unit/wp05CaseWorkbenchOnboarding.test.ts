@@ -47,7 +47,14 @@ test('R1-A09 / R1-A41 / R1-D04：工作台、路由与 facets 前端契约源码
     workbench.indexOf('const flowMenuItems'),
   )
   assert.match(deleteFn, /await Promise\.all\(\[loadCases\(\), loadFacets\(\)\]\)/)
-  assert.match(workbench, /caseWorkbenchApi\.facets\(\s*effective\.value\.explorer\.facetField,\s*runtimeFilters\.execEnvId,?\s*\)/)
+  assert.match(
+    workbench,
+    /mergeFilters\(effective\.value, runtimeFilters\)\.execEnvId/,
+  )
+  assert.match(
+    workbench,
+    /caseWorkbenchApi\.facets\(\s*effective\.value\.explorer\.facetField,\s*execEnvId,?\s*\)/,
+  )
   assert.match(workbench, /key === 'exec_env_id'[\s\S]*?Promise\.all\(\[loadCases\(\), loadFacets\(\)\]\)/)
 
   const api = readFileSync(`${root}api/caseWorkbench.ts`, 'utf8')

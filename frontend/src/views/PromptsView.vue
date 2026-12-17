@@ -29,7 +29,6 @@ import { useConfirm } from '../composables/useConfirm'
 import { errorMessage } from '../utils/errors'
 import { onboardingApi } from '../api/onboarding'
 import { parseJsonObject, templateTypeLabel } from '../utils/format'
-import { matchesAnyKeyword } from '../utils/search'
 import { useToastStore } from '../stores/toast'
 import { useAuthStore } from '../stores/auth'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -81,6 +80,11 @@ const loadingList = ref(false)
 const loadingDetail = ref(false)
 const keyword = ref('')
 const typeFilter = ref('')
+// R2-A50：真实分页与后端 total，避免模板超过 200 条后新模板不可见/选中丢失。
+const TEMPLATE_PAGE_SIZE = 50
+const page = ref(1)
+const templateTotal = ref(0)
+const totalPages = computed(() => Math.max(1, Math.ceil(templateTotal.value / TEMPLATE_PAGE_SIZE)))
 
 const createOpen = ref(false)
 const creating = ref(false)
@@ -150,9 +154,7 @@ const sandboxForm = reactive({
   temperature: null as number | null,
 })
 
-const filteredTemplates = computed(() =>
-  templates.value.filter((item) => matchesAnyKeyword(keyword.value, [item.code, item.name])),
-)
+const filteredTemplates = computed(() => templates.value)
 
 // 沙盒模型与执行链路同一套注册数据：按当前模式过滤角色，避免选到跨角色模型；
 // 按 id 升序排列，使缺省项与后端「id 最小的启用模型」规则一致。
@@ -251,13 +253,14 @@ async function loadModels(): Promise<void> {
 
 const templatesLatest = useLatestRequest()
 
-async function loadTemplates(): Promise<boolean> {
+async function loadTemplates(options: { preserveSelection?: boolean } = {}): Promise<boolean> {
   const run = templatesLatest.begin()
   loadingList.value = true
   try {
-    const page = await api.prompts.list(
+    const pageData = await api.prompts.list(
       {
-        page_size: 200,
+        page: page.value,
+        page_size: TEMPLATE_PAGE_SIZE,
         template_type: (typeFilter.value || undefined) as
           | 'USER_SIMULATOR'
           | 'LLM_JUDGE'
@@ -269,13 +272,25 @@ async function loadTemplates(): Promise<boolean> {
       run.signal,
     )
     if (!run.isLatest()) return false
-    templates.value = page.items
-    const stillExists = page.items.some((item) => item.id === selectedId.value)
-    if (!stillExists) {
-      const first = page.items[0]
+    templates.value = pageData.items
+    templateTotal.value = pageData.total
+    if (page.value > totalPages.value) {
+      page.value = totalPages.value
+      await loadTemplates(options)
+      return true
+    }
+    if (selectedId.value === null) {
+      const first = pageData.items[0]
       selectedId.value = first?.id ?? null
       if (first) await loadDetail(first.id)
       else detail.value = null
+      return true
+    }
+    // R2-A50：当前选中模板不在当前页时保留已打开详情，绝不静默跳回首项。
+    if (detail.value?.id !== selectedId.value) {
+      const stillExists = pageData.items.some((item) => item.id === selectedId.value)
+      const target = stillExists ? selectedId.value : selectedId.value
+      if (target !== null) await loadDetail(target)
     }
     return true
   } catch (exc) {
@@ -285,6 +300,13 @@ async function loadTemplates(): Promise<boolean> {
   } finally {
     if (run.isLatest()) loadingList.value = false
   }
+}
+
+async function changeTemplatePage(next: number): Promise<void> {
+  const target = Math.min(Math.max(1, next), totalPages.value)
+  if (target === page.value) return
+  page.value = target
+  await loadTemplates({ preserveSelection: true })
 }
 
 async function refreshTemplates(): Promise<void> {
@@ -345,7 +367,12 @@ async function submitFork(): Promise<void> {
     })
     toast.success('已复制到本团队独立使用')
     forkOpen.value = false
-    await loadTemplates()
+    keyword.value = ''
+    typeFilter.value = ''
+    page.value = 1
+    detail.value = created
+    selectedId.value = created.id
+    await loadTemplates({ preserveSelection: true })
     await selectTemplate(created.id)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -356,20 +383,28 @@ async function submitFork(): Promise<void> {
 
 async function publishToDomain(): Promise<void> {
   if (!detail.value) return
+  const parentHint = detail.value.forked_from_id
+    ? `该模板派生自父模板 #${detail.value.forked_from_id}，确认后回写该父模板目标标识；内容无变化时自动幂等跳过。`
+    : '若项目已存在同编码共享模板，将新增一个递增版本；项目内 DEV/QA 团队均可见。'
   const ok = await confirm({
     title: '共享到项目',
     message: `确认将 ${detail.value.name} 共享到当前项目（DEV/QA 团队共用）？`,
-    detail: '若项目已存在同编码共享模板，将新增一个递增版本；项目内 DEV/QA 团队均可见。',
+    detail: parentHint,
     confirmText: '确认共享',
   })
   if (!ok) return
   try {
+    const parentId = detail.value.forked_from_id
     const updated = await api.prompts.publishToDomain(detail.value.id, {
       overwrite_existing: true,
     })
-    toast.success('已共享到项目')
+    toast.success(
+      parentId
+        ? `已按血缘回写父模板 #${updated.id}（${updated.code}）`
+        : '已共享到项目',
+    )
     detail.value = updated
-    await loadTemplates()
+    await loadTemplates({ preserveSelection: true })
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -395,7 +430,34 @@ async function syncUpstream(): Promise<void> {
     const result = (await onboardingApi.assets.syncUpstream('prompts', detail.value.id)) as { changed_fields?: string[] }
     toast.success(`已同步共享源更新：${(result.changed_fields ?? []).length} 个字段变更`)
     await loadDetail(detail.value.id)
-    await loadTemplates()
+    await loadTemplates({ preserveSelection: true })
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function rollbackToVersion(targetVersion: number): Promise<void> {
+  if (!detail.value) return
+  if (!canInProject('prompt:rollback')) {
+    toast.error('没有回滚 Prompt 版本的权限')
+    return
+  }
+  const source = detail.value.versions.find((item) => item.version === targetVersion)
+  const ok = await confirm({
+    title: '回滚模板版本',
+    message: `确认将 ${detail.value.code} 回滚到 v${targetVersion}？`,
+    detail: '回滚会以该版本内容生成新的递增版本号并记录审计，历史版本仍完整保留。',
+    confirmText: '确认回滚',
+  })
+  if (!ok) return
+  try {
+    const updated = await api.prompts.rollback(detail.value.id, {
+      target_version: targetVersion,
+      changelog: `回滚至 v${targetVersion}${source?.changelog ? `（${source.changelog}）` : ''}`,
+    })
+    detail.value = updated
+    toast.success(`已回滚至 v${targetVersion}（当前 v${updated.current_version}）`)
+    await loadTemplates({ preserveSelection: true })
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -420,7 +482,7 @@ async function promotePlatform(): Promise<void> {
   try {
     await onboardingApi.assets.promotePlatform('prompts', detail.value.id)
     toast.success('已共享到平台')
-    await loadTemplates()
+    await loadTemplates({ preserveSelection: true })
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -431,7 +493,7 @@ async function deprecate(): Promise<void> {
   try {
     await onboardingApi.assets.deprecate('prompts', detail.value.id)
     toast.success('已下线停用（历史引用仍可解析）')
-    await loadTemplates()
+    await loadTemplates({ preserveSelection: true })
     await loadDetail(detail.value.id)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -494,7 +556,7 @@ async function adoptCandidate(candidate: PromptDomainCandidate): Promise<void> {
     await api.prompts.publishToDomain(candidate.id, { overwrite_existing: true })
     toast.success('已共享到项目')
     candidateOpen.value = false
-    await loadTemplates()
+    await loadTemplates({ preserveSelection: true })
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -528,7 +590,12 @@ async function submitCreate(): Promise<void> {
     })
     toast.success(`模板 ${created.code} 已创建`)
     createOpen.value = false
-    await loadTemplates()
+    keyword.value = ''
+    typeFilter.value = ''
+    page.value = 1
+    detail.value = created
+    selectedId.value = created.id
+    await loadTemplates({ preserveSelection: true })
     await selectTemplate(created.id)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -560,7 +627,7 @@ async function submitVersion(): Promise<void> {
     )
     detail.value = updated
     versionOpen.value = false
-    await loadTemplates()
+    await loadTemplates({ preserveSelection: true })
     toast.success(`已发布 v${updated.current_version}`)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -602,7 +669,7 @@ async function submitMeta(): Promise<void> {
     })
     detail.value = updated
     metaOpen.value = false
-    await loadTemplates()
+    await loadTemplates({ preserveSelection: true })
     toast.success('模板信息已更新')
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -717,9 +784,9 @@ onMounted(() => {
     <div class="grid gap-5 lg:grid-cols-[clamp(260px,26vw,340px)_minmax(0,1fr)]">
       <section class="card flex max-h-[720px] flex-col overflow-hidden">
         <div class="space-y-2 border-b border-slate-200 p-3">
-          <input v-model="keyword" class="input !py-1.5 text-xs" placeholder="搜索编码 / 名称（分号分隔多词）" @keyup.enter="loadTemplates" />
+          <input v-model="keyword" class="input !py-1.5 text-xs" placeholder="搜索编码 / 名称（分号分隔多词）" @keyup.enter="page = 1; loadTemplates()" />
           <div class="flex gap-2">
-            <select v-model="typeFilter" class="input !py-1.5 text-xs" @change="loadTemplates">
+            <select v-model="typeFilter" class="input !py-1.5 text-xs" @change="page = 1; loadTemplates()">
               <SelectButton />
               <option value="">全部类型</option>
               <option value="USER_SIMULATOR">用户模拟器</option>
@@ -729,7 +796,9 @@ onMounted(() => {
             </select>
             <button class="btn-ghost btn-xs shrink-0" @click="refreshTemplates">刷新</button>
           </div>
-          <p class="text-[11px] text-slate-500">共 {{ filteredTemplates.length }} 条</p>
+          <p class="text-[11px] text-slate-500">
+            共 {{ templateTotal }} 条 · 第 {{ page }} / {{ totalPages }} 页 · 当前展示 {{ templates.length }} 条
+          </p>
         </div>
         <div class="flex-1 overflow-y-auto">
           <button
@@ -757,7 +826,15 @@ onMounted(() => {
                   class="mt-1 inline-block rounded-full bg-amber-50 px-2 py-0.5 text-[9.5px] font-semibold text-amber-700"
                   :title="`共享源已更新至 v${item.upstream_version}，本地基线 v${item.forked_from_version ?? 1}`"
                 >共享源已更新</span>
-            <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
+            <div class="mt-1 flex flex-wrap items-center gap-1">
+              <ScopeBadge :scope="item.scope_type" />
+              <span
+                v-if="item.forked_from_id"
+                class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-700"
+              >
+                派生自 #{{ item.forked_from_id }}
+              </span>
+            </div>
             <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-slate-600">
               <span class="tag">{{ templateTypeLabel(item.template_type) }}</span>
               <span>v{{ item.current_version }}</span>
@@ -771,6 +848,26 @@ onMounted(() => {
             title="没有匹配的模板"
             description="调整筛选条件或新建模板。"
           />
+        </div>
+        <div
+          v-if="templateTotal > 0"
+          class="flex items-center justify-between gap-2 border-t border-slate-200 px-3 py-2 text-[11px] text-slate-500"
+        >
+          <button
+            class="btn-ghost btn-xs"
+            :disabled="page <= 1 || loadingList"
+            @click="changeTemplatePage(page - 1)"
+          >
+            上一页
+          </button>
+          <span>第 {{ page }} / {{ totalPages }} 页</span>
+          <button
+            class="btn-ghost btn-xs"
+            :disabled="page >= totalPages || loadingList"
+            @click="changeTemplatePage(page + 1)"
+          >
+            下一页
+          </button>
         </div>
       </section>
 
@@ -787,6 +884,7 @@ onMounted(() => {
             @sync-upstream="syncUpstream"
             @promote-platform="promotePlatform"
             @deprecate="deprecate"
+        @rollback="rollbackToVersion"
         @edit-meta="openMeta"
         @delete="removeTemplate"
       />

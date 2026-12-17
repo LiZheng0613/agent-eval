@@ -194,4 +194,75 @@ describe('BatchFailureAnalytics', () => {
     expect('issue_type' in router.currentRoute.value.query).toBe(false)
     expect('keyword' in router.currentRoute.value.query).toBe(false)
   })
+
+  it('R2-A49 / R2-D15：聚类跨多任务显式提示、携带时间窗并支持切换样本任务', async () => {
+    const BatchFailureAnalytics = (
+      await import('../../src/views/components/BatchFailureAnalytics.vue')
+    ).default
+    const { api } = await import('../../src/api')
+    vi.mocked(api.stats.batchFailures).mockResolvedValueOnce({
+      ...analytics,
+      clusters: [
+        {
+          ...analytics.clusters[0],
+          tasks: 5,
+          failures: 30,
+          samples: [
+            { ...analytics.clusters[0].samples[0], task_id: 101, task_name: '支付回归' },
+            {
+              ...analytics.clusters[0].samples[0],
+              execution_id: 2,
+              case_id: 12,
+              case_code: 'CASE-12',
+              task_id: 202,
+              task_name: '账单回归',
+            },
+          ],
+        },
+      ],
+    } as never)
+    const { useAuthStore } = await import('../../src/stores/auth')
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/p/:projectCode/dashboard', name: 'dashboard', component: { template: '<div />' } },
+        { path: '/p/:projectCode/tasks/:id', name: 'task-detail', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/p/demo/dashboard')
+    await router.isReady()
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useAuthStore().applyProfile({
+      id: 1,
+      username: 'admin',
+      display_name: '管理员',
+      roles: ['SYSTEM_ADMIN'],
+      permissions: [],
+      must_change_password: false,
+    })
+    const wrapper = mount(BatchFailureAnalytics, {
+      global: {
+        plugins: [pinia, router],
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    await wrapper.find('tbody tr').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('跨 5 个任务（共 30 条失败）')
+    const task202 = wrapper.findAll('button').find((item) => item.text().includes('#202'))
+    expect(task202).toBeTruthy()
+    await task202!.trigger('click')
+    const go = wrapper.findAll('button').find((item) => item.text().includes('去任务视图'))
+    await go!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.params.id).toBe('202')
+    expect(router.currentRoute.value.query).toMatchObject({
+      triage_range: '24h',
+      cluster_tasks: '5',
+      cluster_failures: '30',
+      cluster_task_ids: '101,202',
+    })
+  })
 })

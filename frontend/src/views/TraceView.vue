@@ -52,6 +52,7 @@ const livePhase = ref<{ phase: ExecutionPhase | null; turnIndex: number | null }
 })
 
 let socket: WebSocket | null = null
+let socketGeneration = 0
 let reconnectTimer: number | null = null
 let reconnectAttempts = 0
 let refreshTimer: number | null = null
@@ -760,10 +761,12 @@ function onVisibilityChange(): void {
 function connectSocket(id: number): void {
   const wsToken = getToken()
   if (socket || unmounted || !wsToken) return
+  const generation = ++socketGeneration
   // P2-11：先申请一次性票据再握手，JWT 不再出现在 URL 中
   void openWebSocket(`/ws/executions/${id}`)
     .then((ws) => {
-      if (unmounted) {
+      // R2-A45：切换执行/卸载后迟到的握手结果立即关闭，避免覆盖当前连接。
+      if (unmounted || generation !== socketGeneration || executionId.value !== id) {
         ws.close()
         return
       }
@@ -840,6 +843,7 @@ function scheduleReconnect(): void {
 }
 
 function disconnectSocket(): void {
+  socketGeneration += 1
   clearFallback()
   clearWatchdog()
   if (reconnectTimer !== null) {
