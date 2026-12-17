@@ -72,6 +72,11 @@ from agent_eval.services.notifications.dispatcher import (
     recipient_config,
     resolve_inbox_delivery,
 )
+from agent_eval.services.notifications.pat_scope import (
+    notification_pat_condition,
+    notification_pat_filter,
+    pat_notification_project_ids,
+)
 
 router = APIRouter(prefix="/notifications", tags=["通知"])
 
@@ -456,16 +461,8 @@ def _pat_locked_project_id(user: CurrentUser) -> int | None:
 
 
 def _pat_project_filter(user: CurrentUser) -> list[Any]:
-    """AUDIT-058：锁定单项目的 PROJECT PAT 只能读取本项目内的个人通知。
-
-    ``notification:read`` 只约束能力域，不与令牌绑定的 ``project_id`` 比对；
-    对 ``user.is_pat and user.project_id is not None`` 的调用强制追加
-    ``NotificationEvent.project_id == user.project_id``，防止跨项目读取通知标题 / payload。
-    """
-    locked = _pat_locked_project_id(user)
-    if locked is not None:
-        return [NotificationEvent.project_id == locked]
-    return []
+    """R3-A01：统一 PAT 通知项目范围谓词（PROJECT 锁单项目 / USER 白名单 fail-closed）。"""
+    return notification_pat_filter(user)
 
 
 async def _unread_count(
@@ -475,6 +472,7 @@ async def _unread_count(
     project_id: int | None = None,
     category: str | None = None,
     pat_project_id: int | None = None,
+    pat_project_ids: frozenset[int] | None = None,
 ) -> int:
     conditions = [
         NotificationDelivery.user_id == user_id,
@@ -482,9 +480,11 @@ async def _unread_count(
         NotificationDelivery.status != "DEAD",
         NotificationDelivery.read_at.is_(None),
     ]
-    # R2-A43：与收件箱列表共用 project/category 过滤；PAT 项目锁与显式 project_id
-    # 同时追加即自然取交集（跨项目查询返回 0）。
-    if pat_project_id is not None:
+    # R2-A43 / R3-A01：与收件箱列表共用 project/category 过滤；PAT 项目范围与显式
+    # project_id 同时追加即自然取交集（跨项目查询返回 0，空集合 fail-closed）。
+    if pat_project_ids is not None:
+        conditions.append(notification_pat_condition(pat_project_ids))
+    elif pat_project_id is not None:
         conditions.append(NotificationEvent.project_id == int(pat_project_id))
     if project_id is not None:
         conditions.append(NotificationEvent.project_id == int(project_id))
@@ -558,7 +558,7 @@ async def list_notifications_api(
             user.id,
             project_id=project_id,
             category=category,
-            pat_project_id=_pat_locked_project_id(user),
+            pat_project_ids=pat_notification_project_ids(user),
         ),
         since_id=since_id,
         total=total,
@@ -574,10 +574,13 @@ async def mark_read(
     user: CurrentUser = Depends(require_notification_read),
 ) -> dict[str, Any]:
     # AUDIT-029：传入的可能是 WS 帧里的 WEBSOCKET 投递行 id，按同事件映射到 INBOX 行再标记。
-    # AUDIT-058：PROJECT PAT 只能标记本项目事件对应的投递行，跨项目 id 一律 404。
-    locked_project_id = _pat_locked_project_id(user)
+    # AUDIT-058 / R3-A01：PROJECT PAT 锁单项目、USER PAT 受白名单约束，越界 id 一律 404。
+    scope_ids = pat_notification_project_ids(user)
     row = await resolve_inbox_delivery(
-        db, user.id, delivery_id, project_id=locked_project_id
+        db,
+        user.id,
+        delivery_id,
+        allowed_project_ids=scope_ids,
     )
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "通知不存在")
@@ -587,13 +590,17 @@ async def mark_read(
     count = await _unread_count(
         db,
         user.id,
-        pat_project_id=locked_project_id,
+        pat_project_ids=scope_ids,
     )
     await event_bus.publish_notification(
         user.id,
         {
             "type": "notification.read",
-            "data": {"delivery_id": row.id, "unread_count": count},
+            "data": {
+                "delivery_id": row.id,
+                "inbox_delivery_id": row.id,
+                "unread_count": count,
+            },
         },
     )
     return {"ok": True, "delivery_id": row.id, "unread_count": count}
@@ -609,13 +616,13 @@ async def mark_all_read(
         NotificationDelivery.delivery_kind == "INBOX",
         NotificationDelivery.read_at.is_(None),
     ]
-    # AUDIT-058：PROJECT PAT 的 read-all 只能影响本项目事件，不得清空其他项目的未读。
-    locked_project_id = _pat_locked_project_id(user)
-    if locked_project_id is not None:
+    # AUDIT-058 / R3-A01：PAT 的 read-all 只影响令牌允许范围内的项目事件，不得清空其他项目的未读。
+    scope_ids = pat_notification_project_ids(user)
+    if scope_ids is not None:
         conditions.append(
             NotificationDelivery.event_id.in_(
                 select(NotificationEvent.id).where(
-                    NotificationEvent.project_id == locked_project_id
+                    notification_pat_condition(scope_ids)
                 )
             )
         )

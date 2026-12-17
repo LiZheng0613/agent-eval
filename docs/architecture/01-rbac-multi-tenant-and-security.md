@@ -180,8 +180,8 @@ flowchart LR
 - **有效期必填**：新签发的 `PROJECT` / `USER` 令牌必须设置有效期（`expires_in_days` 或 `expires_at`，上限 365 天）；存量无有效期的令牌保持可用。
 - **改密即吊销**：管理员重置密码与用户自行修改密码都会在同一事务内吊销该账号全部未吊销令牌，并在审计 `detail` 中记录 `revoked_tokens`。
 - **停用/锁定即永久撤回**：账号进入 `DISABLED` / `LOCKED` 等非 `ACTIVE` 状态（含登录失败自动锁定）时，同事务递增 `token_version`、永久吊销全部 PAT 与其签发的有效邀请码并记审计；重新启用/解锁不复活旧 JWT 与旧 PAT。
-- **下载票据拒绝 PAT**：`POST /auth/download-ticket` 对任何个人令牌（`ae_pat_` / `ae_adm_`）明确返回 `403 PAT_DOWNLOAD_TICKET_UNSUPPORTED`，引导直接使用 `Authorization: Bearer <令牌>` 访问导出接口；仅登录态 JWT 可签发短时导出票据，杜绝票据还原完整身份放大 PAT scopes 或绕过吊销。
+- **下载票据支持受限 PAT（R3-D02）**：`POST /auth/download-ticket` 恢复对 PAT 签发 60 秒短时下载票据，但票据载荷记录完整受限身份（`is_pat=True`、`token_id`、`user_id`、`token_scope_type`、`project_id`、`allowed_project_ids`、`scopes`）并锁定项目；兑换路径实时回查 DB 校验令牌未吊销/未过期、持有人 `ACTIVE`、项目/域有效，按 `token.scopes` 交集构造受限 `CurrentUser`（绝不还原完整用户身份/角色），再交目标导出端点执行 `require_permission` 与项目锁/白名单校验，实现零提权（受限 PAT 换票访问无权导出仍 403、吊销后立即 401）；`/auth/ws-ticket` 保持对 PAT 返回 403 不变。
 - **GLOBAL 令牌的域治理收敛**：超管全局令牌 `ae_adm_` 的域级权限按 `token.scopes` 与 `DOMAIN_PERMISSION_CODES` 取交集（`domain:*` 通配符可用），`domain:asset_write` 控制域共享资产维护，`domain:members:manage` 控制域成员管理与对应 ACCESS 审批；未声明相应 scope 一律 `403`。
 - **令牌不能自举**：任何令牌都不能签发、枚举、吊销令牌或再次查看明文；身份敏感的工作空间接口对个人令牌一律拒绝。
-- **个人令牌的项目约束是纵深防御**：除项目解析入口外，统一审批服务与权限计算函数同样按令牌的项目锁 / 白名单裁剪，令牌只能查看、处置其项目范围内的审批单；通知投递记录 `/notifications/deliveries` 对锁定项目 `PROJECT` 令牌同样强制项目过滤并收敛 `delivery_kind` 枚举。
+- **个人令牌的项目约束是纵深防御**：除项目解析入口外，统一审批服务与权限计算函数同样按令牌的项目锁 / 白名单裁剪，令牌只能查看、处置其项目范围内的审批单；通知列表/未读数/投递记录/已读/read-all 与通知 WebSocket 初始补推、ack、实时帧均按统一 PAT 项目范围谓词过滤（`PROJECT` 锁单项目、`USER` 按 `allowed_project_ids` 白名单且空集合 fail-closed、`GLOBAL` 保持个人通知全量语义），并收敛 `delivery_kind` 枚举。
 - **不回退默认项目**：未绑定项目的 `USER` / `GLOBAL` 令牌（`ae_pat_` / `ae_adm_`）在请求未携带项目头时保持未绑定（项目级接口返回 403，MCP 项目级工具返回 `400 MCP_PROJECT_REQUIRED`），不会落到 `DEFAULT_PROJECT_CODE`。

@@ -24,7 +24,6 @@ from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationE
 from agent_eval.core.search import keyword_condition
 from agent_eval.core.security import get_current_operator, get_current_user
 from agent_eval.db.session import current_project_id, get_db
-from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import CaseCandidate
 from agent_eval.models.enums import RevisionChangeType
 from agent_eval.models.test_case import TestCase
@@ -37,6 +36,7 @@ from agent_eval.schemas.ops import (
     CandidatePromoteRequest,
     CandidateUpdate,
 )
+from agent_eval.services.case_flow.service import candidate_inflight_approval_id
 from agent_eval.services.case_workbench import fields as field_service
 from agent_eval.services.facts import ensure_review_gate
 from agent_eval.services.revision.refs import refresh_template_refs
@@ -68,6 +68,30 @@ async def _get_candidate(db: AsyncSession, candidate_id: int) -> CaseCandidate:
     if candidate is None:
         raise NotFoundError("候选用例不存在")
     return candidate
+
+
+async def _get_candidate_for_update(
+    db: AsyncSession, candidate_id: int
+) -> CaseCandidate:
+    """R3-A06：候选修改类入口统一加行锁，避免与审批转交/转正并发交错。"""
+    candidate = (
+        await db.execute(
+            select(CaseCandidate)
+            .where(CaseCandidate.id == candidate_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if candidate is None:
+        raise NotFoundError("候选用例不存在")
+    return candidate
+
+
+async def _assert_no_inflight_candidate_transfer(
+    db: AsyncSession, candidate_id: int
+) -> None:
+    pending = await candidate_inflight_approval_id(db, int(candidate_id))
+    if pending is not None:
+        raise ConflictError("该候选已转交开发审批中，请等待审批或先撤回")
 
 
 @router.get("", response_model=Page[CandidateOut], summary="候选池列表")
@@ -158,7 +182,8 @@ async def update_candidate(
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
 ) -> CandidateOut:
-    candidate = await _get_candidate(db, candidate_id)
+    candidate = await _get_candidate_for_update(db, candidate_id)
+    await _assert_no_inflight_candidate_transfer(db, candidate_id)
     updates = payload.model_dump(exclude_unset=True)
     if "status" in updates:
         if updates["status"] == "PROMOTED":
@@ -185,9 +210,10 @@ async def reject_candidate(
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
 ) -> CandidateOut:
-    candidate = await _get_candidate(db, candidate_id)
+    candidate = await _get_candidate_for_update(db, candidate_id)
     if candidate.status == "PROMOTED" or candidate.promoted_case_id is not None:
         raise ConflictError("已转正的候选不能拒绝")
+    await _assert_no_inflight_candidate_transfer(db, candidate_id)
     candidate.status = "REJECTED"
     candidate.note = note or candidate.note
     candidate.reviewed_by = operator
@@ -222,16 +248,7 @@ async def promote_candidate(
         raise ConflictError("候选已转正，不能重复转正")
     if candidate.status == "REJECTED":
         raise ValidationError("已拒绝的候选不能转正")
-    pending_transfer = await db.scalar(
-        select(ApprovalRequest.id).where(
-            ApprovalRequest.kind.in_(["CASE_PROMOTION", "CASE_TRANSFER"]),
-            ApprovalRequest.resource_type == "case_candidate",
-            ApprovalRequest.resource_id == candidate.id,
-            ApprovalRequest.status == "PENDING",
-        )
-    )
-    if pending_transfer is not None:
-        raise ConflictError("该候选已转交开发审批中，不能同时在 QA 转正")
+    await _assert_no_inflight_candidate_transfer(db, candidate.id)
 
     data = dict(candidate.draft or {})
     data.update(payload.case or {})

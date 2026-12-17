@@ -816,10 +816,11 @@ async def publish_template_to_domain(
         await db.rollback()
         raise ConflictError("Prompt 发布并发冲突，请刷新后重试") from exc
     await notify_completed_asset_approvals(completed, user)
-    try:
-        await emit_domain_publish_event(event_info, actor=user)
-    except Exception:
-        logger.exception("Prompt 发布通知埋点异常（已忽略）")
+    if action != "skipped":
+        try:
+            await emit_domain_publish_event(event_info, actor=user)
+        except Exception:
+            logger.exception("Prompt 发布通知埋点异常（已忽略）")
     await bump_l2_cache_epochs(
         project_id=int(project.id),
         domain_id=int(project.domain_id),

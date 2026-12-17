@@ -1019,8 +1019,10 @@ async def update_member(
     ):
         raise ConflictError("项目至少保留一位负责人，不能降级最后一位负责人")
     old_role_code = current_role.code if current_role is not None else None
+    old_role_id = int(member.role_id)
     old_perms = await _role_perm_codes(db, member.role_id, old_role_code or "") if current_role else frozenset()
     new_perms = await _role_perm_codes(db, int(role.id), str(role.code))
+    role_changed = old_role_id != int(role.id) or old_perms != new_perms
     member.role_id = role.id
     if old_perms - new_perms:
         # 降权：秒失效
@@ -1046,10 +1048,18 @@ async def update_member(
         resource_id=member.user_id,
         detail={"before": old_role_code, "after": role.code},
     )
-    # D3-01：直改角色后收口该用户对本项目的在途 ACCESS 审批单
-    completed_approvals = await complete_pending_access_approvals(
-        db, project_id=project_id, user_id=int(member.user_id), reviewer=user, role_id=int(role.id)
-    )
+    # D3-01 / R3-A03：仅新增或角色/权限真实变化时收口在途 ACCESS 审批单；
+    # 同角色 no-op PATCH 不得误将在途升级审批置为 STALE（与批量接口口径一致）。
+    if role_changed:
+        completed_approvals = await complete_pending_access_approvals(
+            db,
+            project_id=project_id,
+            user_id=int(member.user_id),
+            reviewer=user,
+            role_id=int(role.id),
+        )
+    else:
+        completed_approvals = []
     await db.commit()
     if completed_approvals:
         from agent_eval.services.asset_collaboration import (

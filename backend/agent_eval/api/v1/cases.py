@@ -637,6 +637,7 @@ def _custom_field_is_unset_condition(
         conditions.extend(
             [
                 func.jsonb_typeof(column) == "null",
+                func.jsonb_typeof(column) != "array",
                 and_(
                     func.jsonb_typeof(column) == "array",
                     func.jsonb_array_length(column) == 0,

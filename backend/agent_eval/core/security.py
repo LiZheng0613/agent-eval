@@ -178,15 +178,23 @@ def create_download_ticket(
     *,
     project_id: int,
     expires_seconds: int = DOWNLOAD_TICKET_SECONDS,
+    is_pat: bool = False,
+    token_id: int | None = None,
+    token_scope_type: str | None = None,
+    allowed_project_ids: frozenset[int] | None = None,
+    scopes: frozenset[str] | None = None,
 ) -> tuple[str, int]:
     """创建只能用于导出接口的短时下载凭证。
 
     浏览器原生下载无法携带 Authorization 头，前端把该凭证拼到下载 URL；
     凭证只允许访问 ``/export`` 路径，60 秒后失效，并**锁定签发时的项目**，
     下载端无需再传 ``X-Project-Id`` 也不会串租户。
+
+    R3-D02：PAT 也可签发受限下载票据，但载荷必须完整记录 PAT 身份与权限，
+    兑换时不得还原为完整用户身份，而是回查 DB 实时复核并构造受限 ``CurrentUser``。
     """
     expire = datetime.now(UTC) + timedelta(seconds=expires_seconds)
-    payload = {
+    payload: dict[str, object] = {
         "sub": str(user_id),
         "username": username,
         "ver": token_version,
@@ -196,6 +204,23 @@ def create_download_ticket(
         "iat": datetime.now(UTC),
         "exp": expire,
     }
+    if is_pat:
+        if token_id is None:
+            raise ValueError("PAT 下载票据必须绑定 token_id")
+        payload.update(
+            {
+                "is_pat": True,
+                "token_id": int(token_id),
+                "user_id": int(user_id),
+                "token_scope_type": (token_scope_type or "PROJECT").upper(),
+                "allowed_project_ids": (
+                    sorted(int(item) for item in allowed_project_ids)
+                    if allowed_project_ids is not None
+                    else None
+                ),
+                "scopes": sorted(str(item) for item in (scopes or frozenset())),
+            }
+        )
     token = jwt.encode(payload, settings.secret_key, algorithm=settings.jwt_algorithm)
     return token, expires_seconds
 
@@ -368,6 +393,7 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
             is_pat=True,
             is_global_admin_token=True,
             token_id=int(row.id),
+            token_scope_type=scope_type,
         )
 
     if raw_token.startswith(ADMIN_TOKEN_PREFIX):
@@ -395,6 +421,7 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
             is_pat=True,
             allowed_project_ids=normalize_allowed_project_ids(row.allowed_project_ids),
             token_id=int(row.id),
+            token_scope_type=scope_type,
         )
 
     # PROJECT：锁死单项目，实时核验 ProjectMember 或有效 DomainMember（派生角色非空）
@@ -438,6 +465,151 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
         is_pat=True,
         platform_permissions=frozenset(),
         token_id=int(row.id),
+        token_scope_type=scope_type,
+    )
+
+
+async def _load_pat_ticket_user(db: AsyncSession, payload: dict) -> CurrentUser:
+    """兑换 PAT 下载票据：实时回查令牌/持有人/项目状态，构造受限 CurrentUser。
+
+    R3-D02：绝不按完整用户重算角色，不恢复为拥有全部权限的登录身份；仅保留
+    与票据签发时一致的令牌 scopes 与项目锁/白名单，再由目标导出端点按项目
+    权限与 ``require_permission`` 正常校验（零提权）。
+    """
+    try:
+        token_id = int(payload.get("token_id"))
+    except (TypeError, ValueError) as exc:
+        raise _unauthorized("无效的 PAT 下载凭证") from exc
+    row = await db.get(SysApiToken, token_id)
+    if row is None or row.revoked_at is not None:
+        raise _unauthorized("下载凭证对应的令牌已吊销或不存在")
+    if row.expires_at is not None and row.expires_at <= db_now():
+        raise _unauthorized("下载凭证对应的令牌已过期")
+    subject = str(payload.get("sub") or payload.get("user_id") or "")
+    if not subject.isdigit() or int(subject) != int(row.user_id):
+        raise _unauthorized("下载凭证主体与令牌不匹配")
+    user = await db.get(SysUser, row.user_id)
+    if user is None or user.status != UserStatus.ACTIVE.value:
+        raise _unauthorized("令牌所属账号不可用")
+
+    scope_type = (row.scope_type or "PROJECT").upper()
+    ticket_scope_type = str(payload.get("token_scope_type") or "").upper()
+    if ticket_scope_type != scope_type:
+        raise _unauthorized("下载凭证作用域与令牌不匹配")
+    db_scopes = normalize_token_scopes(row.scopes)
+    ticket_scopes = normalize_token_scopes(payload.get("scopes") or [])
+    # 取交集：令牌后续收窄 scopes 时旧票据自动降权，绝不放大。
+    scopes = db_scopes & ticket_scopes if ticket_scopes else db_scopes
+    if not scopes:
+        raise _unauthorized("令牌未声明任何权限范围")
+
+    roles, permissions = await load_user_auth(db, user.id)
+    if scope_type == "GLOBAL":
+        if SYSTEM_ADMIN_CODE not in roles:
+            raise _unauthorized("全局令牌持有人不再是系统管理员，令牌已失效")
+        platform = frozenset(
+            p
+            for p in permissions
+            if p in PLATFORM_PERMISSION_CODES and _token_scope_allows(scopes, p)
+        )
+        return CurrentUser(
+            id=user.id,
+            username=user.username,
+            display_name=user.display_name,
+            roles=frozenset(),
+            permissions=frozenset(
+                p for p in ALL_PERMISSION_CODES if _token_scope_allows(scopes, p)
+            ),
+            platform_permissions=platform,
+            is_admin=True,
+            token_scopes=scopes,
+            is_pat=True,
+            is_global_admin_token=True,
+            token_id=int(row.id),
+            token_scope_type=scope_type,
+        )
+
+    if scope_type == "USER":
+        row_allowed = normalize_allowed_project_ids(row.allowed_project_ids)
+        ticket_raw_allowed = payload.get("allowed_project_ids")
+        ticket_allowed = (
+            normalize_allowed_project_ids(ticket_raw_allowed)
+            if ticket_raw_allowed is not None
+            else None
+        )
+        if row_allowed is not None and ticket_allowed is not None:
+            allowed = row_allowed & ticket_allowed
+        elif row_allowed is not None:
+            allowed = row_allowed
+        elif ticket_allowed is not None:
+            allowed = ticket_allowed
+        else:
+            allowed = None
+        return CurrentUser(
+            id=user.id,
+            username=user.username,
+            display_name=user.display_name,
+            roles=frozenset(),
+            permissions=frozenset(),
+            platform_permissions=frozenset(),
+            is_admin=False,
+            project_id=None,
+            token_scopes=frozenset(
+                p for p in scopes if p not in PAT_FORBIDDEN_PERMISSIONS
+            ),
+            is_pat=True,
+            allowed_project_ids=allowed,
+            token_id=int(row.id),
+            token_scope_type=scope_type,
+        )
+
+    project = (
+        await db.get(Project, row.project_id) if row.project_id is not None else None
+    )
+    if project is None or not project.is_active:
+        raise _unauthorized("令牌所属项目不存在或已停用")
+    domain = await db.get(AgentDomain, project.domain_id)
+    if domain is None or not domain.is_active:
+        raise _unauthorized("令牌所属业务域不存在或已停用")
+    ticket_project_id = payload.get("project_id")
+    if ticket_project_id is not None:
+        try:
+            if int(ticket_project_id) != int(project.id):
+                raise _unauthorized("下载凭证项目与令牌锁定项目不一致")
+        except (TypeError, ValueError) as exc:
+            raise _unauthorized("下载凭证项目信息无效") from exc
+    member_role = (
+        await db.execute(
+            select(SysRole.id)
+            .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+            .where(
+                ProjectMember.project_id == project.id,
+                ProjectMember.user_id == row.user_id,
+                SysRole.status == "ACTIVE",
+                SysRole.scope == "PROJECT",
+            )
+        )
+    ).scalar_one_or_none()
+    if member_role is None:
+        from agent_eval.core.project_scope import domain_derived_role_ids
+
+        if not await domain_derived_role_ids(
+            db, row.user_id, project.domain_id, project.stage
+        ):
+            raise _unauthorized("令牌所属成员已移出项目，令牌已失效")
+    return CurrentUser(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        roles=frozenset(),
+        permissions=frozenset(),
+        is_admin=False,
+        project_id=project.id,
+        token_scopes=scopes,
+        is_pat=True,
+        platform_permissions=frozenset(),
+        token_id=int(row.id),
+        token_scope_type=scope_type,
     )
 
 
@@ -577,7 +749,11 @@ async def get_current_user(
         payload = decode_access_token(ticket)
         if payload.get("scope") != DOWNLOAD_TICKET_SCOPE:
             raise _unauthorized("无效的下载凭证")
-        user = await resolve_token_user(payload, db=db, allow_download_scope=True)
+        if bool(payload.get("is_pat")):
+            # R3-D02：PAT 票据按受限令牌身份兑换（实时复核吊销/过期/项目状态）
+            user = await _load_pat_ticket_user(db, payload)
+        else:
+            user = await resolve_token_user(payload, db=db, allow_download_scope=True)
         user = await _bind_ticket_project(request, payload, user, db)
         await _activate_user_context(db, user)
         request.state.current_user = user

@@ -38,6 +38,10 @@ from agent_eval.services.notifications.dispatcher import (
     delivery_frame,
     resolve_inbox_delivery,
 )
+from agent_eval.services.notifications.pat_scope import (
+    notification_pat_condition,
+    pat_notification_project_ids,
+)
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["实时推送"])
@@ -547,7 +551,11 @@ async def _notification_quiet_now(user_id: int) -> bool:
 
 
 async def _notification_initial_replay(
-    user_id: int, since_id: int | None, *, project_id: int | None = None
+    user_id: int,
+    since_id: int | None,
+    *,
+    project_id: int | None = None,
+    allowed_project_ids: frozenset[int] | None = None,
 ) -> dict[str, Any]:
     """R2-A44 / R2-D13：按 INBOX delivery id 游标补推未读站内消息。
 
@@ -561,9 +569,11 @@ async def _notification_initial_replay(
             NotificationDelivery.delivery_kind == "INBOX",
             NotificationDelivery.status != "DEAD",
         ]
-        # AUDIT-058：锁定单项目的 PROJECT PAT 只能补推 / 统计本项目内的个人通知
+        # AUDIT-058 / R3-A01：PAT 项目锁或 USER 白名单限制补推 / 统计范围
         if project_id is not None:
             conditions.append(NotificationEvent.project_id == int(project_id))
+        if allowed_project_ids is not None:
+            conditions.append(notification_pat_condition(allowed_project_ids))
         unread = int(
             await db.scalar(
                 select(func.count(NotificationDelivery.id))
@@ -620,28 +630,47 @@ async def _notification_initial_replay(
 
 
 async def _notification_initial_frames(
-    user_id: int, since_id: int | None, *, project_id: int | None = None
+    user_id: int,
+    since_id: int | None,
+    *,
+    project_id: int | None = None,
+    allowed_project_ids: frozenset[int] | None = None,
 ) -> tuple[list[dict], int]:
     """兼容旧调用方：返回 ``(frames, unread)``；截断元信息见 ``_notification_initial_replay``。"""
     replay = await _notification_initial_replay(
-        user_id, since_id, project_id=project_id
+        user_id,
+        since_id,
+        project_id=project_id,
+        allowed_project_ids=allowed_project_ids,
     )
     return replay["frames"], replay["unread"]
 
 
-async def _notification_ack(
-    user_id: int, delivery_id: int, *, project_id: int | None = None
-) -> int:
+async def _notification_ack_result(
+    user_id: int,
+    delivery_id: int,
+    *,
+    project_id: int | None = None,
+    allowed_project_ids: frozenset[int] | None = None,
+) -> tuple[int, int | None]:
+    """返回 ``(unread_count, marked_inbox_delivery_id)``。"""
     async with open_bypass_session() as db:
         # AUDIT-029：外部 Agent 按 WS 帧上行 ack 时传入的是 WEBSOCKET 投递行 id，
         # 已读语义只认 INBOX 行——按同 (event_id, user_id) 映射后再标记，unread_count 才会递减。
-        # AUDIT-058：PROJECT PAT 只能 ack 本项目事件对应的投递行。
+        # AUDIT-058 / R3-A01：PAT 只能 ack 允许项目范围内事件对应的投递行。
         row = await resolve_inbox_delivery(
-            db, user_id, delivery_id, project_id=project_id
+            db,
+            user_id,
+            delivery_id,
+            project_id=project_id,
+            allowed_project_ids=allowed_project_ids,
         )
-        if row is not None and row.read_at is None:
-            row.read_at = datetime.now()
-            await db.commit()
+        marked_inbox_id: int | None = None
+        if row is not None:
+            marked_inbox_id = int(row.id)
+            if row.read_at is None:
+                row.read_at = datetime.now()
+                await db.commit()
         conditions = [
             NotificationDelivery.user_id == user_id,
             NotificationDelivery.delivery_kind == "INBOX",
@@ -654,7 +683,31 @@ async def _notification_ack(
                 NotificationEvent.id == NotificationDelivery.event_id,
             )
             conditions.append(NotificationEvent.project_id == int(project_id))
-        return int(await db.scalar(stmt.where(*conditions)) or 0)
+        if allowed_project_ids is not None:
+            if project_id is None:
+                stmt = stmt.join(
+                    NotificationEvent,
+                    NotificationEvent.id == NotificationDelivery.event_id,
+                )
+            conditions.append(notification_pat_condition(allowed_project_ids))
+        unread = int(await db.scalar(stmt.where(*conditions)) or 0)
+        return unread, marked_inbox_id
+
+
+async def _notification_ack(
+    user_id: int,
+    delivery_id: int,
+    *,
+    project_id: int | None = None,
+    allowed_project_ids: frozenset[int] | None = None,
+) -> int:
+    unread, _inbox_id = await _notification_ack_result(
+        user_id,
+        delivery_id,
+        project_id=project_id,
+        allowed_project_ids=allowed_project_ids,
+    )
+    return unread
 
 
 async def _revalidate_notification_ws(
@@ -673,13 +726,16 @@ async def _revalidate_notification_ws(
         return False
 
 
-def _notification_frame_allowed(event: Any, locked_project_id: int | None) -> bool:
-    """AUDIT-058：PROJECT PAT 只能收到本项目事件的实时帧。
+def _notification_frame_allowed(
+    event: Any, allowed_project_ids: frozenset[int] | None
+) -> bool:
+    """AUDIT-058 / R3-A01：PAT 只能收到允许项目范围内的实时事件帧。
 
-    ``notification.created`` 帧的 ``data.project_id`` 必须与令牌锁定项目一致；
-    非创建类帧（如自身 ack 触发的 ``notification.read``）不含跨项目载荷，直接放行。
+    ``notification.created`` 帧的 ``data.project_id`` 必须落在令牌项目锁 /
+    USER 白名单内；非创建类帧（如自身 ack 触发的 ``notification.read``）不含
+    跨项目载荷，直接放行。
     """
-    if locked_project_id is None:
+    if allowed_project_ids is None:
         return True
     if not isinstance(event, dict):
         return False
@@ -690,7 +746,7 @@ def _notification_frame_allowed(event: Any, locked_project_id: int | None) -> bo
         return False
     project_id = data.get("project_id")
     try:
-        return project_id is not None and int(project_id) == int(locked_project_id)
+        return project_id is not None and int(project_id) in allowed_project_ids
     except (TypeError, ValueError):
         return False
 
@@ -712,14 +768,12 @@ async def notification_socket(
         return
 
     queue = await event_bus.subscribe_notifications(user.id)
-    locked_project_id = (
-        int(user.project_id) if user.is_pat and user.project_id is not None else None
-    )
+    scope_ids = pat_notification_project_ids(user)
     try:
         replay = await _notification_initial_replay(
             user.id,
             since_id,
-            project_id=locked_project_id,
+            allowed_project_ids=scope_ids,
         )
         frames = replay["frames"]
         unread = replay["unread"]
@@ -779,10 +833,10 @@ async def notification_socket(
 
         reader = asyncio.create_task(_read_client())
         last_revalidated = time.monotonic()
+        get_event = asyncio.create_task(queue.get())
+        get_client = asyncio.create_task(client_messages.get())
         try:
             while not reader.done():
-                get_event = asyncio.create_task(queue.get())
-                get_client = asyncio.create_task(client_messages.get())
                 done, _ = await asyncio.wait(
                     {get_event, get_client},
                     timeout=_REVALIDATE_INTERVAL_SECONDS,
@@ -798,9 +852,6 @@ async def notification_socket(
                 if get_client in done:
                     message = get_client.result()
                     if message is None:
-                        get_event.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await get_event
                         break
                     frame_type = str(message.get("type") or "")
                     if frame_type == "ping":
@@ -810,36 +861,40 @@ async def notification_socket(
                     elif frame_type == "ack":
                         delivery_id = message.get("delivery_id")
                         if isinstance(delivery_id, int):
-                            unread_count = await _notification_ack(
-                                user.id,
-                                delivery_id,
-                                project_id=locked_project_id,
+                            unread_count, inbox_delivery_id = (
+                                await _notification_ack_result(
+                                    user.id,
+                                    delivery_id,
+                                    allowed_project_ids=scope_ids,
+                                )
                             )
-                            await event_bus.publish_notification(
-                                user.id,
-                                {
-                                    "type": "notification.read",
-                                    "data": {
-                                        "delivery_id": delivery_id,
-                                        "unread_count": unread_count,
+                            # R3-A18：仅当 ack 真实标记到允许范围内的 INBOX 行时才广播
+                            if inbox_delivery_id is not None:
+                                await event_bus.publish_notification(
+                                    user.id,
+                                    {
+                                        "type": "notification.read",
+                                        "data": {
+                                            "delivery_id": inbox_delivery_id,
+                                            "inbox_delivery_id": inbox_delivery_id,
+                                            "unread_count": unread_count,
+                                        },
                                     },
-                                },
-                            )
-                else:
-                    get_client.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await get_client
+                                )
+                    get_client = asyncio.create_task(client_messages.get())
 
-                if get_event in done:
-                    event = get_event.result()
-                    if await _notification_ws_enabled(
+                # R3-A18：持久事件任务 + 处理客户端帧后复核 done()，避免 ack 期间
+                # 已到达的 notification.created / notification.read 事件被旧 done 集合丢弃。
+                if get_event.done() and not get_event.cancelled():
+                    try:
+                        event = get_event.result()
+                    except (asyncio.CancelledError, Exception):
+                        event = None
+                    if event is not None and await _notification_ws_enabled(
                         user.id
-                    ) and _notification_frame_allowed(event, locked_project_id):
+                    ) and _notification_frame_allowed(event, scope_ids):
                         await websocket.send_json(event)
-                else:
-                    get_event.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await get_event
+                    get_event = asyncio.create_task(queue.get())
 
                 if not done and await _notification_ws_enabled(user.id):
                     # 空闲心跳：20s 内无事件也无客户端帧时仍完成周期复验。
@@ -847,6 +902,10 @@ async def notification_socket(
                         {"type": "ping", "timestamp": datetime.now().isoformat()}
                     )
         finally:
+            for pending in (get_event, get_client):
+                pending.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pending
             reader.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await reader

@@ -16,7 +16,7 @@ from datetime import timedelta
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -108,6 +108,38 @@ def _flow_lineage_expr():
     return ApprovalRequest.detail_json["lineage_key"].as_string()
 
 
+#: 候选转交在途审批状态（R3-A06）：PENDING 与 CHANGES_REQUESTED 均视为在途，
+#: 禁止在审批未终态前并行转正 / 拒绝 / 修改 / 重复转交。
+_CANDIDATE_INFLIGHT_APPROVAL_STATUSES: tuple[str, ...] = ("PENDING", "CHANGES_REQUESTED")
+
+
+def _candidate_flow_approval_condition(candidate_id: int):
+    """统一候选审批定位口径：以 ``detail_json.source_candidate_id`` 为主，兼容历史行。"""
+    return or_(
+        ApprovalRequest.detail_json["source_candidate_id"].as_integer() == int(candidate_id),
+        and_(
+            ApprovalRequest.resource_type == "case_candidate",
+            ApprovalRequest.resource_id == int(candidate_id),
+        ),
+    )
+
+
+async def candidate_inflight_approval_id(
+    db: AsyncSession, candidate_id: int
+) -> int | None:
+    """返回候选在途转交流转审批单 ID（无则 None）。"""
+    found = await db.scalar(
+        select(ApprovalRequest.id)
+        .where(
+            ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+            _candidate_flow_approval_condition(candidate_id),
+            ApprovalRequest.status.in_(_CANDIDATE_INFLIGHT_APPROVAL_STATUSES),
+        )
+        .limit(1)
+    )
+    return int(found) if found is not None else None
+
+
 def _new_flow_approval(
     *,
     source: Project,
@@ -150,7 +182,9 @@ def _new_flow_approval(
         target_domain_id=target.domain_id,
         target_project_id=target.id,
         resource_type="test_case" if source_case_id is not None else "case_candidate",
-        resource_id=source_case_id,
+        # R3-A06：候选无已转正源用例时写入有效候选 ID（同时 detail_json 保留 source_candidate_id），
+        # 避免 resource_id=NULL 导致在途查询与行锁失效。
+        resource_id=source_case_id if source_case_id is not None else source_candidate_id,
         resource_code=str(source_snapshot.get("code") or "") or None,
         result_resource_id=target_case_id,
         source_version=source_revision_version,
@@ -2242,7 +2276,13 @@ async def transfer_candidate_to_dev(
 ) -> PromotionOut:
     """QA 候选坏例一键转交 DEV 审批。"""
     async with open_bypass_session() as db:
-        candidate = await db.get(CaseCandidate, candidate_id)
+        candidate = (
+            await db.execute(
+                select(CaseCandidate)
+                .where(CaseCandidate.id == candidate_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
         if candidate is None:
             raise NotFoundError("候选用例不存在")
         # R1-A16：已转正候选不可再次转交，避免状态被覆盖为 TRIAGED 及后续驳回/撤回不一致。
@@ -2267,14 +2307,7 @@ async def transfer_candidate_to_dev(
             except ValidationError:
                 resolved_trace_uid = None
 
-        pending = await db.scalar(
-            select(ApprovalRequest.id).where(
-                ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
-                ApprovalRequest.resource_type == "case_candidate",
-                ApprovalRequest.resource_id == candidate.id,
-                ApprovalRequest.status == "PENDING",
-            )
-        )
+        pending = await candidate_inflight_approval_id(db, int(candidate.id))
         if pending is not None:
             raise ConflictError("该候选已转交开发审批中，请等待审批或先撤回")
 
@@ -2451,6 +2484,27 @@ async def _approve_qa_to_dev(
     await _require_target_maintainer(
         db, reviewer, promotion.target_project_id, label="DEV 项目"
     )
+    # R3-A06：防御式校验候选状态——已转正 / 已拒绝 / 已回写目标用例的候选不得
+    # 再次被审批覆盖 promoted_case_id，避免同一候选生成 QA/DEV 两份无血缘用例。
+    candidate: CaseCandidate | None = None
+    candidate_id = promotion.source_candidate_id
+    if candidate_id is None and str(promotion.resource_type) == "case_candidate":
+        candidate_id = promotion.source_candidate_id or promotion.resource_id
+    if candidate_id is not None:
+        candidate = (
+            await db.execute(
+                select(CaseCandidate)
+                .where(CaseCandidate.id == int(candidate_id))
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if candidate is None:
+            raise ConflictError("候选坏例不存在，无法完成转交审批")
+        if (
+            str(candidate.status) in {"PROMOTED", "REJECTED"}
+            or candidate.promoted_case_id is not None
+        ):
+            raise ConflictError("候选坏例已转正或已拒绝，不能再审批通过转交")
     target_project = await db.get(Project, promotion.target_project_id)
     if target_project is None:
         raise NotFoundError("目标 DEV 项目不存在")
@@ -2659,13 +2713,23 @@ async def _approve_qa_to_dev(
     await _sync_transferred_gold_queries(db, snapshot, target_case, target_project)
 
     if promotion.source_candidate_id is not None:
-        candidate = await db.get(CaseCandidate, promotion.source_candidate_id)
+        if candidate is None:
+            candidate = (
+                await db.execute(
+                    select(CaseCandidate)
+                    .where(CaseCandidate.id == int(promotion.source_candidate_id))
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
         if candidate is not None:
             # 候选坏例转交审批通过后，源候选池同步转正并回写目标 DEV 用例 ID
             #（R2-D08），维持 promoted_case_id 非空不变量与跨项目血缘可追溯。
             candidate.status = "PROMOTED"
             candidate.promoted_case_id = int(target_case.id)
             candidate.reviewed_by = reviewer.username
+        elif candidate is None:
+            raise ConflictError("候选坏例不存在，无法完成转交审批")
+
 
     promotion.target_case_id = target_case.id
     promotion.status = "APPROVED"

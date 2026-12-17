@@ -170,7 +170,7 @@ async def _create_project_pat(
 
 
 # --------------------------------------------------------------------------- #
-# R2-A01
+# R2-A01 / R3-A14 / R3-D02：受限 PAT 下载票据（零提权 + 吊销立即失效）
 # --------------------------------------------------------------------------- #
 async def test_r2_a01_download_ticket_rejects_pats_but_allows_jwt() -> None:
     sfx = uuid.uuid4().hex[:6]
@@ -204,19 +204,66 @@ async def test_r2_a01_download_ticket_rejects_pats_but_allows_jwt() -> None:
             )
             assert issued.status_code == 201, issued.text
             pat = issued.json()["token"]
+            pat_id = int(issued.json()["id"])
             resp = await client.post(
                 "/auth/download-ticket",
                 headers={**headers, "Authorization": f"Bearer {pat}"},
             )
-            assert resp.status_code == 403, resp.text
-            assert resp.json()["code"] == "PAT_DOWNLOAD_TICKET_UNSUPPORTED"
+            assert resp.status_code == 200, resp.text
+            restricted_ticket = resp.json()["ticket"]
+
+            # ① 零提权：仅持 case:read 的 PAT 换票后访问 /cases/export 仍 403
+            denied = await client.get(
+                "/cases/export?ticket=" + restricted_ticket
+            )
+            assert denied.status_code == 403, denied.text
+
+            # /auth/ws-ticket 保持对 PAT 返回 403 不变
+            ws_resp = await client.post(
+                "/auth/ws-ticket",
+                headers={**headers, "Authorization": f"Bearer {pat}"},
+            )
+            assert ws_resp.status_code == 403, ws_resp.text
+            assert ws_resp.json()["code"] == "PAT_WS_TICKET_UNSUPPORTED"
+
+            # ② 吊销 PAT 后原下载票据立即 401
+            revoked = await client.delete(
+                f"/auth/tokens/{pat_id}", headers=user_headers
+            )
+            assert revoked.status_code == 200, revoked.text
+            stale = await client.get("/cases/export?ticket=" + restricted_ticket)
+            assert stale.status_code == 401, stale.text
+
+            # 具备导出权限的 PAT 可签发并兑换导出票据（真实 200）
+            export_pat_resp = await client.post(
+                "/auth/tokens",
+                headers=user_headers,
+                json={
+                    "name": "r2a01-export-pat",
+                    "scopes": ["case:read", "case:export"],
+                    "scope_type": "PROJECT",
+                    "project_id": dev_id,
+                    "expires_in_days": 1,
+                },
+            )
+            assert export_pat_resp.status_code == 201, export_pat_resp.text
+            export_pat = export_pat_resp.json()["token"]
+            ticket_resp = await client.post(
+                "/auth/download-ticket",
+                headers={**headers, "Authorization": f"Bearer {export_pat}"},
+            )
+            assert ticket_resp.status_code == 200, ticket_resp.text
+            exported = await client.get(
+                "/cases/export?ticket=" + ticket_resp.json()["ticket"]
+            )
+            assert exported.status_code == 200, exported.text
 
             adm = await client.post(
                 "/auth/tokens",
                 headers=admin,
                 json={
                     "name": "r2a01-global",
-                    "scopes": ["domain:manage"],
+                    "scopes": ["case:read", "case:export"],
                     "scope_type": "GLOBAL",
                     "expires_in_days": 1,
                 },
@@ -230,8 +277,11 @@ async def test_r2_a01_download_ticket_rejects_pats_but_allows_jwt() -> None:
                     "X-Project-Id": str(dev_id),
                 },
             )
-            assert resp.status_code == 403, resp.text
-            assert resp.json()["code"] == "PAT_DOWNLOAD_TICKET_UNSUPPORTED"
+            assert resp.status_code == 200, resp.text
+            global_exported = await client.get(
+                "/cases/export?ticket=" + resp.json()["ticket"]
+            )
+            assert global_exported.status_code == 200, global_exported.text
 
             # JWT 登录态仍可签发下载票据并兑换导出接口
             resp = await client.post(

@@ -28,6 +28,8 @@ class CurrentUser:
     allowed_project_ids: frozenset[int] | None = None
     # ARCH-001 §7：签发本次请求的 MCP / API 令牌 ID（sys_api_token.id），用于审计溯源
     token_id: int | None = None
+    # ARCH-001 §7：PAT 作用域类型（PROJECT / USER / GLOBAL）；非 PAT 为 None
+    token_scope_type: str | None = None
 
     @property
     def is_token(self) -> bool:

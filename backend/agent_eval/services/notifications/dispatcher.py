@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import and_, or_, select, tuple_, update
+from sqlalchemy import and_, false, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.crypto import decrypt_value
@@ -162,6 +162,7 @@ async def resolve_inbox_delivery(
     delivery_id: int,
     *,
     project_id: int | None = None,
+    allowed_project_ids: frozenset[int] | None = None,
 ) -> NotificationDelivery | None:
     """把 WS ack / REST mark_read 传入的投递 id 映射到本人的 INBOX 行。
 
@@ -169,18 +170,33 @@ async def resolve_inbox_delivery(
     已读语义只认 INBOX 行——按同一 ``(event_id, user_id)`` 解析后再标记，
     确保 ``unread_count`` 真实递减；传入 INBOX id 时原样返回。
 
-    AUDIT-058：锁定单项目的 PROJECT PAT 传入 ``project_id`` 时，投递行与
-    INBOX 映射行都必须属于该项目的事件，防止跨项目 ack / 标记已读。
+    AUDIT-058 / R3-A01：PAT 传入 ``project_id``（单项目锁）或
+    ``allowed_project_ids``（USER 白名单）时，投递行与 INBOX 映射行都必须属于
+    允许项目的事件，防止跨项目 ack / 标记已读。
     """
     conditions = [
         NotificationDelivery.id == int(delivery_id),
         NotificationDelivery.user_id == int(user_id),
     ]
-    stmt = select(NotificationDelivery).where(*conditions)
-    if project_id is not None:
-        stmt = stmt.join(
-            NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id
-        ).where(NotificationEvent.project_id == int(project_id))
+
+    def _apply_project_scope(stmt: Any) -> Any:
+        if project_id is not None:
+            stmt = stmt.join(
+                NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id
+            ).where(NotificationEvent.project_id == int(project_id))
+        if allowed_project_ids is not None:
+            stmt = stmt.join(
+                NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id
+            )
+            if allowed_project_ids:
+                stmt = stmt.where(
+                    NotificationEvent.project_id.in_(sorted(allowed_project_ids))
+                )
+            else:
+                stmt = stmt.where(false())
+        return stmt
+
+    stmt = _apply_project_scope(select(NotificationDelivery).where(*conditions))
     row = await db.scalar(stmt)
     if row is None:
         return None
@@ -191,10 +207,7 @@ async def resolve_inbox_delivery(
         NotificationDelivery.event_id == int(row.event_id),
         NotificationDelivery.user_id == int(user_id),
     )
-    if project_id is not None:
-        inbox_stmt = inbox_stmt.join(
-            NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id
-        ).where(NotificationEvent.project_id == int(project_id))
+    inbox_stmt = _apply_project_scope(inbox_stmt)
     return await db.scalar(inbox_stmt)
 
 

@@ -1345,6 +1345,14 @@ async def update_user(
     revoked_credentials: dict[str, int] | None = None
     if status is not None and status not in {s.value for s in UserStatus}:
         raise ValidationError("无效的账号状态")
+    if (
+        status == UserStatus.LOCKED.value
+        and str(before["status"]) == UserStatus.PENDING.value
+    ):
+        # R3-A02：PENDING 注册账号直接锁定会令 USER_REGISTRATION 审批永久滞留且无法处置。
+        raise ConflictError(
+            "待审批注册账号不能直接锁定，请通过注册审批拒绝或设为停用"
+        )
     # 无论变更为 DISABLED 还是 LOCKED，都必须触发防自锁与最后一位管理员保护
     if status is not None and status != UserStatus.ACTIVE.value:
         if actor and actor.id == user.id:
@@ -1562,6 +1570,24 @@ async def unlock_user(
         # 解锁只恢复「锁定」语义；禁用是管理员的明确处置，需走「编辑账号
         # 状态」恢复，不能被解锁接口绕过复活。
         raise ConflictError("账号已被禁用，不能通过解锁恢复，请编辑账号状态为启用")
+    if user.status == UserStatus.PENDING.value:
+        raise ConflictError("待审批注册账号不能通过解锁激活，请通过注册审批处理")
+    if user.status == UserStatus.LOCKED.value:
+        # 历史遗留：若账号仍存在在途注册审批，禁止解锁绕过注册审批直接激活。
+        from agent_eval.db.session import temporary_bypass_rls
+
+        async with temporary_bypass_rls(db):
+            pending_registration = await db.scalar(
+                select(ApprovalRequest.id).where(
+                    ApprovalRequest.kind == ApprovalKind.USER_REGISTRATION.value,
+                    ApprovalRequest.resource_id == int(user.id),
+                    ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                )
+            )
+        if pending_registration is not None:
+            raise ConflictError(
+                "该账号存在待审批注册申请，不能通过解锁绕过注册审批，请先处置注册审批"
+            )
     user.status = UserStatus.ACTIVE.value
     user.failed_login_count = 0
     user.locked_until = None

@@ -923,18 +923,33 @@ async def publish_asset_to_domain(
             )
         )
     ).scalar_one_or_none()
-    if existing is not None and not overwrite:
-        raise ConflictError(f"业务域已存在同编码共享{spec.label}，请显式 overwrite_existing=true 后发布新版本")
     if existing is not None:
         existing = await lock_asset_row(
             db, spec, int(existing.id), allow_bypass=True, required=False
         )
         if existing is None:
             raise ConflictError(f"业务域共享{spec.label}并发变更，请刷新后重试")
+    prompt_no_change = False
+    if existing is not None and _is_prompt_spec(spec):
+        # R3-A07：Prompt 审批发布与直发统一口径——最新版本内容一致时幂等跳过，
+        # 不递增版本 / 不复制 name/description / 不写冗余审计与事件。
+        source_ver = await _latest_prompt_version_row(db, source)
+        target_ver = await _latest_prompt_version_row(db, existing)
+        prompt_no_change = (
+            source_ver is not None
+            and target_ver is not None
+            and source_ver.content == target_ver.content
+        )
+    if existing is not None and not overwrite and not prompt_no_change:
+        raise ConflictError(f"业务域已存在同编码共享{spec.label}，请显式 overwrite_existing=true 后发布新版本")
     data = _copy_columns(source)
     # R2-P2-01：is_active 由目标作用域凭据状态决定，复制源后再显式剔除。
     data.pop("is_active", None)
     _apply_secret_strip(data, spec)
+    if existing is not None and _is_prompt_spec(spec):
+        # 已有共享 Prompt 不覆盖目标名称/描述，版本号由原子递增维护。
+        for field in ("name", "description", "current_version"):
+            data.pop(field, None)
     # ARCH-009 SEC-03：覆盖更新保留目标既有密文（密文字节级不变）
     if existing is not None:
         for field in spec.secret_fields:
@@ -971,6 +986,9 @@ async def publish_asset_to_domain(
                 # 先 flush 拿到 target.id，再写本地派生基线与审计（避免引用未生成的标识符）
                 await _flush_or_conflict(db, message=f"业务域共享{spec.label}并发创建冲突，请刷新后重试")
                 action = "created"
+            elif prompt_no_change:
+                target = existing
+                action = "skipped"
             else:
                 target = existing
                 # 覆盖更新必须保留目标既有 is_active / 密文；data 已不含 is_active。
@@ -992,7 +1010,7 @@ async def publish_asset_to_domain(
                     db, spec, target, extra_values={"updated_by": user.username}
                 )
                 action = "version_added"
-            if _is_prompt_spec(spec):
+            if _is_prompt_spec(spec) and action != "skipped":
                 await _materialize_prompt_version(
                     db,
                     template=target,
@@ -1012,16 +1030,17 @@ async def publish_asset_to_domain(
                     local_row.forked_from_id = target.id  # type: ignore[attr-defined]
                     local_row.forked_from_version = _version_of(target, spec)  # type: ignore[attr-defined]
                     await _flush_or_conflict(db)
-            write_audit(
-                db,
-                project_id=info.id,
-                domain_id=info.domain_id,
-                user=user,
-                action=f"asset:publish_domain_{spec.resource}",
-                resource=spec.resource,
-                resource_id=target.id,
-                detail={"source_id": source.id, "source_code": code, "target_version": _version_of(target, spec), "action": action},
-            )
+            if action != "skipped":
+                write_audit(
+                    db,
+                    project_id=info.id,
+                    domain_id=info.domain_id,
+                    user=user,
+                    action=f"asset:publish_domain_{spec.resource}",
+                    resource=spec.resource,
+                    resource_id=target.id,
+                    detail={"source_id": source.id, "source_code": code, "target_version": _version_of(target, spec), "action": action},
+                )
             completed: list[Any] = []
             if complete_pending:
                 completed = await complete_pending_asset_approvals(
@@ -1057,14 +1076,16 @@ async def publish_asset_to_domain(
     if not commit:
         # 审批路径：资产变更随审批单终态在同一事务提交，由 ApprovalService 在提交后
         # 统一发通知并刷新缓存；把事件元信息挂到目标对象交给 Handler 转交。
-        target._domain_publish_event_info = event_info  # type: ignore[attr-defined]
+        if action != "skipped":
+            target._domain_publish_event_info = event_info  # type: ignore[attr-defined]
         _invalidate_model_cache_if_needed(spec)
         return target
     await _invalidate_asset_cache(spec, domain_id=int(info.domain_id), platform=False)
-    try:
-        await emit_domain_publish_event(event_info, actor=user)
-    except Exception:
-        logger.exception("L2 资产发布通知埋点异常（已忽略）")
+    if action != "skipped":
+        try:
+            await emit_domain_publish_event(event_info, actor=user)
+        except Exception:
+            logger.exception("L2 资产发布通知埋点异常（已忽略）")
     return target
 
 
@@ -1324,14 +1345,19 @@ async def promote_to_platform(
     if hasattr(spec.model, "is_active"):
         data["is_active"] = source_active
     if complete_pending:
-        # R2-P2-04：先锁审批行，再写平台资产。
-        await _lock_pending_asset_approvals(
-            db,
-            kind="ASSET_PROMOTE_PLATFORM",
-            resource_type=spec.resource,
-            resource_id=int(asset.id),
-            exclude_approval_id=current_approval_id,
-        )
+        # R2-P2-04 / R3-A05：先锁审批行，再写平台资产；ASSET_PROMOTE_PLATFORM 审批行
+        # 在常规会话 RLS 下不可见（target_scope=PLATFORM / source_domain_id 分支），
+        # 预锁必须置于受控 bypass 内，确保与 ApprovalService.approve 统一锁序。
+        from agent_eval.db.session import temporary_bypass_rls
+
+        async with temporary_bypass_rls(db):
+            await _lock_pending_asset_approvals(
+                db,
+                kind="ASSET_PROMOTE_PLATFORM",
+                resource_type=spec.resource,
+                resource_id=int(asset.id),
+                exclude_approval_id=current_approval_id,
+            )
     async with scope_write_context(db, ScopeTarget(scope="PLATFORM", project_id=None, domain_id=None, requires_bypass=True)):
         target = spec.model(**data, project_id=None, domain_id=None)  # type: ignore[call-arg]
         setattr(target, spec.version_attr, 1)

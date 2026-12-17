@@ -453,11 +453,19 @@ async def revoke_invites_created_by(
             ]
         )
     elif not all_scopes:
-        conditions.extend(
-            [
-                ProjectInvite.target_type == "DOMAIN",
-                ProjectInvite.domain_id == int(domain_id),
-            ]
+        # R3-A04：域角色降权/移除同步吊销该用户在该域下属所有项目上签发的 PROJECT 邀请码。
+        domain_project_ids = select(Project.id).where(Project.domain_id == int(domain_id))
+        conditions.append(
+            or_(
+                and_(
+                    ProjectInvite.target_type == "DOMAIN",
+                    ProjectInvite.domain_id == int(domain_id),
+                ),
+                and_(
+                    ProjectInvite.target_type == "PROJECT",
+                    ProjectInvite.project_id.in_(domain_project_ids),
+                ),
+            )
         )
     rows = (
         await db.execute(
@@ -1298,13 +1306,16 @@ async def upsert_domain_member(
     if member is not None and not allow_update:
         raise ConflictError("该用户已是业务域成员，请通过修改角色接口调整")
     before_role: str | None = None
+    before_role_id: int | None = None
     role_downgraded = False
+    role_changed = True
     if member is None:
         member = DomainMember(domain_id=domain.id, user_id=user_id, role_id=role.id)
         db.add(member)
     else:
         before_role_obj = await db.get(SysRole, member.role_id)
         before_role = before_role_obj.code if before_role_obj is not None else None
+        before_role_id = int(member.role_id)
         if (
             before_role == "DOMAIN_OWNER"
             and role.code != "DOMAIN_OWNER"
@@ -1317,9 +1328,13 @@ async def upsert_domain_member(
         before_perms = await domain_role_permission_snapshot(db, before_role_obj)
         after_perms = await domain_role_permission_snapshot(db, role)
         role_downgraded = bool(before_perms - after_perms)
+        role_changed = (
+            before_role_id != int(role.id) or before_perms != after_perms
+        )
         member.role_id = role.id
     if role_downgraded:
-        # AUDIT-044 / R2-D02：域成员降权后，其在该域历史签发的邀请码立即失效。
+        # AUDIT-044 / R2-D02 / R3-A04：域成员降权后，其在该域历史签发的邀请码
+        # （含该域下属项目上的 PROJECT 邀请）立即失效。
         await revoke_invites_created_by(
             db,
             user_id=user_id,
@@ -1341,11 +1356,15 @@ async def upsert_domain_member(
             "role_downgraded": role_downgraded,
         },
     )
-    # D3-01：直改域成员 / 角色后收口在途 ACCESS 审批单；调用方提交后负责通知。
+    # D3-01 / R3-A03：仅新增或角色/权限真实变化时收口在途 ACCESS 审批单；
+    # 同角色 no-op 保持 PENDING，调用方提交后负责通知。
     member._role_downgraded = role_downgraded  # type: ignore[attr-defined]
-    member._completed_approvals = await complete_pending_access_approvals(  # type: ignore[attr-defined]
-        db, domain_id=domain.id, user_id=user_id, reviewer=actor, role_id=role.id
-    )
+    if role_changed:
+        member._completed_approvals = await complete_pending_access_approvals(  # type: ignore[attr-defined]
+            db, domain_id=domain.id, user_id=user_id, reviewer=actor, role_id=role.id
+        )
+    else:
+        member._completed_approvals = []  # type: ignore[attr-defined]
     await db.flush()
     return member
 

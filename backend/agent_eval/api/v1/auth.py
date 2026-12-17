@@ -331,14 +331,8 @@ async def download_ticket(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, object]:
     """给浏览器原生下载签发 60 秒短时凭证，避免把访问令牌放进 URL。"""
-    # R2-A01：与 /auth/ws-ticket 对齐，所有个人令牌（含 ae_adm_ GLOBAL）不得通过下载票据
-    # 还原为完整非 PAT 身份绕过 token.scopes / 吊销状态，明确拒绝并引导直接使用 Bearer 头。
-    if bool(getattr(user, "is_pat", False)):
-        raise AppError(
-            "个人访问令牌（PAT）不支持签发下载临时票据，请直接使用 Authorization: Bearer <令牌> 访问导出接口",
-            code="PAT_DOWNLOAD_TICKET_UNSUPPORTED",
-            status_code=403,
-        )
+    # R3-D02：恢复 PAT 签名下载票据，但票据只记录受限 PAT 身份（is_pat/token_id/scopes/
+    # 项目锁与白名单），兑换时实时复核吊销/过期并按原 scopes 构造受限身份（零提权）。
     row = await db.get(SysUser, user.id)
     if row is None:
         raise NotFoundError("账号不存在")
@@ -348,9 +342,26 @@ async def download_ticket(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="签发下载凭证必须指定项目上下文（X-Project-Id）",
         )
-    ticket, expires_in = create_download_ticket(
-        row.id, row.username, row.token_version, project_id=project_id
-    )
+    if bool(getattr(user, "is_pat", False)):
+        scope_type = (
+            user.token_scope_type
+            or ("GLOBAL" if user.is_global_admin_token else "PROJECT" if user.project_id is not None else "USER")
+        )
+        ticket, expires_in = create_download_ticket(
+            row.id,
+            row.username,
+            row.token_version,
+            project_id=project_id,
+            is_pat=True,
+            token_id=user.token_id,
+            token_scope_type=scope_type,
+            allowed_project_ids=user.allowed_project_ids,
+            scopes=user.token_scopes,
+        )
+    else:
+        ticket, expires_in = create_download_ticket(
+            row.id, row.username, row.token_version, project_id=project_id
+        )
     return {"ticket": ticket, "expires_in": expires_in, "project_id": project_id}
 
 
