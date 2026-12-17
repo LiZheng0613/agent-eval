@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import String, and_, cast, func, select, true
@@ -25,7 +25,8 @@ from agent_eval.core.security import get_current_user
 from agent_eval.db.base import now
 from agent_eval.db.session import get_db
 from agent_eval.models.case_workbench import CaseExecutionStat
-from agent_eval.models.test_case import TestCase
+from agent_eval.models.enums import RevisionChangeType
+from agent_eval.models.test_case import TestCase, TestCaseRevision
 from agent_eval.models.user import SysAuditLog
 from agent_eval.schemas.case_workbench import (
     BatchFieldsRequest,
@@ -46,6 +47,10 @@ from agent_eval.schemas.case_workbench import (
 from agent_eval.services.case_workbench import fields as field_service
 from agent_eval.services.case_workbench import views as view_service
 from agent_eval.services.case_workbench.exec_stats import exec_status_sql
+from agent_eval.services.revision.snapshot import (
+    build_snapshot,
+    review_invalidated,
+)
 
 router = APIRouter(
     prefix="/cases",
@@ -144,6 +149,10 @@ def _facet_expression(field: str, stat: Any) -> Any:
 @router.get("/facets", response_model=CaseFacetsOut, summary="左侧维度与标签聚合")
 async def get_case_facets(
     facet_field: str = Query(default="case_tier", description="聚合维度"),
+    exec_env_id: Annotated[
+        int | None,
+        Query(ge=0, description="执行环境口径；None 或 0 查全正式环境汇总"),
+    ] = None,
     db: AsyncSession = Depends(get_db),
     project: ProjectInfo = Depends(get_current_project),
 ) -> CaseFacetsOut:
@@ -162,10 +171,12 @@ async def get_case_facets(
             raise ValidationError(f"未定义的自定义字段: {key}")
 
     stat = CaseExecutionStat
+    exec_scope = int(exec_env_id) if exec_env_id else 0
     join_condition = and_(
         stat.case_id == TestCase.id,
         stat.project_id == TestCase.project_id,
-        stat.env_scope_key == 0,
+        # R1-D04：按当前所选执行环境口径聚合；未传默认 0（全正式环境汇总）。
+        stat.env_scope_key == exec_scope,
     )
     expression = _facet_expression(field, stat)
     value_expr = func.coalesce(cast(expression, String), "未设置")
@@ -513,13 +524,14 @@ async def batch_fields(
         db, include_deleted=True, project_id=project.id
     )
     fields_set = sorted(custom_fields.keys()) if custom_fields else []
-    incoming_keys = set(fields_set)
     updated = 0
     tags_added = 0
     tags_removed = 0
     for item in cases:
+        before_snapshot = build_snapshot(item)
+        previous_review_status = str(item.review_status or "").upper()
         current_tags = [str(tag) for tag in (item.tags or []) if str(tag).strip()]
-        before = list(current_tags)
+        before_tags = list(current_tags)
         if add_tags:
             for tag in add_tags:
                 if tag not in current_tags:
@@ -529,10 +541,17 @@ async def batch_fields(
             kept = [tag for tag in current_tags if tag not in remove_tags]
             tags_removed += len(current_tags) - len(kept)
             current_tags = kept
-        if current_tags != before:
+        if current_tags != before_tags:
             item.tags = current_tags or None
         if custom_fields is not None:
-            merged_custom = dict(item.custom_fields or {})
+            existing_custom = dict(item.custom_fields or {})
+            # R1-A08：未改动的已软删字段历史值不视为显式写入。
+            incoming_keys = {
+                key
+                for key, value in custom_fields.items()
+                if value is None or existing_custom.get(key) != value
+            }
+            merged_custom = dict(existing_custom)
             for key, value in custom_fields.items():
                 if value is None:
                     merged_custom.pop(key, None)
@@ -546,9 +565,44 @@ async def batch_fields(
                 field_defs=field_defs,
                 incoming_keys=incoming_keys,
             )
+        after_snapshot = build_snapshot(item)
+        if before_snapshot == after_snapshot:
+            # R1-A11：无实际变化时不递增版本、不写修订、不产生任何副作用。
+            continue
+        invalidation_summary = ""
+        if (
+            previous_review_status == "APPROVED"
+            and review_invalidated(before_snapshot, after_snapshot)
+        ):
+            item.review_status = "PENDING"
+            item.reviewed_by = None
+            item.dataset_version = None
+            invalidation_summary = "；内容变更，评审结论自动退回待评审"
         item.updated_by = user.username
         item.updated_at = now()
+        item.current_version += 1
+        await db.flush()
+        db.add(
+            TestCaseRevision(
+                case_id=item.id,
+                project_id=int(item.project_id),
+                version=int(item.current_version),
+                change_type=RevisionChangeType.UPDATE.value,
+                operator=user.username,
+                summary=f"批量更新字段 / 标签{invalidation_summary}",
+                snapshot=build_snapshot(item),
+            )
+        )
         updated += 1
+
+    if updated == 0:
+        await db.commit()
+        return BatchFieldsResult(
+            updated=0,
+            tags_added=tags_added,
+            tags_removed=tags_removed,
+            fields_set=fields_set,
+        )
 
     db.add(
         SysAuditLog(

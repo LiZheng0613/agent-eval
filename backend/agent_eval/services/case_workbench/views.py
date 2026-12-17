@@ -297,6 +297,86 @@ async def _custom_field_keys(db: AsyncSession, project_id: int) -> set[str]:
     }
 
 
+def strip_custom_field_references(
+    config: Any, key: str
+) -> tuple[Any, bool]:
+    """R1-A10：移除单个软删除自定义字段在视图配置中的所有引用。
+
+    覆盖 ``columns`` / ``searchFields`` / ``presetRules`` / ``explorer.facetField`` /
+    ``groupBy``；返回 ``(归一化配置, 是否有变更)``，不修改入参。
+    """
+    if not isinstance(config, dict):
+        return config, False
+    ref = f"custom:{key}"
+    next_config = dict(config)
+    changed = False
+    if next_config.get("groupBy") == ref:
+        next_config["groupBy"] = ""
+        changed = True
+    explorer = next_config.get("explorer")
+    if isinstance(explorer, dict) and str(explorer.get("facetField") or "") == ref:
+        next_explorer = dict(explorer)
+        next_explorer["facetField"] = "case_tier"
+        next_config["explorer"] = next_explorer
+        changed = True
+    for list_key in ("searchFields", "columns", "presetRules"):
+        raw = next_config.get(list_key)
+        if not isinstance(raw, list):
+            continue
+        if list_key == "searchFields":
+            filtered = [item for item in raw if str(item or "") != ref]
+        elif list_key == "columns":
+            filtered = [
+                item
+                for item in raw
+                if not (isinstance(item, dict) and str(item.get("key") or "") == ref)
+            ]
+        else:
+            filtered = [
+                item
+                for item in raw
+                if not (isinstance(item, dict) and str(item.get("field") or "") == ref)
+            ]
+        if len(filtered) != len(raw):
+            next_config[list_key] = filtered
+            changed = True
+    return next_config, changed
+
+
+async def normalize_views_for_removed_field(
+    db: AsyncSession,
+    *,
+    project_id: int,
+    key: str,
+    operator: str | None = None,
+) -> int:
+    """R1-A10：字段软删后把所有存活视图（含他人 PERSONAL 视图）配置归一化落库。"""
+    changed_count = 0
+    async with temporary_bypass_rls(db):
+        views = (
+            await db.execute(
+                select(CaseSavedView).where(
+                    CaseSavedView.project_id == int(project_id),
+                    CaseSavedView.deleted_at.is_(None),
+                )
+            )
+        ).scalars().all()
+        for view in views:
+            next_config, changed = strip_custom_field_references(
+                view.config, key
+            )
+            if not changed:
+                continue
+            view.config = next_config
+            view.updated_at = now()
+            if operator:
+                view.updated_by = operator
+            changed_count += 1
+    if changed_count:
+        await db.flush()
+    return changed_count
+
+
 def _ensure_scope(scope: str) -> str:
     next_scope = str(scope or "PERSONAL").upper()
     if next_scope not in VIEW_SCOPES:

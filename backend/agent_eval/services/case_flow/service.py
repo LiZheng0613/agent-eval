@@ -2243,6 +2243,9 @@ async def transfer_candidate_to_dev(
         candidate = await db.get(CaseCandidate, candidate_id)
         if candidate is None:
             raise NotFoundError("候选用例不存在")
+        # R1-A16：已转正候选不可再次转交，避免状态被覆盖为 TRIAGED 及后续驳回/撤回不一致。
+        if candidate.status == "PROMOTED" or candidate.promoted_case_id is not None:
+            raise ConflictError("候选坏例已转正为正式用例，不能再次转交开发")
         source = await db.get(Project, candidate.project_id)
         if source is None or source.stage != "QA":
             raise ValidationError("仅 QA 候选池可以转交开发")
@@ -2428,6 +2431,8 @@ async def _prune_custom_fields_for_target(
         case_type=case_type,
         enforce_required=False,
         project_id=int(project_id),
+        # R1-A08：合流写回不是对目标项目已软删字段的新写入，历史值保留不报 422。
+        incoming_keys=set(),
         drop_unknown=True,
         validate_values=False,
     )
@@ -2485,6 +2490,14 @@ async def _approve_qa_to_dev(
             raise ConflictError(
                 f"DEV 空间已存在编号 {desired_code}，请退回测试调整编号后重新提交"
             )
+        # R1-A14：与 UPDATE / DEV→QA 分支一致，CREATE 合入前按目标项目字段目录归一，
+        # 丢弃 DEV 不认识的字段键并保留目标项目已软删同键历史值。
+        await _prune_custom_fields_for_target(
+            db,
+            snapshot,
+            project_id=promotion.target_project_id,
+            case_type=str(snapshot.get("case_type") or "SINGLE"),
+        )
         local_excluded = (
             {
                 "id",

@@ -10,6 +10,7 @@ import tempfile
 from collections import deque
 from collections.abc import AsyncIterator
 from copy import deepcopy
+from enum import Enum
 from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
@@ -391,6 +392,20 @@ def _validate_strategy(data: dict[str, Any]) -> None:
             raise ValidationError(f"{label}选择 PINNED 策略时必须指定版本号")
 
 
+def _comparable_field_value(value: Any) -> Any:
+    """R1-A12：用于导入 upsert 差异判断的结构化归一（忽略 dict 键顺序/枚举包装）。"""
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {
+            str(key): _comparable_field_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_comparable_field_value(item) for item in value]
+    return value
+
+
 async def _add_revision(
     db: AsyncSession,
     case: TestCase,
@@ -400,6 +415,7 @@ async def _add_revision(
 ) -> TestCaseRevision:
     revision = TestCaseRevision(
         case_id=case.id,
+        project_id=case.project_id,
         version=case.current_version,
         change_type=change_type,
         operator=operator,
@@ -620,8 +636,19 @@ def _custom_field_conditions(
             )
             continue
         # MULTI_SELECT 即使只选一个值也必须走 JSONB 数组包含语义。
+        # R1-A09：分面返回的是 JSON 数组文本（如 '["A"]'），需解析为选项列表，
+        # 不能把整段数组文本当成单个选项值。
         if field_type == "MULTI_SELECT" and isinstance(value, str):
-            value = [value]
+            parsed_value: list[str] | None = None
+            stripped = value.strip()
+            if stripped.startswith("["):
+                try:
+                    loaded = json.loads(stripped)
+                except (json.JSONDecodeError, TypeError):
+                    loaded = None
+                if isinstance(loaded, list):
+                    parsed_value = [str(item) for item in loaded]
+            value = parsed_value if parsed_value is not None else [value]
         if isinstance(value, list):
             if dialect == "postgresql" and field_type in {"MULTI_SELECT", ""}:
                 clauses = [
@@ -722,14 +749,19 @@ async def _apply_case_workbench_filters(
 
 
 def _exec_status_sort_expression(stat: Any) -> Any:
-    """排序用的执行态派生值，与 facets / 筛选的 PASS/FAIL/FLAKY/NEVER/ERROR 一致。"""
-    stable = or_(stat.flaky_score.is_(None), stat.flaky_score < 0.3)
+    """排序用的执行态派生值，与 facets / 筛选的 PASS/FAIL/FLAKY/NEVER/ERROR 一致。
+
+    R1-A17：复用 ``exec_status_sql`` 五态口径，并为 ``ERROR`` 分配独立排序档位
+    （NEVER < ERROR < FAIL < FLAKY < PASS），不再把 ERROR 与 FAIL 混为一档。
+    """
+    status = exec_status_sql(stat)
     return sql_case(
-        (or_(stat.id.is_(None), stat.last_execution_id.is_(None)), 0),
-        (and_(stat.flaky_score >= 0.3), 2),
-        (and_(stat.last_pass_flag.is_(True), stable), 3),
-        (and_(stat.last_pass_flag.is_(False), stable), 1),
-        else_=1,
+        (status == "NEVER", 0),
+        (status == "ERROR", 1),
+        (status == "FAIL", 2),
+        (status == "FLAKY", 3),
+        (status == "PASS", 4),
+        else_=0,
     )
 
 
@@ -916,17 +948,33 @@ async def create_case(
     if exists:
         raise ConflictError(f"用例编号 {payload.code} 已存在")
     data = payload.model_dump()
+    # R1-A08：新建（含“复制为新用例”）时已软删字段的历史值允许随复制保留，
+    # 只有启用字段属于本次显式写入并参与类型/选项校验。
+    create_field_defs = await field_service.list_field_definitions(
+        db, include_deleted=True, project_id=current_project_id()
+    )
+    create_active_keys = {
+        field.key for field in create_field_defs if field.deleted_at is None
+    }
+    create_incoming_keys = {
+        key for key in (payload.custom_fields or {}) if key in create_active_keys
+    }
     data["custom_fields"] = await _normalize_custom_fields(
         db,
         payload.custom_fields,
         case_type=str(payload.case_type),
         apply_defaults=True,
+        field_defs=create_field_defs,
+        incoming_keys=create_incoming_keys,
     )
     _enforce_case_workflow_rbac(user, data, explicit_fields=payload.model_fields_set)
     await _validate_references(db, data, user=user)
     _validate_strategy(data)
     ensure_review_gate(data)
     case = TestCase(**data)
+    current_pid = current_project_id()
+    if current_pid is not None:
+        case.project_id = int(current_pid)
     case.current_version = 1
     case.created_by = operator
     case.updated_by = operator
@@ -1485,6 +1533,9 @@ async def import_cases(
                 _validate_strategy(data)
                 ensure_review_gate(data)
                 case = TestCase(**data)
+                current_pid = current_project_id()
+                if current_pid is not None:
+                    case.project_id = int(current_pid)
                 case.current_version = 1
                 case.created_by = operator
                 case.updated_by = operator
@@ -1515,20 +1566,21 @@ async def import_cases(
             elif on_conflict == "error":
                 raise ConflictError(f"用例编号 {code} 已存在")
             else:
+                # R1-D05：用例类型创建后不可变更，显式拒绝该行（dry-run 与正式导入一致）。
+                imported_case_type = cleaned.get("case_type")
+                if (
+                    imported_case_type is not None
+                    and str(imported_case_type).upper()
+                    != str(existing.case_type).upper()
+                ):
+                    raise ValidationError(
+                        "用例类型创建后不可变更，请复制为新用例"
+                    )
                 updates = (
                     CaseUpdate(**{key: value for key, value in cleaned.items() if key != "code"})
                     .model_dump(exclude_unset=True)
                 )
                 updates.pop("change_summary", None)
-                if not updates:
-                    skipped += 1
-                    items.append(
-                        ImportItemResult(
-                            row=row_no, code=code, action="skipped", message="没有可更新的字段"
-                        )
-                    )
-                    await savepoint.rollback()
-                    continue
                 if "custom_fields" in updates:
                     incoming_custom = updates.get("custom_fields") or {}
                     merged_custom = {
@@ -1545,6 +1597,24 @@ async def import_cases(
                             incoming_keys=incoming_custom_keys,
                         )
                     )
+                # R1-A12：逐字段真实差异比较，原样重导（含 JSON 结构化字段与
+                # custom_fields）不产生 update / 版本递增 / 修订记录。
+                changes = {
+                    key: value
+                    for key, value in updates.items()
+                    if _comparable_field_value(getattr(existing, key, None))
+                    != _comparable_field_value(value)
+                }
+                updates = changes
+                if not updates:
+                    skipped += 1
+                    items.append(
+                        ImportItemResult(
+                            row=row_no, code=code, action="skipped", message="没有可更新的字段"
+                        )
+                    )
+                    await savepoint.rollback()
+                    continue
                 _enforce_case_workflow_rbac(user, updates, existing=existing)
                 await _validate_references(
                     db,
@@ -1879,14 +1949,23 @@ async def update_case(
     _enforce_case_workflow_rbac(user, updates, existing=case)
     if "custom_fields" in updates:
         incoming = updates.get("custom_fields")
-        incoming_keys = set((incoming or {}).keys())
+        existing_custom = dict(case.custom_fields or {})
         if incoming is None:
             # 显式 custom_fields: null 表示清空全部自定义字段。
+            incoming_keys: set[str] = set()
             merged_custom: dict[str, Any] = {}
         else:
+            incoming_map = dict(incoming)
+            # R1-A08：仅实际写入/变更的 key 视为本次 incoming；未改动的已软删字段
+            # 历史值原样保留（整份回传编辑不再 422），变更已删字段值仍拒绝。
+            incoming_keys = {
+                key
+                for key, value in incoming_map.items()
+                if value is None or existing_custom.get(key) != value
+            }
             # PATCH 语义：以现有值为底做合并；显式传 None 表示清除该 key。
-            merged_custom = dict(case.custom_fields or {})
-            for key, value in dict(incoming).items():
+            merged_custom = dict(existing_custom)
+            for key, value in incoming_map.items():
                 if value is None:
                     merged_custom.pop(key, None)
                 else:
@@ -2568,12 +2647,22 @@ async def rollback_case(
             content_changed = True
         setattr(case, field, value)
         updates[field] = value
+    summary = payload.summary or f"回滚至 v{payload.version}"
     if content_changed and str(case.review_status or "").upper() == "APPROVED":
         case.review_status = "PENDING"
         case.reviewed_by = None
+        # R1-A13：内容变化自动退回 PENDING 时同步清空冻结数据集版本，避免
+        # 出现“待评审但仍在冻结数据集”的非法状态。
+        case.dataset_version = None
         updates["review_status"] = "PENDING"
+        updates["dataset_version"] = None
+        summary = (
+            (summary + "；" if summary else "")
+            + "内容变更，评审结论自动退回待评审"
+        )
     # D2-04：回滚写回的 custom_fields 必须按当前项目字段目录归一——目标项目未定义的键
     # 直接丢弃（否则后续任何带 custom_fields 的编辑都会 422「未识别的自定义字段」）。
+    # R1-A08：回滚是历史快照写回，不是对已软删字段的新写入，历史值保留不报 422。
     if "custom_fields" in updates or case.custom_fields:
         case.custom_fields = await field_service.validate_custom_fields(
             db,
@@ -2581,6 +2670,7 @@ async def rollback_case(
             case_type=str(case.case_type),
             enforce_required=False,
             project_id=int(case.project_id) if case.project_id else None,
+            incoming_keys=set(),
             drop_unknown=True,
         )
         updates["custom_fields"] = case.custom_fields
@@ -2610,7 +2700,7 @@ async def rollback_case(
         case,
         RevisionChangeType.ROLLBACK,
         operator,
-        payload.summary or f"回滚至 v{payload.version}",
+        summary,
     )
     await refresh_template_refs(db)
     await db.commit()

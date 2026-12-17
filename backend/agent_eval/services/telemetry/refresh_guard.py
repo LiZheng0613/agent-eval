@@ -12,13 +12,16 @@
 
 from __future__ import annotations
 
-from agent_eval.services.storage.trace_store import trace_store
+from agent_eval.services.storage.trace_store import TraceStorageError, trace_store
 
 #: 冷盘根键 telemetry 中的元数据标记（由 scheduler._commit_result 写入，不含密钥值）。
 RUNTIME_SECRETS_DISCARDED_KEY = "runtime_secrets_discarded"
 
 TRACE_MISSING_REASON = (
     "冷盘 Trace 文件已不存在（可能已被保留期清理），重拉会复活仅含遥测的孤儿文件，已拒绝"
+)
+TRACE_CORRUPT_REASON = (
+    "冷盘 Trace 文件损坏或格式非法，无法校验重拉安全性，已拒绝"
 )
 RUNTIME_SECRETS_DISCARDED_REASON = (
     "该执行的阶段 A 运行期动态密钥已随阶段 B 收敛删除，重拉写入的 Trace 将失去动态凭据脱敏，已拒绝"
@@ -44,9 +47,13 @@ async def telemetry_refresh_block_reason(
     if size is None:
         # D5-03：行仍在、文件已删 —— 不得让 _save_sync(merge=True) 重新创建文件。
         return TRACE_MISSING_REASON
-    data = await trace_store.read_execution_trace(
-        project_id=int(project_id), ref=str(trace_ref), domain_code=domain_code, stage=stage
-    )
+    try:
+        data = await trace_store.read_execution_trace(
+            project_id=int(project_id), ref=str(trace_ref), domain_code=domain_code, stage=stage
+        )
+    except TraceStorageError:
+        # R1-A15：坏冷盘 Trace 不阻断刷新检查（也不 500），按不可安全重拉拒绝。
+        return TRACE_CORRUPT_REASON
     telemetry = (data or {}).get("telemetry")
     if isinstance(telemetry, dict) and telemetry.get(RUNTIME_SECRETS_DISCARDED_KEY):
         # D5-02：动态密钥旁路文件已删除，重拉写盘无法再对运行期凭据脱敏。
@@ -57,6 +64,7 @@ async def telemetry_refresh_block_reason(
 __all__ = [
     "RUNTIME_SECRETS_DISCARDED_KEY",
     "RUNTIME_SECRETS_DISCARDED_REASON",
+    "TRACE_CORRUPT_REASON",
     "TRACE_MISSING_REASON",
     "telemetry_refresh_block_reason",
 ]

@@ -174,9 +174,11 @@ async def test_export_roundtrip_full_fields(client: httpx.AsyncClient) -> None:
 
         result = await _import(client, exported)
         assert result["total"] == 1
-        assert result["updated"] == 1
+        # R1-A12：原样重新导入导出的 Excel 无真实差异，归为 skipped，不递增版本
+        assert result["updated"] == 0
+        assert result["skipped"] == 1
         assert result["failed"] == 0, result
-        assert result["items"][0]["action"] == "updated"
+        assert result["items"][0]["action"] == "skipped"
 
         detail = (await client.get(f"/cases/{case_id}")).json()
         assert detail["description"] == "覆盖嵌套字段与契约配置"

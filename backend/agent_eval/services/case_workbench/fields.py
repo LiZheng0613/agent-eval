@@ -428,6 +428,16 @@ async def delete_field_definition(
         resource_id=field.id,
         detail={"key": field.key},
     )
+    # R1-A10：软删除字段时同步归一化项目内存量保存视图中的字段引用，
+    # 否则 copy / export→import / update 会因校验引用已停用字段而 422。
+    from agent_eval.services.case_workbench import views as view_service
+
+    await view_service.normalize_views_for_removed_field(
+        db,
+        project_id=int(project_id),
+        key=str(field.key),
+        operator=operator,
+    )
     await db.commit()
 
 

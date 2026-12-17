@@ -113,7 +113,11 @@ class CaseFlowHandler(ApprovalHandler):
         if candidate_id is None:
             return
         candidate = await db.get(CaseCandidate, int(candidate_id))
-        if candidate is None or candidate.status == "PROMOTED":
+        if (
+            candidate is None
+            or candidate.status == "PROMOTED"
+            or candidate.promoted_case_id is not None
+        ):
             return
         candidate.status = "REJECTED"
         candidate.reviewed_by = reviewer.username

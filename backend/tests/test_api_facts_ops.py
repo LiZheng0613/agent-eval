@@ -252,7 +252,8 @@ async def test_export_and_import_roundtrip_contract_fields(
         assert imported.status_code == 200, imported.text
         result = imported.json()
         assert result["failed"] == 0, result
-        assert result["updated"] == 1
+        assert result["updated"] == 0
+        assert result["skipped"] == 1
 
         detail = await client.get(f"/cases/{case_id}")
         assert detail.status_code == 200, detail.text

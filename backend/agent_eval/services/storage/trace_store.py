@@ -1043,7 +1043,13 @@ class TraceFileStore:
             path = self._resolve(ref, project_id, domain_code=domain_code, stage=stage)
         except TraceStorageError:
             return None
-        return await asyncio.to_thread(self._estimate_sync, path)
+        try:
+            return await asyncio.to_thread(self._estimate_sync, path)
+        except Exception:
+            logger.warning(
+                "Trace 体积估算失败，按未知体积处理 ref=%s", ref, exc_info=True
+            )
+            return None
 
     @classmethod
     def _estimate_sync(cls, path: Path) -> int | None:
@@ -1072,8 +1078,15 @@ class TraceFileStore:
         try:
             size = int(zstd.frame_content_size(head))
         except Exception:
-            size = int(zstd.ZSTD_CONTENTSIZE_UNKNOWN)
-        if size < 0:
+            # R1-A15：zstandard 并无 ZSTD_CONTENTSIZE_UNKNOWN，且 CONTENTSIZE_UNKNOWN
+            # 是无符号大数；坏帧头/无 content size 统一用负数哨兵触发降级估算。
+            size = -1
+        unknown = int(getattr(zstd, "CONTENTSIZE_UNKNOWN", 0) or 0)
+        if (
+            size < 0
+            or (unknown > 0 and size >= unknown)
+            or size > (1 << 62)
+        ):
             return max(1, compressed_size) * TraceFileStore._UNKNOWN_SIZE_RATIO
         return size
 
