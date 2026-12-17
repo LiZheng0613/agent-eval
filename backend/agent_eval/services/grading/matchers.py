@@ -13,6 +13,7 @@ from agent_eval.schemas.case import FactAtom
 from agent_eval.services.grading.normalize import (
     candidate_in,
     contains_any,
+    contains_any_unnegated,
     find_phrase_violation,
     money_tolerance,
     normalize_text,
@@ -180,6 +181,14 @@ def _answer_numbers(text: str) -> list[Decimal]:
     return values
 
 
+def _set_value_aliases(fact: FactAtom) -> Any:
+    """集合值别名：显式 value_aliases 优先，None 时兼容历史 aliases。"""
+    explicit = getattr(fact, "value_aliases", None)
+    if explicit is not None:
+        return explicit
+    return getattr(fact, "aliases", None)
+
+
 def _match_set(
     fact: FactAtom,
     answer: str,
@@ -187,12 +196,21 @@ def _match_set(
     *,
     aliases: dict[str, list[str]] | None = None,
 ) -> FactOutcome:
-    fact_aliases = getattr(fact, "aliases", None)
+    fact_value_aliases = _set_value_aliases(fact)
+    names = fact_names(fact, aliases)
+    require_name = bool(getattr(fact, "require_name", False))
+    name_present = True
+    if require_name and names:
+        normalized_answer = normalize_text(answer)
+        name_present = any(
+            candidate_in(normalize_text(name), normalized_answer, raw_text=answer)
+            for name in names
+        )
     matched: list[str] = []
     missing: list[str] = []
     answer_numbers: list[Decimal] | None = None
     for value in fact.values:
-        candidates = _value_variants(value, fact_aliases, aliases)
+        candidates = _value_variants(value, fact_value_aliases, aliases)
         expected_number = to_decimal(value)
         hit = False
         if expected_number is not None:
@@ -203,20 +221,31 @@ def _match_set(
                 abs(actual - expected_number) <= Decimal("1e-9") for actual in answer_numbers
             )
         if not hit:
-            hit = contains_any(answer, candidates) is not None
+            # R2-D11：拒绝否定语境中的子串命中（如「不含税」不命中「含税」）
+            hit = contains_any_unnegated(answer, candidates) is not None
         if hit:
             matched.append(value)
         else:
             missing.append(value)
     passed = not missing
+    reason = ""
+    if not passed:
+        reason = f"缺少: {', '.join(missing)}"
+    elif not name_present:
+        passed = False
+        reason = "缺少事实名称绑定"
     return FactOutcome(
         fact_id=fact.id,
         kind=str(fact.kind),
         label=fact.label,
         expected={"values": list(fact.values), "time_scope": fact.time_scope},
-        actual={"matched": matched, "missing": missing},
+        actual={
+            "matched": matched,
+            "missing": missing,
+            "name_bound": name_present,
+        },
         passed=passed,
-        reason="" if passed else f"缺少: {', '.join(missing)}",
+        reason=reason,
         is_gate=is_gate,
     )
 
@@ -334,8 +363,9 @@ def match_banned(
     * ``text`` / ``boolean``：短语违规检测。
     """
     kind = str(fact.kind)
-    fact_aliases = getattr(fact, "aliases", None)
+    fact_aliases = _set_value_aliases(fact)
     if kind in {"set", "topk"}:
+        fact_value_aliases = _set_value_aliases(fact)
         answer_numbers: list[Decimal] | None = None
         for value in fact.values:
             expected_number = to_decimal(value)
@@ -348,7 +378,12 @@ def match_banned(
                     for actual in answer_numbers
                 )
             if not hit:
-                hit = contains_any(answer, _value_variants(value, fact_aliases, aliases)) is not None
+                hit = (
+                    contains_any_unnegated(
+                        answer, _value_variants(value, fact_value_aliases, aliases)
+                    )
+                    is not None
+                )
             if hit:
                 return value
         return None

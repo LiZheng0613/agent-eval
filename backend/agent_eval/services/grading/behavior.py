@@ -16,6 +16,7 @@ from agent_eval.schemas.case import (
     ResponseContract,
 )
 from agent_eval.services.grading.matchers import fact_names, match_fact
+from agent_eval.services.grading.normalize import normalize_text
 from agent_eval.services.grading.types import BehaviorResult, Claim
 from agent_eval.services.name_binding import bind_names, number_spans
 
@@ -194,16 +195,19 @@ def partial_required_facts_unmatched(
     envelope: AnswerEnvelope,
     behavior: BehaviorResult,
 ) -> bool:
-    """R1-D07：非空 partial.required_facts 在 Must 中命中 0 条（历史脏数据）时 fail-closed。"""
+    """R1-D07 / R2-A27：非空 partial.required_facts 任一项未命中 Must 时 fail-closed。
+
+    历史脏数据可能混合有效项与拼错项；运行期必须与保存期「每项必须命中」口径一致，
+    不能只因命中任意一项就放行。
+    """
     if behavior.detected != "partial":
         return False
     spec = contract.partial
     if spec is None or not spec.required_facts:
         return False
-    return not any(
-        _required_fact_matches(item, fact)
+    return any(
+        not any(_required_fact_matches(item, fact) for fact in envelope.must)
         for item in spec.required_facts
-        for fact in envelope.must
     )
 
 
@@ -249,16 +253,33 @@ def build_scenario_facts(scenario: AssumptionScenario) -> list[dict[str, Any]]:
         elif isinstance(value, int | float):
             facts.append(FactAtom(id=fact_id, kind="scalar", value=float(value)))
         elif isinstance(value, list):
-            facts.append(FactAtom(id=fact_id, kind="set", values=[str(item) for item in value]))
+            facts.append(
+                FactAtom(
+                    id=fact_id,
+                    kind="set",
+                    values=[str(item) for item in value],
+                    value_aliases=[],
+                )
+            )
         else:
             raw = str(value)
             number = _extract_number(raw)
             text_part = _strip_number(raw)
             if number is None:
-                facts.append(FactAtom(id=fact_id, kind="set", values=[raw]))
+                facts.append(
+                    FactAtom(id=fact_id, kind="set", values=[raw], value_aliases=[])
+                )
                 continue
             if text_part:
-                facts.append(FactAtom(id=f"{fact_id}.reason", kind="set", values=[text_part]))
+                facts.append(
+                    FactAtom(
+                        id=f"{fact_id}.reason",
+                        kind="set",
+                        values=[text_part],
+                        # R2-A21：集合值只来自业务原因文本，父事实名称不进入值候选
+                        value_aliases=[],
+                    )
+                )
             facts.append(
                 FactAtom(
                     id=f"{fact_id}.amount",
@@ -317,11 +338,45 @@ def _enrich_from_envelope(facts: list[FactAtom], envelope: AnswerEnvelope) -> li
             merged = dedupe_names([*(fact.aliases or []), *names])
             if merged:
                 fact.aliases = merged
+            if str(fact.kind) in {"set", "topk"} and fact.value_aliases is None:
+                # R2-A21：父事实名称只作名称别名（require_name/label 语义绑定），
+                # 不得作为集合值候选污染 `.reason` / 集合匹配。
+                fact.value_aliases = []
             if source.label or source.aliases or source.require_name:
                 # 业务名称已对齐：要求名称与数值同句绑定，避免“错误名称 + 同值”误过。
                 fact.require_name = True
         enriched.append(fact)
     return enriched
+
+
+def _scenario_name_hits(facts: list[FactAtom], answer: str) -> int:
+    """tie-breaker：答案命中了多少个场景事实名称。"""
+    normalized_answer = normalize_text(answer)
+    hits = 0
+    for fact in facts:
+        for name in fact_names(fact):
+            norm_name = normalize_text(name)
+            if norm_name and norm_name in normalized_answer:
+                hits += 1
+                break
+    return hits
+
+
+def _scenario_assumption_hits(assumption: str | None, answer: str) -> int:
+    """tie-breaker：场景假设文本与答案的轻量字面重合度（中文二元组）。"""
+    norm_assumption = normalize_text(assumption or "")
+    norm_answer = normalize_text(answer or "")
+    if not norm_assumption or not norm_answer:
+        return 0
+    if norm_assumption in norm_answer:
+        return len(norm_assumption)
+    if len(norm_assumption) < 2:
+        return 1 if norm_assumption in norm_answer else 0
+    return sum(
+        1
+        for index in range(len(norm_assumption) - 1)
+        if norm_assumption[index : index + 2] in norm_answer
+    )
 
 
 def _pick_scenario(
@@ -337,24 +392,36 @@ def _pick_scenario(
         return None, []
     best_name: str | None = None
     best_facts: list[dict[str, Any]] = []
-    best_score = 0
+    best_score: tuple[int, int, int, int] | None = None
     for scenario in spec.scenarios:
         facts = [FactAtom.model_validate(item) for item in build_scenario_facts(scenario)]
         if envelope is not None:
             facts = _enrich_from_envelope(facts, envelope)
-        # 场景选择只按数值/内容匹配，名称约束留给后续 facts 闸门明确报错。
-        score = sum(
-            1
-            for fact in facts
+        # R2-A22：场景打分优先保留名称绑定（require_name=True 命中数优先），
+        # 再用去名称约束后的值命中数、名称/假设命中数做 tie-breaker，避免同值不同名
+        # 场景因严格 > 恒选首个场景。
+        strict_score = 0
+        value_score = 0
+        for fact in facts:
+            if match_fact(fact, answer, claims).passed:
+                strict_score += 1
             if match_fact(
                 fact.model_copy(update={"require_name": False}), answer, claims
-            ).passed
+            ).passed:
+                value_score += 1
+        if strict_score <= 0 and value_score <= 0:
+            continue
+        score = (
+            strict_score,
+            value_score,
+            _scenario_name_hits(facts, answer),
+            _scenario_assumption_hits(scenario.assumption, answer),
         )
-        if score > best_score:
+        if best_score is None or score > best_score:
             best_score = score
             best_name = scenario.assumption
             best_facts = [fact.model_dump() for fact in facts]
-    if best_score <= 0:
+    if best_score is None:
         return None, []
     return best_name, best_facts
 

@@ -218,6 +218,9 @@ _TASK_DELETE_WHERE = (
 _TASK_COUNT_SQL = text(
     f"SELECT count(*) FROM batch_task t WHERE {_TASK_PREVIEW_WHERE}"
 )
+_TASK_DELETE_COUNT_SQL = text(
+    f"SELECT count(*) FROM batch_task t WHERE {_TASK_DELETE_WHERE}"
+)
 
 _TASK_VICTIM_SQL = text(
     f"""
@@ -369,17 +372,24 @@ class CleanupService:
                     ).scalar_one()
                 )
             if CATEGORY_TASK in selected:
+                # R2-D10：预览口径严格匹配当前所选类别——仅 task_delete 时只统计
+                # 无任何 execution_record 的任务；同时选 execution_delete 才按
+                # 「先清 execution 再清 task」预测待删任务量。
+                if CATEGORY_EXECUTION in selected:
+                    task_sql = _TASK_COUNT_SQL
+                    task_params = {
+                        "task_cutoff": task_cutoff,
+                        "execution_cutoff": execution_cutoff,
+                        "reference": reference,
+                    }
+                else:
+                    task_sql = _TASK_DELETE_COUNT_SQL
+                    task_params = {
+                        "task_cutoff": task_cutoff,
+                        "reference": reference,
+                    }
                 stats[CATEGORY_TASK] = int(
-                    (
-                        await db.execute(
-                            _TASK_COUNT_SQL,
-                            {
-                                "task_cutoff": task_cutoff,
-                                "execution_cutoff": execution_cutoff,
-                                "reference": reference,
-                            },
-                        )
-                    ).scalar_one()
+                    (await db.execute(task_sql, task_params)).scalar_one()
                 )
             if CATEGORY_ENV_ARCHIVE in selected:
                 stats[CATEGORY_ENV_ARCHIVE] = await self._count_env_archive(

@@ -2444,6 +2444,7 @@ class CaseExecutor:
                         )
                     )
                 if had_secrets:
+                    flag_persisted = False
                     try:
                         await trace_store.save_execution_trace(
                             project_id=int(cleanup_project_id),
@@ -2455,18 +2456,28 @@ class CaseExecutor:
                             domain_code=cleanup_domain,
                             stage=cleanup_stage,
                         )
+                        flag_persisted = True
                     except TraceStorageError:
                         logger.warning(
                             "阶段 A 运行期密钥丢弃标记写盘失败 execution=%s",
                             execution_id,
                             exc_info=True,
                         )
-                await trace_store.delete_execution_secrets(
-                    project_id=int(cleanup_project_id),
-                    ref=trace_ref,
-                    domain_code=cleanup_domain,
-                    stage=cleanup_stage,
-                )
+                    # R2-A30：仅 flag 成功落盘后才删 secrets，失败保留旁路文件由守卫拒绝重拉
+                    if flag_persisted:
+                        await trace_store.delete_execution_secrets(
+                            project_id=int(cleanup_project_id),
+                            ref=trace_ref,
+                            domain_code=cleanup_domain,
+                            stage=cleanup_stage,
+                        )
+                else:
+                    await trace_store.delete_execution_secrets(
+                        project_id=int(cleanup_project_id),
+                        ref=trace_ref,
+                        domain_code=cleanup_domain,
+                        stage=cleanup_stage,
+                    )
         return True
 
     async def _mark_error(

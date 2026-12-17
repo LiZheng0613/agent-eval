@@ -189,12 +189,13 @@ async def _load_snapshot(
         secret_values |= collect_provider_secret_values(provider)
         # 阶段 A 动态提取的 Token/Cookie 通过加密旁路文件跨进程传递，
         # 阶段 B 写盘前与静态密钥一起注入 ContextVar（P1-05）。
-        secret_values |= await trace_store.read_execution_secrets(
+        dynamic_secrets = await trace_store.read_execution_secrets(
             project_id=int(record.project_id),
             ref=record.trace_blob_ref,
             domain_code=domain_code,
             stage=stage,
         )
+        secret_values |= dynamic_secrets
         return {
             "record": record,
             "turns": turns,
@@ -203,6 +204,7 @@ async def _load_snapshot(
             "secret_values": secret_values,
             "request_variables": request_variables,
             "trace_ref": record.trace_blob_ref,
+            "had_runtime_secrets": bool(dynamic_secrets),
             "started_at": record.started_at,
             "finished_at": record.finished_at,
             "trace_uid": record.trace_uid,
@@ -266,6 +268,7 @@ async def _commit_result(
     provider_id: int | None,
     trace_ref: str | None,
     expected_attempts: int | None = None,
+    had_runtime_secrets: bool | None = None,
 ) -> bool:
     """在行锁内核对围栏后写盘并推进调度状态；围栏失配立即丢弃。
 
@@ -325,7 +328,19 @@ async def _commit_result(
                 new_status = "PARTIAL" if result.patches else "PENDING"
                 next_retry = now() + timedelta(seconds=delays[min(old_attempts, len(delays) - 1)])
 
+        secrets_delete_allowed = False
         if trace_ref:
+            if had_runtime_secrets is None:
+                had_secrets = bool(
+                    await trace_store.read_execution_secrets(
+                        project_id=project_id,
+                        ref=trace_ref,
+                        domain_code=domain_code,
+                        stage=stage,
+                    )
+                )
+            else:
+                had_secrets = bool(had_runtime_secrets)
             payload = telemetry_runner.patches_to_payload(result.patches)
             # R1-A29：阶段 B 写盘保留/汇总阶段 A 已写入的 track_keys（并集），
             # 避免 telemetry_meta.tracks 被阶段 B 的空补丁清空为 []。
@@ -375,15 +390,11 @@ async def _commit_result(
                 # R2-P3-3：阶段 B 已收敛，显式清除阶段 A 的补拉标记，
                 # 避免冷盘残留 pending_sync_fallback=True 被后续逻辑误判。
                 telemetry_payload["pending_sync_fallback"] = False
-                # D5-02：收敛即删除动态密钥旁路文件；若本执行确实携带过运行期动态密钥，
-                # 在冷盘根键留下「已丢弃」元数据（不含任何密钥值），供重拉入口拒绝
-                # 失去脱敏集的二次写盘。
-                if await trace_store.read_execution_secrets(
-                    project_id=project_id,
-                    ref=trace_ref,
-                    domain_code=domain_code,
-                    stage=stage,
-                ):
+                # D5-02 / R2-A30：收敛即准备删除动态密钥旁路文件；若本执行确实
+                # 携带过运行期动态密钥，在冷盘根键留下「已丢弃」元数据（不含任何
+                # 密钥值）。只有该标记随 save_execution_trace 成功落盘后才允许删除
+                # 旁路文件，写盘失败必须保留 secrets（由 refresh_guard 兜底保护）。
+                if had_secrets:
                     telemetry_payload["runtime_secrets_discarded"] = True
             payload["telemetry"] = telemetry_payload
             try:
@@ -397,6 +408,8 @@ async def _commit_result(
                     domain_code=domain_code,
                     stage=stage,
                 )
+                if new_status in {"ENRICHED", "FAILED"} and had_secrets:
+                    secrets_delete_allowed = True
             except TraceStorageError:
                 logger.warning(
                     "遥测异步轨道写盘失败，保持可重试状态 execution=%s",
@@ -442,8 +455,9 @@ async def _commit_result(
                 )
             except Exception:
                 logger.exception("Telemetry 回填失败通知埋点异常（已忽略）")
-        if new_status in {"ENRICHED", "FAILED"}:
-            # P1-05：阶段 B 已收敛，动态密钥旁路文件不再需要，立即删除。
+        if new_status in {"ENRICHED", "FAILED"} and secrets_delete_allowed:
+            # P1-05 / R2-A30：仅当 runtime_secrets_discarded 标记已随冷盘写盘成功
+            # 落盘后才删除动态密钥旁路文件；写盘失败保留 secrets 供守卫拒绝重拉。
             await trace_store.delete_execution_secrets(
                 project_id=project_id,
                 ref=trace_ref,
@@ -676,6 +690,7 @@ async def _process_execution_snapshot(
         "expected_status": str(candidate["status"]),
         # P2-1：并发重入识别——候选快照的 attempts 必须与行锁内当前值一致。
         "expected_attempts": int(candidate.get("attempts") or 0),
+        "had_runtime_secrets": bool(snapshot.get("had_runtime_secrets")),
     }
     if provider is None or not bool(getattr(provider, "is_active", False)):
         result = telemetry_runner.TelemetryCollectResult.permanent_error(

@@ -29,6 +29,8 @@ class SseResult:
     # P1-10：超限截断标记（单行超长 / 元数据超限），供诊断与告警
     line_truncated: bool = False
     metadata_truncated: bool = False
+    # R2-A24 / A28：畸形或截断的 JSON-like SSE 帧计数；由 chat() 转可重试错误
+    malformed_frames: int = 0
     total_frames: int = 0
     pre_aggregated: dict[tuple[str, int], tuple[Any, dict[str, Any] | None]] = field(
         default_factory=dict
@@ -202,7 +204,8 @@ async def consume_sse(
         if not data_buffer:
             event_name = None
             return
-        raw_joined = "\n".join(data_buffer)
+        buffered_lines = data_buffer
+        raw_joined = "\n".join(buffered_lines)
         data_buffer = []
         data_buffer_chars = 0
         current_event = event_name
@@ -210,40 +213,63 @@ async def consume_sse(
         trimmed = raw_joined.strip()
         if not trimmed or trimmed == "[DONE]":
             return
-        payload: Any
+        payloads: list[Any] = []
         try:
-            payload = json.loads(trimmed)
+            payloads = [json.loads(trimmed)]
         except json.JSONDecodeError:
-            # 纯文本流保留前导/内部空格，避免 token 拼接丢失词间空白
-            payload = raw_joined
-        if not isinstance(payload, dict):
-            if payload is None or payload == []:
-                text = ""
-            elif isinstance(payload, str):
-                text = payload
+            if _is_json_like_text(trimmed):
+                # R2-A24：同一事件多条 data 行容错——逐行解析合法 JSON；
+                # 任一行是畸形的 JSON-like 帧则整事件标记 malformed，不污染答案。
+                if len(buffered_lines) > 1:
+                    malformed_any = False
+                    for item in buffered_lines:
+                        piece = item.strip()
+                        if not piece or piece == "[DONE]":
+                            continue
+                        try:
+                            payloads.append(json.loads(piece))
+                        except json.JSONDecodeError:
+                            malformed_any = True
+                    if malformed_any or not payloads:
+                        result.malformed_frames += 1
+                        raw_lines_buf.append(trimmed)
+                        if not payloads:
+                            return
+                else:
+                    result.malformed_frames += 1
+                    raw_lines_buf.append(trimmed)
+                    return
             else:
-                text = str(payload)
-            if text and current_event not in {"metadata", "meta"}:
-                append_content(text)
-            raw_lines_buf.append(trimmed)
-            return
-        total_frames += 1
+                # 纯文本流保留前导/内部空格，避免 token 拼接丢失词间空白
+                payloads = [raw_joined]
         raw_lines_buf.append(trimmed)
-        _merge_frame(
-            result, payload, head_frames=head_frames, tail_frames=tail_frames, budget=budget
-        )
-        delta = _extract_delta_text(payload)
-        if delta and current_event not in {"metadata", "meta"}:
-            append_content(delta)
-        if collectors and current_event not in {"metadata", "meta"}:
-            for collector in collectors:
-                emitted = collector.feed_frame(payload)
-                if (
-                    emitted
-                    and collector.field_name == "final_answer"
-                    and result.ttft_ms is None
-                ):
-                    result.ttft_ms = round((time.perf_counter() - started_at) * 1000, 2)
+        for payload in payloads:
+            if not isinstance(payload, dict):
+                if payload is None or payload == []:
+                    text = ""
+                elif isinstance(payload, str):
+                    text = payload
+                else:
+                    text = str(payload)
+                if text and current_event not in {"metadata", "meta"}:
+                    append_content(text)
+                continue
+            total_frames += 1
+            _merge_frame(
+                result, payload, head_frames=head_frames, tail_frames=tail_frames, budget=budget
+            )
+            delta = _extract_delta_text(payload)
+            if delta and current_event not in {"metadata", "meta"}:
+                append_content(delta)
+            if collectors and current_event not in {"metadata", "meta"}:
+                for collector in collectors:
+                    emitted = collector.feed_frame(payload)
+                    if (
+                        emitted
+                        and collector.field_name == "final_answer"
+                        and result.ttft_ms is None
+                    ):
+                        result.ttft_ms = round((time.perf_counter() - started_at) * 1000, 2)
 
     def handle_line(line: str) -> None:
         nonlocal event_name, data_buffer, data_buffer_chars
@@ -284,32 +310,69 @@ async def consume_sse(
         raw = bytes(line_buffer)
         if raw.endswith(b"\r"):
             raw = raw[:-1]
+        was_dropped = line_dropped
         line = decoder.decode(raw, final=final)
-        if line_dropped:
+        line_buffer.clear()
+        if was_dropped:
             result.line_truncated = True
             line_dropped = False
             # R3 n-01：截断行可能停在半个 UTF-8 序列上，复位解码器避免残留字节污染下一行
             decoder.reset()
-        line_buffer.clear()
+            # R2-A28 / R2-D09 决策 B：JSON-like 帧丢弃并标记 malformed；纯文本保留截断前缀兼容
+            payload_text = _truncated_line_payload(line)
+            if payload_text is None:
+                return
+            if _is_json_like_text(payload_text):
+                result.malformed_frames += 1
+                return
         handle_line(line)
 
+    def append_segment(segment: bytes) -> None:
+        nonlocal line_dropped
+        if not segment or line_dropped:
+            return
+        room = MAX_SSE_LINE_BYTES - len(line_buffer)
+        if room > 0:
+            line_buffer.extend(segment[:room])
+        if len(segment) > room:
+            line_dropped = True
+
+    encoder_skip_lf = False
     async for chunk in response.aiter_bytes():
         if not chunk:
             continue
         data = bytes(chunk)
-        while data:
-            newline = data.find(b"\n")
-            segment = data if newline == -1 else data[:newline]
-            if not line_dropped:
-                room = MAX_SSE_LINE_BYTES - len(line_buffer)
-                if room > 0:
-                    line_buffer += segment[:room]
-                if len(segment) > room:
-                    line_dropped = True
-            if newline == -1:
+        if encoder_skip_lf:
+            if data.startswith(b"\n"):
+                data = data[1:]
+            encoder_skip_lf = False
+            if not data:
+                continue
+        pos = 0
+        size = len(data)
+        while pos < size:
+            cr = data.find(b"\r", pos)
+            lf = data.find(b"\n", pos)
+            if cr == -1 and lf == -1:
+                append_segment(data[pos:])
                 break
+            if cr != -1 and (lf == -1 or cr <= lf):
+                idx = cr
+                is_cr = True
+            else:
+                idx = lf
+                is_cr = False
+            append_segment(data[pos:idx])
             flush_line()
-            data = data[newline + 1 :]
+            if is_cr:
+                if idx + 1 < size:
+                    pos = idx + 2 if data[idx + 1] == 0x0A else idx + 1
+                else:
+                    # CR 位于 chunk 末尾：可能下个 chunk 以 LF 组成 CRLF
+                    encoder_skip_lf = True
+                    pos = idx + 1
+            else:
+                pos = idx + 1
     if line_buffer or line_dropped:
         flush_line(final=True)
     dispatch()
@@ -326,6 +389,20 @@ async def consume_sse(
                 trace,
             )
     return result
+
+
+def _is_json_like_text(text: str) -> bool:
+    stripped = (text or "").strip()
+    return stripped.startswith(("{", "["))
+
+
+def _truncated_line_payload(line: str) -> str | None:
+    """超长行截断后的正文片段；控制字段返回 None 表示不适合按纯文本兼容保留。"""
+    if line.startswith("data:"):
+        return line[6:] if line.startswith("data: ") else line[5:]
+    if line.startswith(("event:", "id:", "retry:", ":")):
+        return None
+    return line.strip()
 
 
 def _append_content(result: SseResult, parts: list[str], text: str, started_at: float) -> None:

@@ -338,6 +338,34 @@ async def test_a21_origin_guard_blocks_prehook_and_cookie_credentials_and_allows
                     "cookies_template",
                     {"cookies_template": {"session": f"cookie-{suffix}"}},
                 ),
+                (
+                    "api_path_query",
+                    {"api_path": "/chat?api_key=SUPERSECRET123"},
+                ),
+                (
+                    "health_path_query",
+                    {"health_path": "/health?access_token=SUPERSECRET123"},
+                ),
+                (
+                    "pre_hook_path_query",
+                    {
+                        "pre_hook": {
+                            "enabled": True,
+                            "path": "/auth/token?api_key=SUPERSECRET123",
+                        }
+                    },
+                ),
+                (
+                    "pre_hooks_path_query",
+                    {
+                        "pre_hooks": [
+                            {
+                                "step_id": "login",
+                                "path": "/auth?token=SUPERSECRET123",
+                            }
+                        ]
+                    },
+                ),
             ]
             for label, extra in secret_cases:
                 resp = await user_client.post(
@@ -424,6 +452,32 @@ async def test_a21_origin_guard_blocks_prehook_and_cookie_credentials_and_allows
             )
             assert resp.status_code == 200, resp.text
             assert resp.json()["base_url"] == "http://127.0.0.1:65531"
+
+            # R2-A23：仅含无害查询串的相对路径不误杀，跨源修改仍允许。
+            resp = await user_client.post(
+                "/environments",
+                headers=headers,
+                json={
+                    "code": f"R1A21-safe-query-{suffix}",
+                    "name": "A21 safe query",
+                    "base_url": "http://127.0.0.1:8002",
+                    "visibility": "PERSONAL",
+                    "api_path": "/chat?page=1",
+                    "health_path": "/health?probe=1",
+                    "pre_hooks": [
+                        {"step_id": "plain-q", "path": "/auth?mode=login"}
+                    ],
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            safe_query_id = int(resp.json()["id"])
+            env_ids.append(safe_query_id)
+            resp = await user_client.put(
+                f"/environments/{safe_query_id}",
+                headers=headers,
+                json={"base_url": "http://127.0.0.1:65532"},
+            )
+            assert resp.status_code == 200, resp.text
     finally:
         async with open_bypass_session() as db:
             if env_ids:
@@ -434,6 +488,116 @@ async def test_a21_origin_guard_blocks_prehook_and_cookie_credentials_and_allows
             await db.commit()
 
 
+# --------------------------------------------------------------------------- #
+# R2-A48：环境绑定 TelemetryProvider 合法 200、非法/停用/弃用 422（不再 500）
+# --------------------------------------------------------------------------- #
+async def test_a48_environment_telemetry_provider_binding_returns_200_or_422(
+    client: httpx.AsyncClient,
+) -> None:
+    info = await _project_info()
+    suffix = uuid.uuid4().hex[:8]
+    provider_ids: list[int] = []
+    env_ids: list[int] = []
+    try:
+        async with open_bypass_session() as db:
+            active = TelemetryProvider(
+                code=f"R2A48-ACTIVE-{suffix}",
+                name="R2 A48 启用底座",
+                provider_type="GENERIC_HTTP",
+                base_url="http://127.0.0.1:8003",
+                collector_config={},
+                project_id=info["id"],
+                is_active=True,
+            )
+            active2 = TelemetryProvider(
+                code=f"R2A48-ACTIVE2-{suffix}",
+                name="R2 A48 启用底座2",
+                provider_type="GENERIC_HTTP",
+                base_url="http://127.0.0.1:8003",
+                collector_config={},
+                project_id=info["id"],
+                is_active=True,
+            )
+            disabled = TelemetryProvider(
+                code=f"R2A48-OFF-{suffix}",
+                name="R2 A48 停用底座",
+                provider_type="GENERIC_HTTP",
+                base_url="http://127.0.0.1:8003",
+                collector_config={},
+                project_id=info["id"],
+                is_active=False,
+            )
+            deprecated = TelemetryProvider(
+                code=f"R2A48-DEP-{suffix}",
+                name="R2 A48 弃用底座",
+                provider_type="GENERIC_HTTP",
+                base_url="http://127.0.0.1:8003",
+                collector_config={},
+                project_id=info["id"],
+                is_active=True,
+                deprecated_at=now(),
+            )
+            db.add_all([active, active2, disabled, deprecated])
+            await db.flush()
+            active_id, active2_id = int(active.id), int(active2.id)
+            disabled_id, deprecated_id = int(disabled.id), int(deprecated.id)
+            provider_ids.extend([active_id, active2_id, disabled_id, deprecated_id])
+            await db.commit()
+
+        base_payload = {
+            "code": f"R2A48-ENV-{suffix}",
+            "name": "R2 A48 环境",
+            "base_url": "http://127.0.0.1:8002",
+            "visibility": "PERSONAL",
+        }
+        # 合法活动且未弃用：创建 200
+        resp = await client.post(
+            "/environments",
+            json={**base_payload, "telemetry_provider_id": active_id},
+        )
+        assert resp.status_code == 200, resp.text
+        env_id = int(resp.json()["id"])
+        env_ids.append(env_id)
+        assert resp.json()["telemetry_provider_id"] == active_id
+
+        # 合法活动且未弃用：更新 200
+        resp = await client.put(
+            f"/environments/{env_id}",
+            json={"telemetry_provider_id": active2_id},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["telemetry_provider_id"] == active2_id
+
+        # 不存在 / 停用 / 弃用：创建与更新均 422（不得 500）
+        for bad_id in (999_000_000 + int(suffix[:3], 16), disabled_id, deprecated_id):
+            resp = await client.post(
+                "/environments",
+                json={
+                    **base_payload,
+                    "code": f"R2A48-BAD-{bad_id}-{suffix}",
+                    "telemetry_provider_id": bad_id,
+                },
+            )
+            assert resp.status_code == 422, (bad_id, resp.status_code, resp.text)
+            resp = await client.put(
+                f"/environments/{env_id}",
+                json={"telemetry_provider_id": bad_id},
+            )
+            assert resp.status_code == 422, (bad_id, resp.status_code, resp.text)
+    finally:
+        async with open_bypass_session() as db:
+            if env_ids:
+                await db.execute(delete(Environment).where(Environment.id.in_(env_ids)))
+            if provider_ids:
+                await db.execute(
+                    delete(TelemetryProvider).where(TelemetryProvider.id.in_(provider_ids))
+                )
+            await db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# R2-A29（补充）：reset trace 由单元测试覆盖
+# --------------------------------------------------------------------------- #
 # --------------------------------------------------------------------------- #
 # R1-A25：单删/批删任务同步清理冷盘 Trace / journal / .secrets.enc
 # --------------------------------------------------------------------------- #

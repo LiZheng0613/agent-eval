@@ -54,6 +54,10 @@ MAX_RENDER_OUTPUT_CHARS = 2 * 1024 * 1024
 #: 乘法 / 幂运算的安全上限（常量折叠与运行期均生效）
 MAX_MULTIPLIER = 20_000
 MAX_POW_EXPONENT = 256
+#: R2-A26：模板 AST 深度 / 节点数 / 序列拼接预算
+MAX_TEMPLATE_AST_DEPTH = 64
+MAX_TEMPLATE_AST_NODES = 2000
+MAX_RENDER_CONCAT_ITEMS = 100_000
 
 _loop_budget: ContextVar[list[int] | None] = ContextVar("template_loop_budget", default=None)
 
@@ -63,7 +67,7 @@ class _TemplateBudgetError(ValueError):
 
 
 def _check_binop_operands(operator: str, left: Any, right: Any) -> None:
-    """乘法：仅当一侧为序列 / 字符串时按长度预算拦截；幂运算：指数封顶。"""
+    """乘法/幂/加号拼接预算：防止超大序列或字符串分配与递归溢出。"""
     if operator == "**":
         if (
             isinstance(right, (int, float))
@@ -71,6 +75,21 @@ def _check_binop_operands(operator: str, left: Any, right: Any) -> None:
             and abs(right) > MAX_POW_EXPONENT
         ):
             raise _TemplateBudgetError(f"模板幂运算指数超过安全上限 ({MAX_POW_EXPONENT})")
+        return
+    if operator == "+":
+        if isinstance(left, (str, bytes)) and isinstance(right, (str, bytes)):
+            if len(left) + len(right) > MAX_RENDER_OUTPUT_CHARS:
+                raise _TemplateBudgetError(
+                    f"模板字符串拼接结果超过安全上限 ({MAX_RENDER_OUTPUT_CHARS} 字符)"
+                )
+        elif (
+            isinstance(left, (list, tuple))
+            and isinstance(right, (list, tuple))
+            and len(left) + len(right) > MAX_RENDER_CONCAT_ITEMS
+        ):
+            raise _TemplateBudgetError(
+                f"模板序列拼接结果超过安全上限 ({MAX_RENDER_CONCAT_ITEMS} 项)"
+            )
         return
     if operator != "*":
         return
@@ -83,6 +102,46 @@ def _check_binop_operands(operator: str, left: Any, right: Any) -> None:
         return
     if abs(count) > MAX_MULTIPLIER or abs(count) * len(sequence) > MAX_RENDER_OUTPUT_CHARS:
         raise _TemplateBudgetError(f"模板乘法倍数超过安全上限 ({MAX_MULTIPLIER})")
+
+
+def _validate_template_ast(ast: Any) -> None:
+    """R2-A26：迭代校验模板 AST 深度与节点总数，避免深层递归/超大表达式。"""
+    stack: list[tuple[Any, int]] = [(ast, 1)]
+    node_count = 0
+    while stack:
+        node, depth = stack.pop()
+        node_count += 1
+        if depth > MAX_TEMPLATE_AST_DEPTH:
+            raise _TemplateBudgetError(
+                f"模板表达式嵌套深度超过安全上限 ({MAX_TEMPLATE_AST_DEPTH})"
+            )
+        if node_count > MAX_TEMPLATE_AST_NODES:
+            raise _TemplateBudgetError(
+                f"模板表达式节点数超过安全上限 ({MAX_TEMPLATE_AST_NODES})"
+            )
+        for child in node.iter_child_nodes():
+            stack.append((child, depth + 1))
+
+
+def _parse_checked(template: str, env: SandboxedEnvironment) -> Any:
+    try:
+        parsed = env.parse(template)
+    except RecursionError as exc:
+        raise _TemplateBudgetError("模板表达式递归过深，超过解析安全上限") from exc
+    except MemoryError as exc:
+        raise _TemplateBudgetError("模板解析内存超过安全上限") from exc
+    _validate_template_ast(parsed)
+    return parsed
+
+
+def _compile_checked(env: SandboxedEnvironment, template: str) -> jinja2.Template:
+    _parse_checked(template, env)
+    try:
+        return env.from_string(template)
+    except RecursionError as exc:
+        raise _TemplateBudgetError("模板表达式递归过深，超过编译安全上限") from exc
+    except MemoryError as exc:
+        raise _TemplateBudgetError("模板编译内存超过安全上限") from exc
 
 
 def _counted_iter_call(iter_node: Any) -> jinja2.nodes.Call:
@@ -124,9 +183,12 @@ class _BudgetedCodeGen(jinja2.compiler.CodeGenerator):
     def visit_Pow(self, node: Any, frame: Any) -> None:
         self._guarded_binop(node, frame, "**")
 
+    def visit_Add(self, node: Any, frame: Any) -> None:
+        self._guarded_binop(node, frame, "+")
+
     @staticmethod
     def _contains_guarded_binop(node: Any) -> bool:
-        if isinstance(node, jinja2.nodes.BinExpr) and node.operator in {"*", "**"}:
+        if isinstance(node, jinja2.nodes.BinExpr) and node.operator in {"*", "**", "+"}:
             return True
         return any(
             _BudgetedCodeGen._contains_guarded_binop(child)
@@ -144,8 +206,8 @@ _original_binexpr_as_const = jinja2.nodes.BinExpr.as_const
 
 
 def _guarded_binexpr_as_const(self: jinja2.nodes.BinExpr, eval_ctx: jinja2.nodes.EvalContext) -> Any:
-    """全局禁止 Jinja 在编译期折叠 ``*`` / ``**``（{% if %} 等语句也会触发 as_const）。"""
-    if self.operator in {"*", "**"}:
+    """全局禁止 Jinja 在编译期折叠 ``*`` / ``**`` / ``+``（{% if %} 等语句也会触发 as_const）。"""
+    if self.operator in {"*", "**", "+"}:
         raise jinja2.nodes.Impossible()
     return _original_binexpr_as_const(self, eval_ctx)
 
@@ -287,13 +349,13 @@ def available_globals() -> list[str]:
 @lru_cache(maxsize=1024)
 def _template_names(template: str) -> frozenset[str]:
     """解析模板引用的变量名，排除 Jinja 全局函数（now / uuid / range 等）。"""
-    parsed = _ENV.parse(template)
+    parsed = _parse_checked(template, _ENV)
     return frozenset(meta.find_undeclared_variables(parsed) - set(_ENV.globals))
 
 
 @lru_cache(maxsize=1024)
 def _compile(template: str) -> jinja2.Template:
-    return _ENV.from_string(template)
+    return _compile_checked(_ENV, template)
 
 
 def _known_callables() -> frozenset[str]:
@@ -325,8 +387,13 @@ def find_variables(template: str) -> list[str]:
     """提取模板中引用的全部变量（不含 Jinja 全局函数）。"""
     try:
         names = _template_names(template)
-    except jinja2.TemplateSyntaxError:
-        # 语法错误时退回粗粒度识别（表达式片段内的标识符，排除过滤器/全局函数），
+    except (
+        jinja2.TemplateSyntaxError,
+        _TemplateBudgetError,
+        RecursionError,
+        MemoryError,
+    ):
+        # 语法错误 / AST 预算超限时退回粗粒度识别（表达式片段内的标识符，排除过滤器/全局函数），
         # 保证预览与变量来源标注在模板写错时仍然可用
         names = {
             name
@@ -353,7 +420,12 @@ def _protect_missing(template: str, absent: set[str]) -> tuple[str, dict[str, st
         segment = match.group(0)
         try:
             refs = _template_names(segment)
-        except jinja2.TemplateSyntaxError:
+        except (
+            jinja2.TemplateSyntaxError,
+            _TemplateBudgetError,
+            RecursionError,
+            MemoryError,
+        ):
             return segment
         if not refs & absent:
             return segment
@@ -386,6 +458,10 @@ def render_text(
     except jinja2.TemplateSyntaxError as exc:
         if errors is not None:
             errors.append(_syntax_message(exc))
+        return template, missing
+    except (_TemplateBudgetError, RecursionError, MemoryError) as exc:
+        if errors is not None:
+            errors.append(f"模板表达式渲染失败: {exc}")
         return template, missing
 
     guarded = set(_GUARDED_VAR_RE.findall(template))
@@ -422,6 +498,8 @@ def render_text(
         ValueError,
         LookupError,
         UnicodeError,
+        RecursionError,
+        MemoryError,
     ) as exc:
         if errors is not None:
             errors.append(f"模板表达式渲染失败: {exc}")
@@ -467,6 +545,10 @@ def _evaluate_single_expression(
     except jinja2.TemplateSyntaxError as exc:
         if errors is not None:
             errors.append(_syntax_message(exc))
+        return True, template
+    except (_TemplateBudgetError, RecursionError, MemoryError) as exc:
+        if errors is not None:
+            errors.append(f"模板表达式渲染失败: {exc}")
         return True, template
 
     expr = match.group(1).strip()
@@ -517,6 +599,8 @@ def _evaluate_single_expression(
         ValueError,
         LookupError,
         UnicodeError,
+        RecursionError,
+        MemoryError,
     ) as exc:
         if errors is not None:
             errors.append(f"模板表达式渲染失败: {exc}")
@@ -574,15 +658,22 @@ def render_structure(
 
 
 def validate_jinja_template(template: str, *, where: str = "模板") -> str:
-    """保存期校验 Jinja2 模板语法与长度；非法直接抛 ValueError（API 层转为 422）。"""
+    """保存期校验 Jinja2 模板语法、长度与资源预算；非法直接抛 ValueError（API 层转为 422）。"""
     if not isinstance(template, str) or not template.strip():
         raise ValueError(f"{where} 不能为空")
     if len(template) > MAX_TEMPLATE_CHARS:
         raise ValueError(f"{where} 长度超过上限 {MAX_TEMPLATE_CHARS} 字符")
     try:
-        _ENV.parse(template)
+        _parse_checked(template, _ENV)
+        _compile_checked(_ENV, template)
     except jinja2.TemplateSyntaxError as exc:
         raise ValueError(f"{where} {_syntax_message(exc)}") from exc
+    except _TemplateBudgetError as exc:
+        raise ValueError(f"{where} {exc}") from exc
+    except RecursionError as exc:
+        raise ValueError(f"{where} 模板表达式递归过深，超过安全上限") from exc
+    except MemoryError as exc:
+        raise ValueError(f"{where} 模板表达式内存超过安全上限") from exc
     return template
 
 
@@ -630,6 +721,8 @@ def render_json_template(
             ValueError,
             LookupError,
             UnicodeError,
+            RecursionError,
+            MemoryError,
         ) as exc:
             if errors is not None:
                 errors.append(f"模板表达式渲染失败: {exc}")
@@ -671,7 +764,7 @@ def render_body_template(
 
 @lru_cache(maxsize=512)
 def _compile_extraction(template: str) -> jinja2.Template:
-    return _EXTRACT_ENV.from_string(template)
+    return _compile_checked(_EXTRACT_ENV, template)
 
 
 def render_extraction_template(
@@ -706,6 +799,8 @@ def render_extraction_template(
         ValueError,
         LookupError,
         UnicodeError,
+        RecursionError,
+        MemoryError,
     ) as exc:
         if errors is not None:
             errors.append(f"提取模板求值失败: {exc}")
@@ -739,7 +834,19 @@ def render_prompt(template: str, variables: dict[str, Any], *, strict: bool = Tr
 
 @lru_cache(maxsize=512)
 def _compile_expression(expression: str) -> Any:
-    return _ENV.compile_expression(expression)
+    wrapped = "{{ " + expression + " }}"
+    try:
+        parsed = _ENV.parse(wrapped)
+        _validate_template_ast(parsed)
+    except jinja2.TemplateSyntaxError:
+        # 语法错误交由 compile_expression 给出原始错误信息
+        pass
+    try:
+        return _ENV.compile_expression(expression)
+    except RecursionError as exc:
+        raise _TemplateBudgetError("模板表达式递归过深，超过编译安全上限") from exc
+    except MemoryError as exc:
+        raise _TemplateBudgetError("模板表达式编译内存超过安全上限") from exc
 
 
 def evaluate_expression(
@@ -778,6 +885,8 @@ def evaluate_expression(
         ValueError,
         LookupError,
         UnicodeError,
+        RecursionError,
+        MemoryError,
     ) as exc:
         if errors is not None:
             errors.append(f"模板表达式求值失败: {exc}")

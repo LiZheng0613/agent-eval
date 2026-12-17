@@ -1234,6 +1234,28 @@ class TraceFileStore:
             return set()
         return {str(item) for item in values if item}
 
+    async def execution_secrets_exist(
+        self,
+        *,
+        project_id: int,
+        ref: str | None,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> bool:
+        """R2-A30：判断运行期动态密钥旁路文件是否仍存在（供重拉守卫保护）。"""
+        if not ref:
+            return False
+        try:
+            path = self._secrets_path(
+                ref, project_id, domain_code=domain_code, stage=stage
+            )
+            return await asyncio.to_thread(path.exists)
+        except Exception:
+            logger.warning(
+                "运行期密钥旁路文件存在性检查失败 execution_ref=%s", ref, exc_info=True
+            )
+            return False
+
     async def delete_execution_secrets(
         self,
         *,
@@ -1426,11 +1448,14 @@ class TraceFileStore:
         targets: list[Path] = []
         if trace_ref:
             try:
-                targets.append(
-                    self._resolve(
-                        trace_ref, project_id, domain_code=domain_code, stage=stage
-                    )
+                main_path = self._resolve(
+                    trace_ref, project_id, domain_code=domain_code, stage=stage
                 )
+                targets.append(main_path)
+                targets.append(self._journal_path(main_path))
+                secrets = self._secrets_path_for_trace(main_path)
+                if secrets is not None:
+                    targets.append(secrets)
             except TraceStorageError:
                 logger.warning(
                     "接管清场时 Trace 引用非法，改为按项目扫描 execution=%s ref=%s",
@@ -1440,6 +1465,7 @@ class TraceFileStore:
         if not targets:
             names = (
                 f"exec_{int(execution_id)}{TRACE_SUFFIX}",
+                f"exec_{int(execution_id)}{JOURNAL_SUFFIX}",
                 f"exec_{int(execution_id)}{SECRETS_SUFFIX}",
             )
             for root in self._project_roots(
@@ -1451,32 +1477,17 @@ class TraceFileStore:
                     with contextlib.suppress(OSError):
                         targets.extend(root.rglob(name))
         removed = 0
-        unique_targets = set(targets)
-        trace_targets = [
-            path for path in unique_targets if path.name.endswith(TRACE_SUFFIX)
-        ]
-        other_targets = [
-            path for path in unique_targets if not path.name.endswith(TRACE_SUFFIX)
-        ]
-        for path in trace_targets:
-            if self._unlink_sync(path):
-                removed += 1
-            else:
-                # 主文件不存在也要确保 journal 不残留（孤儿日志会让读取端拼出旧轮次）。
-                journal_removed = False
-                journal = self._journal_path(path)
-                if journal.exists():
-                    with contextlib.suppress(OSError):
-                        journal.unlink()
-                        journal_removed = True
-                removed += 1 if journal_removed else 0
-        # P3：trace_ref 缺失时单独扫到的 .secrets.enc 旁路文件也必须清理。
-        for path in other_targets:
+        # R2-A29：逐文件精确统计实际删除数（含仅存在 journal / secrets / 三类共存场景）
+        for path in sorted({path for path in targets}, key=str):
             if not path.exists():
                 continue
-            with contextlib.suppress(OSError):
+            try:
                 path.unlink()
                 removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                logger.warning("接管清场删除 Trace 文件失败 path=%s: %s", path, exc)
         if removed:
             logger.info(
                 "接管清场已重置冷盘 Trace execution=%s task=%s files=%d",

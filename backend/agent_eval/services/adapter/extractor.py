@@ -21,6 +21,7 @@ from jsonpath_ng.exceptions import JsonPathParserError
 from agent_eval.core.logging import get_logger
 from agent_eval.services.adapter.extraction import (
     ExtractionContext,
+    _is_streamable_aggregate_path,
     compile_jsonpath,
     document_weight,
     evaluate_spec,
@@ -257,13 +258,61 @@ def _large_rejected(expression: Any) -> dict[str, Any]:
     }
 
 
+def _extract_large_spec(
+    context: ExtractionContext,
+    spec: Any,
+    field_name: str | None,
+) -> tuple[Any, dict[str, Any] | None, bool]:
+    """超大报文下求值条件规则规格，返回 ``(值, 轨迹, 是否被策略拒绝)``。
+
+    R2-A25：已由流式收集器无损聚合完成的 ``pre_aggregated`` 结果优先返回；
+    仅当规则确实需要全量 JSONPath / 模板求值时拒绝（``rejected=True``）。
+    """
+    if not isinstance(spec, dict):
+        return None, None, True
+    rules = spec.get("rules")
+    if isinstance(rules, list):
+        for position, rule in enumerate(rules):
+            if not isinstance(rule, dict):
+                continue
+            if isinstance(rule.get("template"), str):
+                return None, None, True
+            if isinstance(rule.get("aggregate"), dict):
+                path = rule.get("path")
+                if not isinstance(path, str) or not path.strip():
+                    return None, None, True
+                if not _is_streamable_aggregate_path(path):
+                    return None, None, True
+                try:
+                    compile_jsonpath(path, extended=True)
+                except Exception:
+                    return None, None, True
+                if field_name is not None:
+                    hit = context.pre_aggregated.get((field_name, position))
+                    if hit is not None and _has_value(hit[0]):
+                        return hit[0], hit[1], False
+                # 流式收集器存在但该聚合规则最终为空：继续下一条规则（无需回退全量求值）
+                continue
+            # 普通 JSONPath 规则需要扫描全量文档，超大报文下拒绝
+            return None, None, True
+        # 规则全部为安全的流式聚合且均未产出值时，仍可能配置了整段模板兜底
+        template = spec.get("template")
+        if isinstance(template, str) and template.strip():
+            return None, None, True
+        return None, None, False
+    template = spec.get("template")
+    if isinstance(template, str) and template.strip():
+        return None, None, True
+    return None, None, True
+
+
 def _extract_large_response(
     context: ExtractionContext, mapping: dict[str, Any] | None, weight: int
 ) -> tuple[str | None, dict[str, Any], dict[str, Any]]:
-    """超大报文提取：仅放行确定性单字段路径，其余高风险表达式显式标记错误。"""
+    """超大报文提取：仅放行确定性单字段路径与已完成的流式聚合结果。"""
     mapping = mapping or DEFAULT_EXTRACTORS
     logger.warning(
-        "响应报文过大（约 %d 字节），仅执行确定性简单路径提取，拒绝递归/通配符 max=%d",
+        "响应报文过大（约 %d 字节），仅执行确定性简单路径/已完成流式聚合提取，拒绝全量 JSONPath max=%d",
         weight,
         EXTRACT_MAX_DOCUMENT_BYTES,
     )
@@ -272,8 +321,14 @@ def _extract_large_response(
     traces: dict[str, Any] = {}
     for field, expression in mapping.items():
         if is_extraction_spec(expression):
-            fields[field] = None
-            traces[field] = _large_rejected("<rules>")
+            value, trace, rejected = _extract_large_spec(context, expression, field)
+            if rejected:
+                fields[field] = None
+                traces[field] = _large_rejected("<rules>")
+            else:
+                fields[field] = value
+                if trace is not None:
+                    traces[field] = trace
             continue
         supported, value = _walk_simple_path(payload, str(expression))
         if not supported:
@@ -286,8 +341,29 @@ def _extract_large_response(
     final_answer: str | None = None
     rejected_answer = False
     if is_extraction_spec(spec):
-        traces.setdefault("final_answer", _large_rejected("<rules>"))
-        rejected_answer = True
+        value, trace, rejected = _extract_large_spec(context, spec, "final_answer")
+        if rejected:
+            traces.setdefault("final_answer", _large_rejected("<rules>"))
+            rejected_answer = True
+        else:
+            if trace is not None:
+                traces.setdefault("final_answer", trace)
+            if _has_value(value):
+                final_answer = _as_text(value)
+            else:
+                if isinstance(spec, dict) and spec.get("legacy_fallback"):
+                    for path in FALLBACK_ANSWER_PATHS:
+                        supported, candidate = _walk_simple_path(payload, path)
+                        if supported and _has_value(candidate):
+                            final_answer = _as_text(candidate)
+                            break
+                if (
+                    final_answer is None
+                    and isinstance(spec, dict)
+                    and spec.get("fallback_content", True)
+                    and _has_value(context.content)
+                ):
+                    final_answer = _as_text(context.content)
     elif spec:
         supported, value = _walk_simple_path(payload, str(spec))
         if not supported:

@@ -32,7 +32,7 @@ class _FakeResponse:
 
 
 async def test_oversized_single_line_is_truncated_without_oom() -> None:
-    """无换行的超大单行帧：仅保留前 256KB，标记 line_truncated，内存与耗时可控。"""
+    """R2-D09 决策 B：非 JSON-like 纯文本超长单行保留前 256KB 前缀，标记 line_truncated。"""
     chunk = b"data: " + b"x" * (64 * 1024)
     chunks = [chunk] * 48  # 约 3MB 无换行单行
     chunks.append(b"\n\n")
@@ -45,6 +45,21 @@ async def test_oversized_single_line_is_truncated_without_oom() -> None:
     assert len(result.content) <= MAX_SSE_LINE_BYTES
     # 超长行之后仍能正常收尾
     assert result.content.endswith("x")
+
+
+async def test_oversized_json_like_frame_is_dropped_and_marked_malformed() -> None:
+    """R2-A28 / R2-D09 决策 B：超长 JSON-like data 帧丢弃并标记 malformed，不污染后续帧。"""
+    oversized = b'data: {"choices":[{"delta":{"content":"' + b"x" * (MAX_SSE_LINE_BYTES + 2048)
+    following = (
+        b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+    )
+    result = await consume_sse(
+        _FakeResponse([oversized + b"\n", following]), time.perf_counter()
+    )
+    assert result.line_truncated is True
+    assert result.malformed_frames >= 1
+    assert result.content == "ok"
+    assert '{"choices"' not in result.content
 
 
 async def test_many_unique_keys_are_bounded() -> None:

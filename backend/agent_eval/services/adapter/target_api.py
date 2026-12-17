@@ -1167,6 +1167,12 @@ class TargetApiAdapter:
                                 retryable=True,
                             ) from None
                         latency = round((time.perf_counter() - started) * 1000, 2)
+                        if sse_result.malformed_frames > 0:
+                            raise TargetApiError(
+                                "SSE 响应解析失败：检测到 "
+                                f"{sse_result.malformed_frames} 个畸形或截断的 JSON 数据帧",
+                                retryable=True,
+                            )
                         if not sse_result.frames and not sse_result.content:
                             raise TargetApiError(
                                 f"SSE 响应为空：status={response.status_code}，未解析到任何数据帧",

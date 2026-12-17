@@ -26,6 +26,10 @@ TRACE_CORRUPT_REASON = (
 RUNTIME_SECRETS_DISCARDED_REASON = (
     "该执行的阶段 A 运行期动态密钥已随阶段 B 收敛删除，重拉写入的 Trace 将失去动态凭据脱敏，已拒绝"
 )
+RUNTIME_SECRETS_PRESENT_REASON = (
+    "该执行仍保留阶段 A 运行期动态密钥旁路文件（尚未安全收敛丢弃），"
+    "重拉写入可能导致动态凭据脱敏不一致，已拒绝"
+)
 
 
 async def telemetry_refresh_block_reason(
@@ -58,12 +62,18 @@ async def telemetry_refresh_block_reason(
     if isinstance(telemetry, dict) and telemetry.get(RUNTIME_SECRETS_DISCARDED_KEY):
         # D5-02：动态密钥旁路文件已删除，重拉写盘无法再对运行期凭据脱敏。
         return RUNTIME_SECRETS_DISCARDED_REASON
+    # R2-A30：写盘失败保留 secrets 时即使 flag 未落盘也必须拒绝重拉（fail-closed）。
+    if await trace_store.execution_secrets_exist(
+        project_id=int(project_id), ref=str(trace_ref), domain_code=domain_code, stage=stage
+    ):
+        return RUNTIME_SECRETS_PRESENT_REASON
     return None
 
 
 __all__ = [
     "RUNTIME_SECRETS_DISCARDED_KEY",
     "RUNTIME_SECRETS_DISCARDED_REASON",
+    "RUNTIME_SECRETS_PRESENT_REASON",
     "TRACE_CORRUPT_REASON",
     "TRACE_MISSING_REASON",
     "telemetry_refresh_block_reason",

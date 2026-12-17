@@ -159,6 +159,12 @@ class FactAtom(BaseModel):
         default_factory=list,
         description="业务名称别名，支持中英文 key（如 total_amount / 账单合计）",
     )
+    # R2-A21：集合值别名与名称别名分离；None 表示兼容历史行为（沿用 aliases 作为值候选），
+    # 显式列表时集合匹配只使用该列表，避免父事实名称别名被误当作集合值。
+    value_aliases: list[str] | None = Field(
+        default=None,
+        description="集合事实的候选值别名（与事实名称别名 aliases 分离）",
+    )
     require_name: bool = Field(
         default=False, description="为 true 时，答案必须出现名称且与数值同句绑定"
     )

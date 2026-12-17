@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
@@ -37,6 +38,7 @@ from agent_eval.core.permissions import PermissionCode
 from agent_eval.core.search import keyword_condition
 from agent_eval.core.secret_masker import (
     is_placeholder,
+    is_sensitive_key,
     merge_placeholders,
 )
 from agent_eval.core.security import get_current_operator, get_current_user
@@ -177,6 +179,71 @@ def _contains_placeholder(node: Any, *, depth: int = 0) -> bool:
     if isinstance(node, list):
         return any(_contains_placeholder(item, depth=depth + 1) for item in node)
     return False
+
+
+_PATH_TEMPLATE_REF_RE = re.compile(r"\{\{.*?\}\}", re.DOTALL)
+
+
+def _has_path_credentials(raw: Any) -> bool:
+    """R2-A23：路径字段查询串/片段是否携带凭据、占位符或模板引用。
+
+    扫描 ``api_path`` / ``health_path`` / ``pre_hook.path`` / ``pre_hooks[].path``
+    随请求实际发出的 query / fragment：敏感参数名（``api_key`` / ``access_token``
+    等）、``***`` 掩码占位符、``{{...}}`` 模板引用均视为凭据风险。
+    """
+    if not isinstance(raw, str):
+        return False
+    value = raw.strip()
+    if not value:
+        return False
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return is_placeholder(value) or "***" in value or bool(_PATH_TEMPLATE_REF_RE.search(value))
+    for section in (parsed.query, parsed.fragment):
+        if not section:
+            continue
+        if is_placeholder(section) or "***" in section:
+            return True
+        if _PATH_TEMPLATE_REF_RE.search(section):
+            return True
+        for pair in re.split(r"[&;]", section):
+            if not pair:
+                continue
+            key, _, val = pair.partition("=")
+            key_decoded = unquote_plus(key).strip()
+            val_decoded = unquote_plus(val).strip()
+            if key_decoded and (
+                is_sensitive_key(key_decoded)
+                or is_placeholder(key_decoded)
+                or "***" in key_decoded
+                or _PATH_TEMPLATE_REF_RE.search(key_decoded)
+            ):
+                return True
+            if val_decoded and (
+                is_placeholder(val_decoded)
+                or "***" in val_decoded
+                or _PATH_TEMPLATE_REF_RE.search(val_decoded)
+            ):
+                return True
+    return False
+
+
+def _has_path_field_credentials(
+    api_path: Any,
+    health_path: Any,
+    pre_hook: Any,
+    pre_hooks: Any,
+) -> bool:
+    """检查环境全部路径字段的 query/fragment 是否携带凭据（R2-A23 源站变更守卫）。"""
+    candidates: list[Any] = [api_path, health_path]
+    if isinstance(pre_hook, dict):
+        candidates.append(pre_hook.get("path"))
+    if isinstance(pre_hooks, list):
+        for step in pre_hooks:
+            if isinstance(step, dict):
+                candidates.append(step.get("path"))
+    return any(_has_path_credentials(item) for item in candidates)
 
 
 def _has_pre_hook_credentials(node: Any) -> bool:
@@ -452,19 +519,24 @@ def _effective_target_origins(
 async def _assert_telemetry_provider_bindable(
     db: AsyncSession, provider_id: int | None
 ) -> None:
-    """P2-2：绑定底座前在当前 RLS 会话校验可见且处于可绑定状态（存在/启用/未弃用）。"""
+    """P2-2 / R2-A48：绑定底座前在当前 RLS 会话校验可见且处于可绑定状态。
+
+    使用实体查询（``db.scalar(select(TelemetryProvider))``）而非多列 ``select``，
+    避免 ``db.scalar`` 返回首列导致解包 ``TypeError`` → 500。
+    """
     if provider_id is None:
         return
     provider = await db.scalar(
-        select(
-            TelemetryProvider.id,
-            TelemetryProvider.is_active,
-            TelemetryProvider.deprecated_at,
-        ).where(TelemetryProvider.id == int(provider_id))
+        select(TelemetryProvider).where(TelemetryProvider.id == int(provider_id))
     )
     if provider is None:
         raise ValidationError(f"遥测底座 {provider_id} 不存在或当前项目不可见")
-    _id, is_active, deprecated_at = provider
+    if isinstance(provider, tuple):
+        # 兼容历史测试桩返回 (id, is_active, deprecated_at) 元组
+        _id, is_active, deprecated_at = provider
+    else:
+        is_active = getattr(provider, "is_active", False)
+        deprecated_at = getattr(provider, "deprecated_at", None)
     if not bool(is_active):
         raise ValidationError(f"遥测底座 {provider_id} 已停用，不能绑定到环境")
     if deprecated_at is not None:
@@ -619,12 +691,22 @@ async def update_environment(
                 if "body_template" in data
                 else env.body_template
             )
+            effective_api_path = data.get("api_path", env.api_path)
+            effective_health_path = data.get("health_path", env.health_path)
+            effective_pre_hook = data.get("pre_hook", env.pre_hook)
+            effective_pre_hooks = data.get("pre_hooks", env.pre_hooks)
             reuses_template_secrets = (
                 _has_masked_or_sensitive(merged_headers)
                 or _has_pre_hook_credentials(reused_hook)
                 or _has_pre_hook_credentials(reused_pre_hooks)
                 or _has_masked_or_sensitive(reused_cookies_template, cookie_map=True)
                 or _has_masked_or_sensitive(merged_body_template)
+                or _has_path_field_credentials(
+                    effective_api_path,
+                    effective_health_path,
+                    effective_pre_hook,
+                    effective_pre_hooks,
+                )
             )
             if reuses_basic or reuses_mtls or has_secret_vars or reuses_template_secrets:
                 raise ForbiddenError(

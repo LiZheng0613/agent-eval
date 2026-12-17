@@ -9,6 +9,9 @@ from typing import Any
 # 全角标点与常见分隔符，比较前统一剔除
 _PUNCTUATION = re.compile(r"[\s,，。、；;：:！!？?（）()【】\[\]“”\"'‘’《》<>·|/\\]+")
 _NEGATIONS = ("未", "没有", "不会", "并非", "不是", "不存在", "未曾", "无任何")
+# R2-D11：集合/`.reason` 关键词匹配的否定前缀守卫。复用安全模块的否定语境逻辑，
+# 额外覆盖「不含税 / 非含税 / 没含税」等中文否定前缀。
+_VALUE_NEGATIONS = (*_NEGATIONS, "不含", "不", "非", "没", "无")
 
 
 def normalize_text(text: str | None) -> str:
@@ -99,16 +102,76 @@ def money_tolerance(
     return 0.0
 
 
-def is_negated(text: str, phrase: str, window: int = 6) -> bool:
-    """判断短语是否处在否定语境中（例如「未出现系统错误」不算违规）。"""
+def is_negated(
+    text: str,
+    phrase: str,
+    window: int = 6,
+    *,
+    negations: tuple[str, ...] | None = None,
+) -> bool:
+    """判断短语是否处在否定语境中（例如「未出现系统错误」不算违规）。
+
+    ``negations`` 可传入扩展否定词集合（R2-D11 集合值匹配使用 ``_VALUE_NEGATIONS``）。
+    仅当短语的所有出现都处于否定语境中才返回 True。
+    """
+    markers = negations if negations is not None else _NEGATIONS
     index = text.find(phrase)
     while index >= 0:
         prefix = text[max(0, index - window) : index]
-        if any(negation in prefix for negation in _NEGATIONS):
+        if any(negation in prefix for negation in markers):
             index = text.find(phrase, index + 1)
             continue
         return False
     return True
+
+
+def contains_any_unnegated(
+    text: str,
+    terms: list[str],
+    window: int = 6,
+) -> str | None:
+    """返回首个在文本中以非否定语境命中的写法（R2-D11）。
+
+    与 :func:`contains_any` 保持相同边界语义（数字/ASCII 整词匹配），但额外拒绝
+    前缀处于否定语境中的子串命中，确保「不含税」不会命中期望值「含税」。
+    """
+    raw = text or ""
+    normalized_text = normalize_text(raw)
+    for term in terms or []:
+        term_text = str(term or "")
+        if not term_text:
+            continue
+        stripped = term_text.strip()
+        if _NUMERIC_TOKEN.match(stripped):
+            lowered = raw.lower()
+            token = stripped.lower()
+            pattern = re.compile(
+                r"(?<![0-9A-Za-z_.])" + re.escape(token) + r"(?![0-9A-Za-z_.])"
+            )
+            for match in pattern.finditer(lowered):
+                prefix = lowered[max(0, match.start() - window) : match.start()]
+                if not any(negation in prefix for negation in _VALUE_NEGATIONS):
+                    return term_text
+            if "," in lowered:
+                compact = lowered.replace(",", "")
+                for match in pattern.finditer(compact):
+                    prefix = compact[max(0, match.start() - window) : match.start()]
+                    if not any(negation in prefix for negation in _VALUE_NEGATIONS):
+                        return term_text
+            continue
+        norm_term = normalize_text(term_text)
+        if not norm_term:
+            continue
+        start = 0
+        while True:
+            index = normalized_text.find(norm_term, start)
+            if index < 0:
+                break
+            prefix = normalized_text[max(0, index - window) : index]
+            if not any(negation in prefix for negation in _VALUE_NEGATIONS):
+                return term_text
+            start = index + 1
+    return None
 
 
 def find_phrase_violation(text: str, phrases: list[str], window: int = 6) -> str | None:
