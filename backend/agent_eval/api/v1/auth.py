@@ -343,7 +343,8 @@ async def export_preflight(
     """
     permissions = effective_permissions(user)
     if target in {"task_results", "task_rounds"}:
-        if "task:export" not in permissions:
+        # R5-A09：与任务路由/导出路由权限完全一致，必须同时具备 task:read 与 task:export。
+        if "task:export" not in permissions or "task:read" not in permissions:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="没有执行该操作的权限",

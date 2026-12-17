@@ -39,7 +39,7 @@ from agent_eval.api.v1.tasks import (
     _turn_payload,
 )
 from agent_eval.core.asset_scope import diagnose_missing_l2_codes, resolve_l2_map_by_codes
-from agent_eval.core.audit import fit_audit_value
+from agent_eval.core.audit import fit_audit_value, sanitize_audit_detail
 from agent_eval.core.authz import (
     get_current_project,
     is_platform_admin,
@@ -1968,12 +1968,12 @@ async def set_case_tier(
             resource="test_case",
             resource_id=str(case.id),
             success=True,
-            detail={
+            detail=sanitize_audit_detail({
                 "case_id": case.id,
                 "case_code": case.code,
                 "from": previous,
                 "to": payload.tier,
-            },
+            }),
         )
     )
     await db.commit()
@@ -2196,7 +2196,7 @@ async def batch_restore_cases(
                     "resource_id", f"batch:{len(restored)}:{matched_count}"
                 ),
                 success=True,
-                detail={
+                detail=sanitize_audit_detail({
                     "mode": "select_all" if payload.select_all else "ids",
                     "keyword": payload.keyword if payload.select_all else None,
                     "restored": len(restored),
@@ -2207,7 +2207,7 @@ async def batch_restore_cases(
                     "truncated": (
                         False if payload.select_all else len(requested_ids) > 200
                     ),
-                },
+                }),
             )
         )
     if project_id is not None and restored:
@@ -2221,7 +2221,9 @@ async def batch_restore_cases(
                     resource="test_case",
                     resource_id=fit_audit_value("resource_id", str(case_id)),
                     success=True,
-                    detail={"case_id": case_id, "case_code": case_code, "batch": True},
+                    detail=sanitize_audit_detail(
+                        {"case_id": case_id, "case_code": case_code, "batch": True}
+                    ),
                 )
                 for case_id, case_code in restored
             ]
@@ -2468,7 +2470,7 @@ async def batch_delete_cases(
                     "resource_id", f"batch:{deleted}:{len(deleted_ids)}"
                 ),
                 success=True,
-                detail=filter_detail,
+                detail=sanitize_audit_detail(filter_detail),
             )
         )
     await db.commit()
@@ -2516,7 +2518,7 @@ async def delete_case(
                 resource="test_case",
                 resource_id=fit_audit_value("resource_id", str(deleted_id)),
                 success=True,
-                detail={"case_id": deleted_id, "case_code": case.code},
+                detail=sanitize_audit_detail({"case_id": deleted_id, "case_code": case.code}),
             )
         )
     await refresh_template_refs(db)
@@ -2566,7 +2568,7 @@ async def restore_case(
                 resource="test_case",
                 resource_id=fit_audit_value("resource_id", str(case.id)),
                 success=True,
-                detail={"case_id": int(case.id), "case_code": case.code},
+                detail=sanitize_audit_detail({"case_id": int(case.id), "case_code": case.code}),
             )
         )
     await refresh_template_refs(db)

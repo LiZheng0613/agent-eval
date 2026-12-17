@@ -10,6 +10,7 @@ from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_eval.core.audit import sanitize_audit_detail
 from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from agent_eval.db.base import now
 from agent_eval.db.session import temporary_bypass_rls
@@ -136,7 +137,7 @@ def _audit(
             resource="case_saved_view",
             resource_id=str(resource_id) if resource_id is not None else None,
             success=True,
-            detail=detail,
+            detail=sanitize_audit_detail(detail),
         )
     )
 

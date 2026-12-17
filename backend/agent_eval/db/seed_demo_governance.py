@@ -15,6 +15,7 @@ from typing import Any
 from sqlalchemy import delete, func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_eval.core.audit import sanitize_audit_detail
 from agent_eval.core.config import settings
 from agent_eval.core.crypto import encrypt_value
 from agent_eval.core.permissions import BUILTIN_ROLE_CODES
@@ -1294,7 +1295,7 @@ async def seed_audit_logs(
                 user_agent="agent-eval-demo",
                 status_code=200,
                 success=True,
-                detail={"summary": detail} if detail else None,
+                detail=sanitize_audit_detail({"summary": detail} if detail else None),
                 created_at=created,
             )
         )

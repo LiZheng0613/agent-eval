@@ -44,7 +44,7 @@ class PreHookConfig(BaseModel):
 
     enabled: bool = False
     method: str = "POST"
-    path: str = "/api/auth/token"
+    path: str = Field(default="/api/auth/token", max_length=512)
     headers: dict[str, str] = Field(default_factory=dict)
     body: dict | None = None
     # 多字段提取：变量名 -> JSONPath。配置后优先于下面的 token_jsonpath / token_var
@@ -96,7 +96,7 @@ class PreHookStep(BaseModel):
     # AUDIT-017：仅当本步 base_url 与环境 base_url 同源时才自动注入环境级 Basic Auth；
     # 跨源第三方步骤需要显式声明 use_env_basic=true 才会携带环境 Basic 凭据。
     use_env_basic: bool = False
-    path: str = "/"
+    path: str = Field(default="/", max_length=512)
     headers: dict[str, str] = Field(default_factory=dict)
     cookies: dict[str, str] = Field(default_factory=dict)
     # 跨域 Cookie 桥接开关：允许把该步 Set-Cookie 注入本执行跨主机 Cookie 池
@@ -226,9 +226,9 @@ class EnvironmentBase(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     description: str | None = None
     base_url: str = Field(min_length=1, max_length=512)
-    health_path: str = "/health"
+    health_path: str = Field(default="/health", max_length=256)
     api_method: str = "POST"
-    api_path: str = "/api/chat"
+    api_path: str = Field(default="/api/chat", max_length=256)
     headers_template: dict[str, str] | None = None
     body_template: dict | str | None = Field(default_factory=lambda: dict(DEFAULT_BODY_TEMPLATE))
     is_stream: bool = False
@@ -310,9 +310,9 @@ class EnvironmentUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = None
     base_url: str | None = None
-    health_path: str | None = None
+    health_path: str | None = Field(default=None, max_length=256)
     api_method: str | None = None
-    api_path: str | None = None
+    api_path: str | None = Field(default=None, max_length=256)
     headers_template: dict[str, str] | None = None
     body_template: dict | str | None = None
     is_stream: bool | None = None

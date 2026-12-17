@@ -24,7 +24,7 @@ from agent_eval.core.asset_scope import (
     scope_unique_conditions,
     scope_write_context,
 )
-from agent_eval.core.audit import write_audit
+from agent_eval.core.audit import sanitize_audit_detail, write_audit
 from agent_eval.core.authz import get_current_project, require_module_access, require_permission
 from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser, current_project_var
@@ -587,13 +587,13 @@ async def fork_template(
             method="POST",
             path=f"/api/v1/prompts/{template_id}/fork",
             success=True,
-            detail={
+            detail=sanitize_audit_detail({
                 "source_template_id": source.id,
                 "source_code": source.code,
                 "source_version": source_ver.version,
                 "target_code": target_code,
                 "target_scope": "STAGE",
-            },
+            }),
         )
     )
     await db.commit()

@@ -774,6 +774,34 @@ async def _delivery_project_id(delivery_id: int) -> int | None:
         return int(value) if value is not None else None
 
 
+def _scope_notification_frame(
+    event: Any, allowed_project_ids: frozenset[int] | None
+) -> Any:
+    """R5-A07：受限连接下发 ``notification.read_all`` 前裁剪 ``data.project_ids`` 交集。"""
+    if allowed_project_ids is None or not isinstance(event, dict):
+        return event
+    if str(event.get("type") or "") != "notification.read_all":
+        return event
+    data = event.get("data")
+    if not isinstance(data, dict) or "project_ids" not in data:
+        return event
+    raw_ids = data.get("project_ids")
+    if not isinstance(raw_ids, (list, tuple, set, frozenset)):
+        return event
+    scoped: set[int] = set()
+    for item in raw_ids:
+        try:
+            project_id = int(item)
+        except (TypeError, ValueError):
+            continue
+        if project_id in allowed_project_ids:
+            scoped.add(project_id)
+    return {
+        **event,
+        "data": {**data, "project_ids": sorted(scoped)},
+    }
+
+
 def _notification_frame_allowed(
     event: Any, allowed_project_ids: frozenset[int] | None
 ) -> bool:
@@ -990,6 +1018,8 @@ async def notification_socket(
                             frame_data = dict(event.get("data") or {})
                             frame_data["unread_count"] = scoped_unread
                             event = {**event, "data": frame_data}
+                        # R5-A07：白名单外 project_ids 元数据不得随 read_all 原样下发。
+                        event = _scope_notification_frame(event, scope_ids)
                         await websocket.send_json(event)
                     get_event = asyncio.create_task(queue.get())
 

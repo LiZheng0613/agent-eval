@@ -252,6 +252,32 @@ async def test_r4_a08_mcp_export_preflight_and_authorized_download() -> None:
                 assert payload["error"]["status_code"] == 403
                 assert ticket_calls["n"] == 0
 
+            # 2b) R5-A09：仅持 task:export（缺 task:read）仍 403 且不签票，与真实路由权限一致
+            await _set_scopes(["task:export"])
+            with _PatContext(
+                raw_pat=raw_pat,
+                project_id=dev_id,
+                user_id=user_id,
+                token_id=token_id,
+                scopes=frozenset({"task:export"}),
+            ):
+                for factory in (
+                    lambda: executions_tool.task_export_info(
+                        client, task_id=int(task_id), format="xlsx"
+                    ),
+                    lambda: executions_tool.export_results(
+                        client,
+                        target="task_results",
+                        target_id=int(task_id),
+                        format="xlsx",
+                    ),
+                ):
+                    payload = await _tool_payload(factory)
+                    assert payload.get("ok") is False, payload
+                    assert payload["error"]["status_code"] == 403, payload
+                    assert "web_url" not in payload
+                assert ticket_calls["n"] == 0
+
             # 3) 有 task:export：不存在任务 / 跨项目任务 -> 404；不签票
             await _set_scopes(["task:read", "task:export"])
             with _PatContext(

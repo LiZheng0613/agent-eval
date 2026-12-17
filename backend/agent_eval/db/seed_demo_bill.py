@@ -29,6 +29,7 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_eval.core.audit import sanitize_audit_detail
 from agent_eval.core.config import settings
 from agent_eval.core.crypto import encrypt_value
 from agent_eval.core.logging import get_logger
@@ -3166,7 +3167,7 @@ async def _seed_audit_logs(
                 user_agent="demo-seed",
                 status_code=200,
                 success=True,
-                detail=spec["detail"],
+                detail=sanitize_audit_detail(spec["detail"]),
                 created_at=base_time + timedelta(minutes=index * 7),
             )
         )

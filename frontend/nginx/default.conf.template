@@ -9,8 +9,9 @@ map $http_x_forwarded_proto $forwarded_proto {
     ''      $scheme;
 }
 
-# P2-11 / R4-A13：WebSocket 握手 URL 与携带短时下载票据的导出路径访问日志一律不记录查询串
-map $request_uri $loggable_uri {
+# P2-11 / R4-A13 / R5-A06：按 Nginx 已解码规范化的 $uri 匹配，覆盖 %65xport / %77s
+# 等编码路径；WebSocket 握手 URL 与携带短时下载票据的导出路径访问日志一律不记录查询串。
+map $uri $loggable_uri {
     ~^/api/v1/ws/                        $uri;
     ~^/api/v1/.*/export(?:[/?]|$)        $uri;
     default                              $request_uri;

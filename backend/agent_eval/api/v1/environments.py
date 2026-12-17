@@ -182,6 +182,9 @@ def _contains_placeholder(node: Any, *, depth: int = 0) -> bool:
 
 
 _PATH_TEMPLATE_REF_RE = re.compile(r"\{\{.*?\}\}", re.DOTALL)
+#: R5-A04：路径字段总长度上限（api_path/health_path 模型列为 256、pre_hook 为 512），
+#: 守卫侧超上限直接判敏感/拒绝，避免超长前缀绕过或截断丢尾。
+_MAX_PATH_LENGTH = 1024
 
 
 def _path_param_has_credential(pair: str) -> bool:
@@ -206,9 +209,10 @@ def _path_param_has_credential(pair: str) -> bool:
 
 
 def _bounded_url_decode(value: str, *, max_rounds: int = 2, max_length: int = 8192) -> str:
-    """有界 URL 解码（R4-A07）：展开 ``%3B`` / ``%26`` 等编码分隔符与编码键名。
+    """有界 URL 解码（R4-A07 / R5-A04）：展开 ``%3B`` / ``%26`` 等编码分隔符与编码键名。
 
-    限制解码轮次与输出长度，防止恶意嵌套编码造成解码膨胀。
+    R5-A04：不再截断超长解码结果（截断会丢弃尾部 ``%3Bkey=SECRET``）；输入长度由
+    调用方上限守卫约束，这里仅限制解码轮次保持有界。
     """
     from urllib.parse import unquote
 
@@ -217,10 +221,8 @@ def _bounded_url_decode(value: str, *, max_rounds: int = 2, max_length: int = 81
         decoded = unquote(text)
         if decoded == text:
             break
-        if len(decoded) > max_length:
-            text = decoded[:max_length]
-            continue
         text = decoded
+    # R5-A04：超长解码结果不截断，原样返回由 _has_path_credentials 拒绝。
     return text
 
 
@@ -238,6 +240,9 @@ def _has_path_credentials(raw: Any) -> bool:
     value = raw.strip()
     if not value:
         return False
+    # R5-A04：路径字段超上限直接判敏感/拒绝，避免长前缀 + 编码分隔符绕过。
+    if len(value) > _MAX_PATH_LENGTH:
+        return True
     if (
         is_placeholder(value)
         or "***" in value

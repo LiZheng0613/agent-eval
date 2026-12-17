@@ -221,7 +221,8 @@ def test_d6_05_unmask_required_semantics() -> None:
 
     assert unmask_required(False, "get") is True
     assert unmask_required(False, "delete") is False
-    assert unmask_required(False, "publish_to_domain") is False
+    # R5-A03：publish_to_domain 可回显环境明文密钥，不得豁免 unmask 确认
+    assert unmask_required(False, "publish_to_domain") is True
     assert unmask_required(True, "get") is False
 
 

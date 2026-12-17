@@ -11,7 +11,10 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.context import CurrentUser, ProjectInfo
-from agent_eval.core.secret_masker import is_sensitive_key, is_template_reference
+from agent_eval.core.secret_masker import (
+    is_sensitive_object_key,
+    is_template_reference,
+)
 
 #: 严禁写入快照 / 哈希 / 通知 / 审计的明文字段名片段
 _SECRET_KEY_MARKERS: tuple[str, ...] = (
@@ -102,14 +105,52 @@ def _diff_path_is_sensitive(path: str) -> bool:
     for token in re.split(r"[.\-\[\]\s]+", text):
         if not token or token.isdigit():
             continue
-        if is_secret_key(token) or is_sensitive_key(token):
+        if is_secret_key(token) or is_sensitive_object_key(token):
             return True
     return False
+
+
+def _mask_variable_container(item: Any) -> Any:
+    """整字典 / 列表保留键名并将值统一掩码（R4-A12 / R5-A01）。"""
+    if isinstance(item, dict):
+        return {str(k): "***" for k in item}
+    if isinstance(item, list):
+        return [
+            {str(k): "***" for k in row} if isinstance(row, dict) else "***"
+            for row in item
+        ]
+    return "***" if item not in (None, "") else item
 
 
 def redact_payload(value: Any) -> Any:
     """递归剥离明文密钥；保留 ``*_encrypted`` 密文由调用方决定是否展示。"""
     if isinstance(value, dict):
+        # R5-A01：semantic_diff 的 {field, before, after} 包装结构中，敏感字段
+        # （request_variables / variables 或敏感属性名）的 before/after 必须整块掩码，
+        # 保留键名，避免手机号 / 中文敏感键明文落审计 detail 与审批 detail_json。
+        field_name = value.get("field")
+        if (
+            isinstance(field_name, str)
+            and ("before" in value or "after" in value)
+            and _diff_path_is_sensitive(field_name)
+        ):
+            cleaned_wrapper: dict[str, Any] = {}
+            root_sensitive = str(field_name).split(".", 1)[0].strip().lower() in {
+                "request_variables",
+                "variables",
+            }
+            for key, item in value.items():
+                key_text = str(key)
+                if key_text in {"before", "after"}:
+                    if root_sensitive:
+                        cleaned_wrapper[key_text] = _mask_variable_container(item)
+                    else:
+                        cleaned_wrapper[key_text] = (
+                            "***" if item not in (None, "") else item
+                        )
+                else:
+                    cleaned_wrapper[key_text] = redact_payload(item)
+            return cleaned_wrapper
         # R4-A12：diff_snapshots 条目（path/old/new）中敏感路径的明文值同样脱敏，
         # 不能因为键名是 old/new 就绕过 request_variables 等敏感字段保护。
         if (
@@ -130,17 +171,7 @@ def redact_payload(value: Any) -> Any:
             key_text = str(key)
             if key_text.lower() in {"request_variables", "variables"}:
                 # ARCH-009 P2-04：用例请求变量可能含手机号 / Token，仅保留键名。
-                if isinstance(item, dict):
-                    cleaned[key_text] = {str(k): "***" for k in item}
-                elif isinstance(item, list):
-                    cleaned[key_text] = [
-                        {str(k): "***" for k in row}
-                        if isinstance(row, dict)
-                        else "***"
-                        for row in item
-                    ]
-                else:
-                    cleaned[key_text] = "***" if item not in (None, "") else item
+                cleaned[key_text] = _mask_variable_container(item)
                 continue
             if key_text.lower() in _COOKIE_TEMPLATE_KEYS and isinstance(item, dict):
                 # AUDIT-039：cookies_template 本身不是密钥（含 ``{{var}}`` 模板引用），
@@ -154,6 +185,9 @@ def redact_payload(value: Any) -> Any:
                 continue
             if is_secret_key(key_text) and not key_text.lower().endswith("_encrypted"):
                 if isinstance(item, bool):
+                    cleaned[key] = item
+                elif isinstance(item, (int, float)):
+                    # 计数 / 指标类数值（如 revoked_tokens）不是明文凭据，保留供审计排障。
                     cleaned[key] = item
                 elif item is not None and item != "":
                     cleaned[key] = "***"

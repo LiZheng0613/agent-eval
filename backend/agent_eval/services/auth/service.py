@@ -17,7 +17,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_eval.core.audit import fit_audit_value
+from agent_eval.core.audit import fit_audit_value, sanitize_audit_detail
 from agent_eval.core.authz import is_platform_admin
 from agent_eval.core.cache import read_cache
 from agent_eval.core.config import settings
@@ -163,7 +163,7 @@ def add_audit(
             user_agent=fit_audit_value("user_agent", user_agent),
             status_code=status_code,
             success=success,
-            detail=resolved_detail,
+            detail=sanitize_audit_detail(resolved_detail),
             created_at=_now(),
         )
     )

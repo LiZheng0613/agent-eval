@@ -16,7 +16,7 @@ from agent_eval.core.secret_masker import (
     MASK,
     NON_SENSITIVE_KEY_EXACT,
     is_placeholder,
-    is_sensitive_key,
+    is_sensitive_object_key,
     is_template_reference,
 )
 from agent_eval.db.session import current_project_id, open_bypass_session
@@ -103,11 +103,12 @@ _AUDIT_NON_SENSITIVE_NORMALIZED: frozenset[str] = frozenset(
 
 
 def sanitize_audit_detail(detail: dict[str, Any] | None) -> dict[str, Any] | None:
-    """统一审计 detail 脱敏（R4-A12）。
+    """统一审计 detail 脱敏（R4-A12 / R5-A08）。
 
     复用审批 ``redact_payload``（覆盖 ``request_variables`` / ``variables`` /
-    敏感键与 diff_snapshots 敏感路径），并叠加 secret_masker 的敏感键口径
-    （``ticket`` / ``key`` / ``sig`` 等）。保留非敏感字段供排障与 token_id 溯源。
+    ``semantic_diff`` / 敏感键与 diff_snapshots 敏感路径），并叠加 secret_masker
+    的对象属性敏感键口径（不含 URL 泛化短键 ``key`` / ``sig``，保留
+    ``gate_report.gates[].key`` 与口径 ``detail["key"]``）。保留非敏感字段供排障与 token_id 溯源。
     """
     if detail is None:
         return None
@@ -122,10 +123,11 @@ def sanitize_audit_detail(detail: dict[str, Any] | None) -> dict[str, Any] | Non
                 if (
                     normalized not in _AUDIT_NON_SENSITIVE_NORMALIZED
                     and not isinstance(value, bool)
+                    and isinstance(value, (str, dict, list))
                     and value not in (None, "")
                     and not is_placeholder(value)
                     and not is_template_reference(value)
-                    and (is_secret_key(key_text) or is_sensitive_key(key_text))
+                    and (is_secret_key(key_text) or is_sensitive_object_key(key_text))
                 ):
                     cleaned[key_text] = MASK
                 else:

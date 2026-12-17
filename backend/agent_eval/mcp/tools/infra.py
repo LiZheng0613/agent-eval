@@ -107,25 +107,62 @@ async def manage_environment(
     page_size: int = 20,
     confirm_token: str | None = None,
 ) -> McpToolResult:
+    unmask_confirmed = False
     if unmask_required(mask_secrets, action):
-        # MCP-08：关闭脱敏必须两阶段确认（门禁放在实现函数内，任何调用路径都无法绕过）
-        # R3-A15：完整动作参数纳入确认指纹，杜绝 stage1 后篡改 payload 复用票据。
-        pending = await unmask_confirmation(
-            tool_name="manage_environment",
-            confirm_token=confirm_token,
-            target={"action": action, "env_id": env_id},
-            subject="被测环境",
-            extra_params={
-                "env_id": env_id,
-                "payload": payload,
-                "keyword": keyword,
-                "is_active": is_active,
-                "page": page,
-                "page_size": page_size,
-            },
-        )
-        if pending is not None:
-            return pending
+        if action == "publish_to_domain":
+            # R5-A03：发布动作本身已有两阶段确认；mask_secrets=False 时合并为一次
+            # 带 mask_secrets 绑定的发布+明文回显确认，避免与 unmask 票据叠加消费。
+            require(env_id, "publish_to_domain 需要 env_id")
+            eid = int(env_id)
+
+            async def _publish_unmask_preview() -> Any:
+                usage = await client.request_json("GET", f"/environments/{eid}/usage")
+                return {
+                    "mask_secrets": False,
+                    "target": {"action": action, "env_id": eid},
+                    "usage": usage,
+                    "warning": "确认后返回的密钥 / 凭据为明文，将直接进入外部模型上下文",
+                }
+
+            pending = await ensure_confirmed(
+                tool_name="manage_environment",
+                action="publish_to_domain",
+                params={"env_id": eid, "mask_secrets": False, "unmask": True},
+                confirm_token=confirm_token,
+                preview_factory=_publish_unmask_preview,
+                summary=(
+                    f"将环境 {eid} 发布为业务域共享脱敏协议模板，并关闭敏感信息掩码"
+                    "（密钥 / 凭据将以明文返回给外部模型）"
+                ),
+                web_url=web_url("/settings"),
+                hints=[
+                    "预览为该环境当前的引用影响面",
+                    "如只需发布协议模板，请保持 mask_secrets=True（默认掩码）",
+                ],
+            )
+            if pending is not None:
+                return pending
+            unmask_confirmed = True
+        else:
+            # MCP-08：关闭脱敏必须两阶段确认（门禁放在实现函数内，任何调用路径都无法绕过）
+            # R3-A15：完整动作参数纳入确认指纹，杜绝 stage1 后篡改 payload 复用票据。
+            pending = await unmask_confirmation(
+                tool_name="manage_environment",
+                confirm_token=confirm_token,
+                target={"action": action, "env_id": env_id},
+                subject="被测环境",
+                extra_params={
+                    "env_id": env_id,
+                    "payload": payload,
+                    "keyword": keyword,
+                    "is_active": is_active,
+                    "page": page,
+                    "page_size": page_size,
+                },
+            )
+            if pending is not None:
+                return pending
+            unmask_confirmed = True
     if action == "delete":
         require(env_id, "delete 需要 env_id")
         # AUDIT-031：删除环境不可撤销，必须两阶段确认
@@ -242,19 +279,21 @@ async def manage_environment(
     if action == "publish_to_domain":
         require(env_id, "publish_to_domain 需要 env_id")
         eid = int(env_id)
-        # MCP-03：发布为业务域共享模板会波及同域全部项目，必须两阶段确认
-        pending = await ensure_confirmed(
-            tool_name="manage_environment",
-            action="publish_to_domain",
-            params={"env_id": eid},
-            confirm_token=confirm_token,
-            preview_factory=lambda: client.request_json("GET", f"/environments/{eid}/usage"),
-            summary=f"将环境 {eid} 发布为业务域共享脱敏协议模板（同域全部项目可见、可克隆）",
-            web_url=web_url("/settings"),
-            hints=["预览为该环境当前的引用影响面"],
-        )
-        if pending is not None:
-            return pending
+        # MCP-03：发布为业务域共享模板会波及同域全部项目，必须两阶段确认。
+        # R5-A03：mask_secrets=False 已在上方合并确认中完成风险确认，不再二次索取冲突 token。
+        if not unmask_confirmed:
+            pending = await ensure_confirmed(
+                tool_name="manage_environment",
+                action="publish_to_domain",
+                params={"env_id": eid, "mask_secrets": bool(mask_secrets)},
+                confirm_token=confirm_token,
+                preview_factory=lambda: client.request_json("GET", f"/environments/{eid}/usage"),
+                summary=f"将环境 {eid} 发布为业务域共享脱敏协议模板（同域全部项目可见、可克隆）",
+                web_url=web_url("/settings"),
+                hints=["预览为该环境当前的引用影响面"],
+            )
+            if pending is not None:
+                return pending
         data = await client.request_json(
             "PUT",
             f"/environments/{eid}",

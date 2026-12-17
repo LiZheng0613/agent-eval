@@ -13,7 +13,7 @@ from sqlalchemy import String, and_, cast, func, literal, select, true
 from sqlalchemy import case as sql_case
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_eval.core.audit import fit_audit_value
+from agent_eval.core.audit import fit_audit_value, sanitize_audit_detail
 from agent_eval.core.authz import (
     effective_permissions,
     get_current_project,
@@ -692,14 +692,14 @@ async def batch_fields(
                 f"{case_ids[0]}+{len(case_ids)}",
             ),
             success=True,
-            detail={
+            detail=sanitize_audit_detail({
                 "case_count": len(cases),
                 "case_ids": case_ids[:200],
                 "truncated": len(case_ids) > 200,
                 "add_tags": add_tags,
                 "remove_tags": sorted(remove_tags),
                 "fields_set": fields_set,
-            },
+            }),
         )
     )
     await db.commit()

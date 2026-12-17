@@ -11,7 +11,7 @@ import copy
 import re
 from collections.abc import Iterable
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote_plus, unquote_plus, urlsplit, urlunsplit
 
 MASK = "***"
 
@@ -117,6 +117,7 @@ def _key_tokens(key: Any) -> list[str]:
 
 
 def is_sensitive_key(key: Any) -> bool:
+    """敏感键判定（含 URL query/path 简写 ``key`` / ``sig``）。"""
     normalized = _normalize_key(key)
     if not normalized:
         return False
@@ -129,6 +130,24 @@ def is_sensitive_key(key: Any) -> bool:
     return normalized in SENSITIVE_KEY_TOKENS or any(
         token in SENSITIVE_KEY_TOKENS for token in _key_tokens(key)
     )
+
+
+def is_sensitive_object_key(key: Any) -> bool:
+    """结构化对象属性脱敏口径（R5-A08）：不使用泛化 ``key`` / ``sig``。
+
+    泛化短键仅用于 URL query / path 矩阵参数扫描；结构化对象中
+    ``gate_report.gates[].key``、口径 ``detail["key"]`` 等业务标识必须保留。
+    其余明确密钥 / 凭据键（``api_key`` / ``secret_key`` / ``password`` /
+    ``token`` / ``secret`` / ``email`` / ``phone`` 等）仍正常识别。
+    """
+    normalized = _normalize_key(key)
+    if not normalized or normalized in {"key", "sig"}:
+        return False
+    if normalized.endswith("masked"):
+        return False
+    if any(marker in normalized for marker in ("phone", "mobile", "email")):
+        return True
+    return is_sensitive_key(key)
 
 
 def is_placeholder(value: Any) -> bool:
@@ -242,11 +261,43 @@ def mask_cookies_template(mapping: dict[str, Any] | None) -> dict[str, Any] | No
 _URL_CREDENTIAL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s@]*:)[^/\s@]+(@)")
 
 
+def _mask_delimited_params(section: str, *, separators: str = "&;") -> str:
+    """按 ``&`` / ``;`` 分隔扫描参数并掩码敏感键值（R5-A05）。"""
+    if not section:
+        return section
+    split_re = re.compile(rf"([{re.escape(separators)}])")
+    parts = split_re.split(section)
+    for index in range(0, len(parts), 2):
+        pair = parts[index]
+        if not pair or "=" not in pair:
+            continue
+        key, _, value = pair.partition("=")
+        decoded_key = unquote_plus(key).strip()
+        if value and is_sensitive_key(decoded_key):
+            parts[index] = f"{key}={quote_plus(MASK)}"
+    return "".join(parts)
+
+
+def _mask_path_matrix(path: str) -> str:
+    """掩码 URL path 中 ``;``（含编码 ``%3B``/``%26``）矩阵参数里的敏感键值（R5-A05）。"""
+    if not path or not re.search(r";|%3[bB]|%26", path):
+        return path
+    parts = re.split(r"(;|%3[bB]|%26)", path)
+    masked_parts: list[str] = []
+    for index, part in enumerate(parts):
+        if index % 2 == 1 or index == 0:
+            masked_parts.append(part)
+        else:
+            masked_parts.append(_mask_delimited_params(part, separators="&"))
+    return "".join(masked_parts)
+
+
 def mask_url_credentials(url: str | None) -> str:
-    """脱敏连接串与相对路径中的明文密码及敏感查询参数，避免落盘日志泄漏。
+    """脱敏连接串与相对路径中的明文密码及敏感查询/矩阵/片段参数，避免落盘日志泄漏。
 
     R4-A13：除带 scheme 的绝对 URL 外，同时支持 ``/api/v1/...?ticket=...`` /
     ``?token=...`` 等相对请求路径（``mask_url_credentials('/x?ticket=...')``）。
+    R5-A05：覆盖 path ``;`` 矩阵参数、query 与 fragment 中 ``[&;]`` 分隔的敏感键。
     """
     if not url:
         return ""
@@ -265,18 +316,15 @@ def mask_url_credentials(url: str | None) -> str:
         elif userinfo:
             netloc = f"{MASK}@{hostport}"
 
-    query = parsed.query
-    if query:
-        pairs = parse_qsl(query, keep_blank_values=True)
-        masked_pairs = [
-            (k, MASK if is_sensitive_key(k) and v != "" else v) for k, v in pairs
-        ]
-        query = urlencode(masked_pairs)
+    path = _mask_path_matrix(parsed.path)
+    query = _mask_delimited_params(parsed.query, separators="&;") if parsed.query else parsed.query
+    fragment = (
+        _mask_delimited_params(parsed.fragment, separators="&;")
+        if parsed.fragment
+        else parsed.fragment
+    )
 
-    # 无 scheme 且无 netloc 的相对路径/纯查询串同样保留路径与已脱敏 query。
-    if not parsed.scheme and not netloc and not query and not parsed.fragment:
-        return _URL_CREDENTIAL_RE.sub(r"\1" + MASK + r"\2", raw)
-    return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
+    return urlunsplit((parsed.scheme, netloc, path, query, fragment))
 
 
 __all__ = (
@@ -284,6 +332,7 @@ __all__ = (
     "SENSITIVE_KEY_MARKERS",
     "is_placeholder",
     "is_sensitive_key",
+    "is_sensitive_object_key",
     "mask_cookie_mapping",
     "mask_cookies_template",
     "mask_mapping",

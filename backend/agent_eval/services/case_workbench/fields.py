@@ -12,6 +12,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_eval.core.audit import sanitize_audit_detail
 from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationError
 from agent_eval.db.base import now
 from agent_eval.models.case_workbench import CaseFieldDefinition
@@ -152,7 +153,7 @@ def _audit(
             resource="case_field_definition",
             resource_id=str(resource_id) if resource_id is not None else None,
             success=True,
-            detail=detail,
+            detail=sanitize_audit_detail(detail),
         )
     )
 
