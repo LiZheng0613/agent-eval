@@ -270,6 +270,11 @@ async def can_manage_domain_member(
     target_is_admin, target_vec = await domain_member_vector(db, target_user_id, domain_id)
     if target_is_admin:
         return False
+    if actor.is_global_admin_token:
+        # R2-A05：超管全局令牌按 domain:members:manage scope 收敛域成员管理能力。
+        return "domain:members:manage" in await compute_domain_permissions(
+            db, actor, domain_id
+        )
     actor_vec = await actor_domain_vector(db, actor, domain_id)
     return is_strictly_lower_than(target_vec, actor_vec)
 
@@ -283,6 +288,10 @@ async def can_manage_project_member(
     target_is_admin, target_vec = await project_authority_vector(db, target_user_id, project)
     if target_is_admin:
         return False
+    if actor.is_global_admin_token:
+        # R2-A05：超管全局令牌按 project:members:manage scope 收敛团队成员管理能力。
+        perms, _ = await compute_project_permissions(db, actor, project)
+        return "project:members:manage" in perms
     _, actor_vec = await project_authority_vector(db, actor.id, project, actor=actor)
     return is_strictly_lower_than(target_vec, actor_vec)
 
@@ -293,6 +302,11 @@ async def is_domain_role_grantable(
     """操作者是否可授予该 PROJECT/DOMAIN 作用域中的 DOMAIN 角色（``<= actor``）。"""
     if is_platform_admin(actor):
         return True
+    if actor.is_global_admin_token:
+        # R2-A05：超管全局令牌的域角色授予能力按 domain:members:manage scope 收敛。
+        return "domain:members:manage" in await compute_domain_permissions(
+            db, actor, domain_id
+        )
     actor_vec = await actor_domain_vector(db, actor, domain_id)
     target_vec = await domain_role_vector(db, role)
     return is_covered_by(target_vec, actor_vec)
@@ -304,6 +318,9 @@ async def is_project_role_grantable(
     """操作者是否可授予该 PROJECT 角色（``<= actor``）。"""
     if is_platform_admin(actor):
         return True
+    if actor.is_global_admin_token:
+        # R2-A05：超管全局令牌的项目角色授予能力按 project:members:manage scope 收敛。
+        return "project:members:manage" in actor_team_perms
     target = await _role_permissions(db, int(role.id), str(role.code))
     return target.issubset(actor_team_perms)
 

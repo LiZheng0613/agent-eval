@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from sqlalchemy import select, text, update
+from starlette.requests import Request
 
 from agent_eval.api.v1.workspaces import ProjectUpdate, update_project
 from agent_eval.core.context import CurrentUser
@@ -32,6 +33,22 @@ def _admin() -> CurrentUser:
     )
 
 
+def _request() -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "PUT",
+            "path": "/api/v1/workspaces/projects/1",
+            "headers": [],
+            "scheme": "http",
+            "server": ("127.0.0.1", 8000),
+            "client": ("127.0.0.1", 12345),
+            "root_path": "",
+            "query_string": b"",
+        }
+    )
+
+
 async def test_update_project_partial_retention_patch_merges_current_values() -> None:
     """P2 修复：只 PATCH trace 时按项目当前值合并，不得用 ``or 0`` 误判成 422。"""
     if not await _db_ready():
@@ -55,6 +72,7 @@ async def test_update_project_partial_retention_patch_merges_current_values() ->
             out = await update_project(
                 project_id,
                 ProjectUpdate(trace_retention_days=new_trace),
+                _request(),
                 db,
                 _admin(),
             )
@@ -69,13 +87,18 @@ async def test_update_project_partial_retention_patch_merges_current_values() ->
                     await update_project(
                         project_id,
                         ProjectUpdate(trace_retention_days=invalid_trace),
+                        _request(),
                         db,
                         _admin(),
                     )
 
         async with SessionLocal() as db:
             out = await update_project(
-                project_id, ProjectUpdate(name=original_name), db, _admin()
+                project_id,
+                ProjectUpdate(name=original_name),
+                _request(),
+                db,
+                _admin(),
             )
             assert out["name"] == original_name
     finally:

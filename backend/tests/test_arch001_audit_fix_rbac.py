@@ -937,13 +937,15 @@ async def test_fix02_domain_role_change_bumps_token_version_and_tokens() -> None
                 assert (await db.get(SysApiToken, tok_id)).revoked_at is not None
             assert (await client.get("/auth/me", headers=member)).status_code == 401
             _, member = await _login(client, f"fix02_dmember_{sfx}")
-            # 平台管理员改域角色（降为 DOMAIN_VIEWER）→ 再次递增 token_version
+            # R2-A07：等价权限集合的域角色切换（自定义域角色已派生 PROJECT_VIEWER 且同样只读，
+            # 与 DOMAIN_VIEWER 权限快照一致）不构成降权，不递增 token_version、不踢出会话。
             viewer_dom = await _get_role_id(client, admin, "DOMAIN_VIEWER")
             bill_domain = await _domain_id(client, admin, "ask-bill")
             resp = await client.put(f"/users/{uid}/domain-roles", headers=admin, json={"assignments": [{"domain_id": bill_domain, "role_id": viewer_dom}]})
             assert resp.status_code == 200, resp.text
             async with open_bypass_session() as db:
-                assert (await db.get(SysUser, uid)).token_version == 3
+                assert (await db.get(SysUser, uid)).token_version == 2
+            assert (await client.get("/auth/me", headers=member)).status_code == 200
         finally:
             await _purge_users([uid])
             async with open_bypass_session() as db:

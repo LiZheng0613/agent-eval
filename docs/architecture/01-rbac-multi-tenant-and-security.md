@@ -29,7 +29,7 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
 | **`DomainMember`** | `domain_member` | **项目成员** | `UNIQUE(domain_id, user_id)`；绑定 `scope='DOMAIN'` 项目角色，支持一主多项目，按 `DEV`/`QA` 自动继承团队权限并治理项目共享资产 |
 | **`Project`** | `project` | **团队** | `domain_id` FK(`RESTRICT`)、`code` 唯一、`stage`（`DEV`\|`QA` 创建后不可改）、**`UNIQUE(domain_id, stage)`**（严格保障 `1 项目 = 1 DEV 团队 + 1 QA 团队`）；含 `max_concurrency` 与三类留存天数（默认 DEV 14/30/30 天，QA 180/180/180 天） |
 | **`ProjectMember`** | `project_member` | **团队成员** | `UNIQUE(project_id, user_id)`；绑定 `scope='PROJECT'` 团队角色，决定单团队内直属业务权限 |
-| **`ProjectInvite`** | `project_invite` | **团队/项目邀请码** | 仅存 SHA-256 `code_hash` 与前缀；支持团队/项目邀请码，`SELECT ... FOR UPDATE` 原子核销防超发。签发者被移出团队/项目、降级或角色被禁用时，同事务吊销其签发的未失效邀请码；核销时再次复核签发者仍活跃且仍具备授予该角色的权限 |
+| **`ProjectInvite`** | `project_invite` | **团队/项目邀请码** | 仅存 SHA-256 `code_hash` 与前缀；支持团队/项目邀请码，`SELECT ... FOR UPDATE` 原子核销防超发。签发者被移出团队/项目、降权、进入非 `ACTIVE` 状态、角色被禁用或绑定项目/域停用时，同事务吊销其签发的未失效邀请码（纯升权不吊销）；核销时再次复核签发者仍活跃且仍具备授予该角色的权限 |
 | **`ApprovalRequest`** | `approval_request` | **审批单** | 全平台唯一审批事实表（详见 [`02-unified-approval-and-asset-governance.md`](02-unified-approval-and-asset-governance.md)） |
 | **`SysApiToken`** | `sys_api_token` | **API / MCP 令牌** | 用户绑定型三类 API/MCP 令牌（`PROJECT` 团队级 / `USER` 个人多团队 / `GLOBAL` 超管全局）；鉴权仅用 SHA-256 `token_hash`，另存 `enc:v1:` 加密明文供持有人通过 reveal 接口再次查看（本人专属，查看写审计日志，历史令牌无密文需重签） |
 
@@ -100,8 +100,9 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
    - 无任何命中时 **Fail-Closed 直接返回 `403`**。
 2. **自定义角色删除 6 处引用保护**：删除前综合校验 `sys_user_role`、`domain_member`、`project_member`、`sys_role.dev_role_id/qa_role_id`、未吊销 `project_invite`、待审 `approval_request`，任一存在引用返回 `409 Conflict`。
 3. **升权零中断、降权秒失效**：
-   - 新增授权/升级角色：实时算权并触发读缓存 `bump_epoch`，不踢出当前会话；
-   - 停用账号/角色、降权或移出成员：递增 `token_version`、同事务吊销失去成员资格项目的 PAT，并令 WebSocket 在 20s 周期复验内主动断开。
+   - 新增授权/升级角色（比较变更前后域 / 派生项目权限集合，纯新增/升权）：实时算权并触发读缓存 `bump_epoch`，**不递增 `token_version`、不吊销历史邀请码、不踢出当前会话**；
+   - 停用账号/锁定（含登录失败自动锁定）、降权或移出成员：递增 `token_version`；停用/锁定同事务**永久吊销该用户全部 PAT 与其签发的全部有效邀请码**（重新启用/解锁不复活旧凭据）；降权/移除仅吊销失去成员资格项目的 PAT 与对应范围历史邀请码，并令 WebSocket 在 20s 周期复验内主动断开；
+   - 业务域/项目停用（`is_active=false`）：同事务永久吊销绑定该范围的 `PROJECT` PAT 与有效邀请码，并将该范围在途 `PENDING`/`CHANGES_REQUESTED` 审批置为 `STALE`（受控 `bypass` 避免 RLS 漏行），重新启用同样不复活旧凭据。
 
 ---
 
@@ -178,6 +179,9 @@ flowchart LR
 
 - **有效期必填**：新签发的 `PROJECT` / `USER` 令牌必须设置有效期（`expires_in_days` 或 `expires_at`，上限 365 天）；存量无有效期的令牌保持可用。
 - **改密即吊销**：管理员重置密码与用户自行修改密码都会在同一事务内吊销该账号全部未吊销令牌，并在审计 `detail` 中记录 `revoked_tokens`。
+- **停用/锁定即永久撤回**：账号进入 `DISABLED` / `LOCKED` 等非 `ACTIVE` 状态（含登录失败自动锁定）时，同事务递增 `token_version`、永久吊销全部 PAT 与其签发的有效邀请码并记审计；重新启用/解锁不复活旧 JWT 与旧 PAT。
+- **下载票据拒绝 PAT**：`POST /auth/download-ticket` 对任何个人令牌（`ae_pat_` / `ae_adm_`）明确返回 `403 PAT_DOWNLOAD_TICKET_UNSUPPORTED`，引导直接使用 `Authorization: Bearer <令牌>` 访问导出接口；仅登录态 JWT 可签发短时导出票据，杜绝票据还原完整身份放大 PAT scopes 或绕过吊销。
+- **GLOBAL 令牌的域治理收敛**：超管全局令牌 `ae_adm_` 的域级权限按 `token.scopes` 与 `DOMAIN_PERMISSION_CODES` 取交集（`domain:*` 通配符可用），`domain:asset_write` 控制域共享资产维护，`domain:members:manage` 控制域成员管理与对应 ACCESS 审批；未声明相应 scope 一律 `403`。
 - **令牌不能自举**：任何令牌都不能签发、枚举、吊销令牌或再次查看明文；身份敏感的工作空间接口对个人令牌一律拒绝。
-- **个人令牌的项目约束是纵深防御**：除项目解析入口外，统一审批服务与权限计算函数同样按令牌的项目锁 / 白名单裁剪，令牌只能查看、处置其项目范围内的审批单。
+- **个人令牌的项目约束是纵深防御**：除项目解析入口外，统一审批服务与权限计算函数同样按令牌的项目锁 / 白名单裁剪，令牌只能查看、处置其项目范围内的审批单；通知投递记录 `/notifications/deliveries` 对锁定项目 `PROJECT` 令牌同样强制项目过滤并收敛 `delivery_kind` 枚举。
 - **不回退默认项目**：未绑定项目的 `USER` / `GLOBAL` 令牌（`ae_pat_` / `ae_adm_`）在请求未携带项目头时保持未绑定（项目级接口返回 403，MCP 项目级工具返回 `400 MCP_PROJECT_REQUIRED`），不会落到 `DEFAULT_PROJECT_CODE`。

@@ -233,9 +233,16 @@ async def can_manage_domain_assets(
        等价自定义角色均满足）。
     """
     from agent_eval.core.authz import is_platform_admin
+    from agent_eval.core.project_scope import _scope_allows
 
     if user.is_pat:
-        return False
+        # R2-A05：仅超管全局令牌可按 domain:asset_write scope 维护域共享资产；
+        # PROJECT / USER 令牌始终保持禁止。
+        return bool(
+            user.is_global_admin_token
+            and user.token_scopes is not None
+            and _scope_allows(user.token_scopes, "domain:asset_write")
+        )
     if is_platform_admin(user):
         return True
     if not settings.cache_enabled:
@@ -260,9 +267,14 @@ async def _compute_can_manage_domain_assets(
     db: AsyncSession, user: CurrentUser, domain_id: int
 ) -> bool:
     from agent_eval.core.authz import is_platform_admin
+    from agent_eval.core.project_scope import _scope_allows
 
     if user.is_pat:
-        return False
+        return bool(
+            user.is_global_admin_token
+            and user.token_scopes is not None
+            and _scope_allows(user.token_scopes, "domain:asset_write")
+        )
     if is_platform_admin(user):
         return True
 

@@ -50,6 +50,8 @@ from agent_eval.services.maintenance.retention import RetentionPolicy
 from agent_eval.services.workspaces.access import resolve_workspace_access
 from agent_eval.services.workspaces.onboarding import (
     active_system_admin_user_ids_subquery,
+    cascade_domain_deactivated,
+    cascade_project_deactivated,
     complete_pending_access_approvals,
     complete_pending_join_approvals,
     create_invite,
@@ -69,6 +71,11 @@ from agent_eval.services.workspaces.onboarding import (
 router = APIRouter(prefix="/workspaces", tags=["工作空间"])
 
 PAT_PREFIX = "ae_pat_"
+
+
+def _request_meta(request: Request) -> tuple[str | None, str | None, str]:
+    ip = resolve_client_ip(request)
+    return ip, request.headers.get("user-agent"), request.url.path
 
 
 class DomainCreate(BaseModel):
@@ -336,9 +343,11 @@ async def my_workspaces(
 @router.post("/domains", status_code=201, summary="新建业务域")
 async def create_domain(
     payload: DomainCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(require_platform_permission("domain:manage")),
 ) -> dict:
+    ip, user_agent, path = _request_meta(request)
     exists = (
         await db.execute(select(AgentDomain.id).where(AgentDomain.code == payload.code))
     ).scalar_one_or_none()
@@ -376,7 +385,37 @@ async def create_domain(
             db.add(project)
             projects.append(project)
         await db.flush()
+    # R2-A09：业务域创建/停用/变更必须落审计（含操作者、IP、UA、路径与前后值）。
+    write_audit(
+        db,
+        project_id=None,
+        domain_id=domain.id,
+        user=user,
+        action="domain.create",
+        resource="domain",
+        resource_id=domain.id,
+        detail={
+            "after": {
+                "code": domain.code,
+                "name": domain.name,
+                "description": domain.description,
+                "is_active": domain.is_active,
+            },
+            "provisioned_project_ids": [int(item.id) for item in projects],
+            "actor": user.username,
+            "ip": ip,
+            "user_agent": user_agent,
+            "path": path,
+        },
+        method="POST",
+        path=path,
+        ip=ip,
+        user_agent=user_agent,
+        status_code=201,
+    )
     await db.commit()
+    await read_cache.bump_epoch("d", domain.id)
+    await read_cache.bump_epoch("overview", "global")
     return {
         "domain": _domain_out(domain),
         "projects": [_project_out(item) for item in projects],
@@ -387,16 +426,60 @@ async def create_domain(
 async def update_domain(
     domain_id: int,
     payload: DomainUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(require_platform_permission("domain:manage")),
 ) -> dict:
+    ip, user_agent, path = _request_meta(request)
     domain = await db.get(AgentDomain, domain_id)
     if domain is None:
         raise NotFoundError("业务域不存在")
-    for key, value in payload.model_dump(exclude_unset=True).items():
-        if key == "code":
-            raise ValidationError("业务域编码创建后不可修改")
+    updates = payload.model_dump(exclude_unset=True)
+    if "code" in updates:
+        raise ValidationError("业务域编码创建后不可修改")
+    before = {
+        "name": domain.name,
+        "description": domain.description,
+        "is_active": domain.is_active,
+    }
+    for key, value in updates.items():
         setattr(domain, key, value)
+    cascade_counts: dict[str, int] | None = None
+    if updates.get("is_active") is False and before["is_active"] is not False:
+        # R2-D03：域停用同事务吊销范围 PROJECT PAT / 邀请码并 STALE 在途审批。
+        cascade_counts = await cascade_domain_deactivated(
+            db, domain_id=domain.id, actor=user, reason="domain_deactivated"
+        )
+    after = {
+        "name": domain.name,
+        "description": domain.description,
+        "is_active": domain.is_active,
+    }
+    audit_detail: dict[str, object] = {
+        "before": before,
+        "after": after,
+        "actor": user.username,
+        "ip": ip,
+        "user_agent": user_agent,
+        "path": path,
+    }
+    if cascade_counts is not None:
+        audit_detail["cascade"] = cascade_counts
+    write_audit(
+        db,
+        project_id=None,
+        domain_id=domain.id,
+        user=user,
+        action="domain.update",
+        resource="domain",
+        resource_id=domain.id,
+        detail=audit_detail,
+        method="PATCH",
+        path=path,
+        ip=ip,
+        user_agent=user_agent,
+        status_code=200,
+    )
     await db.commit()
     await read_cache.bump_epoch("d", domain_id)
     await read_cache.bump_epoch("overview", "global")
@@ -418,9 +501,11 @@ async def list_projects(
 @router.post("/projects", status_code=201, summary="新建项目")
 async def create_project(
     payload: ProjectCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(require_platform_permission("domain:manage")),
 ) -> dict:
+    ip, user_agent, path = _request_meta(request)
     domain = await db.get(AgentDomain, payload.domain_id)
     if domain is None:
         raise NotFoundError("业务域不存在")
@@ -441,6 +526,39 @@ async def create_project(
         raise ConflictError("该业务域下此阶段项目已存在")
     project = Project(**payload.model_dump())
     db.add(project)
+    await db.flush()
+    # R2-A09：项目创建审计（含前后值/操作者/IP/UA/path）。
+    write_audit(
+        db,
+        project_id=project.id,
+        domain_id=project.domain_id,
+        user=user,
+        action="project.create",
+        resource="project",
+        resource_id=project.id,
+        detail={
+            "after": {
+                "code": project.code,
+                "name": project.name,
+                "stage": project.stage,
+                "description": project.description,
+                "max_concurrency": project.max_concurrency,
+                "trace_retention_days": project.trace_retention_days,
+                "execution_retention_days": project.execution_retention_days,
+                "task_retention_days": project.task_retention_days,
+                "is_active": project.is_active,
+            },
+            "actor": user.username,
+            "ip": ip,
+            "user_agent": user_agent,
+            "path": path,
+        },
+        method="POST",
+        path=path,
+        ip=ip,
+        user_agent=user_agent,
+        status_code=201,
+    )
     await db.commit()
     await read_cache.bump_epoch("d", project.domain_id)
     await read_cache.bump_epoch("overview", "global")
@@ -451,9 +569,11 @@ async def create_project(
 async def update_project(
     project_id: int,
     payload: ProjectUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
+    ip, user_agent, path = _request_meta(request)
     project = await db.get(Project, project_id)
     if project is None:
         raise NotFoundError("团队不存在")
@@ -490,8 +610,58 @@ async def update_project(
         ),
         int(defaults.task_retention_days if task_days is None else task_days),
     )
+    before = {
+        "name": project.name,
+        "description": project.description,
+        "max_concurrency": project.max_concurrency,
+        "trace_retention_days": project.trace_retention_days,
+        "execution_retention_days": project.execution_retention_days,
+        "task_retention_days": project.task_retention_days,
+        "is_active": project.is_active,
+    }
     for key, value in updates.items():
         setattr(project, key, value)
+    cascade_counts: dict[str, int] | None = None
+    if updates.get("is_active") is False and before["is_active"] is not False:
+        # R2-D03：项目停用同事务吊销锁定本项目的 PROJECT PAT / 邀请码并 STALE 在途审批。
+        cascade_counts = await cascade_project_deactivated(
+            db, project_id=project.id, actor=user, reason="project_deactivated"
+        )
+    after = {
+        "name": project.name,
+        "description": project.description,
+        "max_concurrency": project.max_concurrency,
+        "trace_retention_days": project.trace_retention_days,
+        "execution_retention_days": project.execution_retention_days,
+        "task_retention_days": project.task_retention_days,
+        "is_active": project.is_active,
+    }
+    audit_detail: dict[str, object] = {
+        "before": before,
+        "after": after,
+        "actor": user.username,
+        "ip": ip,
+        "user_agent": user_agent,
+        "path": path,
+    }
+    if cascade_counts is not None:
+        audit_detail["cascade"] = cascade_counts
+    # R2-A09：项目配置 / 启停变更审计。
+    write_audit(
+        db,
+        project_id=project.id,
+        domain_id=project.domain_id,
+        user=user,
+        action="project.update",
+        resource="project",
+        resource_id=project.id,
+        detail=audit_detail,
+        method="PATCH",
+        path=path,
+        ip=ip,
+        user_agent=user_agent,
+        status_code=200,
+    )
     await db.commit()
     await read_cache.bump_epoch("p", project_id)
     await read_cache.bump_epoch("d", project.domain_id)
@@ -1515,12 +1685,15 @@ async def update_domain_member_api(
     await _assert_not_platform_admin_account(db, await db.get(SysUser, member.user_id), action="调整业务域角色")
     await upsert_domain_member(db, domain_id=domain_id, user_id=member.user_id, role_id=payload.role_id, actor=user, action="domain.member_role_changed")
     completed_approvals = list(getattr(member, "_completed_approvals", []) or [])
+    role_downgraded = bool(getattr(member, "_role_downgraded", False))
     await sync_tokens_after_membership_change(db, member.user_id, reason="domain_member_role_changed")
-    await db.execute(
-        SysUser.__table__.update()
-        .where(SysUser.id == member.user_id)
-        .values(token_version=SysUser.token_version + 1)
-    )
+    # R2-A07：仅权限集合缩减（降权）递增 token_version；纯升权保持旧会话有效。
+    if role_downgraded:
+        await db.execute(
+            SysUser.__table__.update()
+            .where(SysUser.id == member.user_id)
+            .values(token_version=SysUser.token_version + 1)
+        )
     await db.commit()
     if completed_approvals:
         from agent_eval.services.asset_collaboration import (

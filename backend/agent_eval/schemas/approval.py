@@ -66,11 +66,14 @@ class ApprovalDecisionRequest(BaseModel):
 
 
 class ApprovalRejectRequest(BaseModel):
-    comment: str = Field(min_length=1, max_length=4000)
+    # R2-D04：内容必填校验下移到服务层，确保项目锁 / 可见性校验先于内容校验，
+    # 不给跨项目受限令牌提供 422 vs 403 的状态/内容探测差异。
+    comment: str | None = Field(default=None, max_length=4000)
 
 
 class ApprovalCommentRequest(BaseModel):
-    comment: str = Field(min_length=1, max_length=4000)
+    # R2-D04：同上，退回修改意见必填校验在可见性通过后执行。
+    comment: str | None = Field(default=None, max_length=4000)
 
 
 class ApprovalResubmitRequest(BaseModel):

@@ -703,7 +703,9 @@ class ApprovalService:
             if "domain:members:manage" in perms
         }
         asset_domains: set[int] = set()
-        if not user.is_pat:
+        # R2-A05：超管全局令牌 ae_adm_ 按 token.scopes 收敛后同样可审批域共享资产；
+        # PROJECT / USER 令牌仍禁止（can_manage_domain_assets 对非 GLOBAL 恒 False）。
+        if not user.is_pat or user.is_global_admin_token:
             # D3-04：列表与裁决必须共用同一谓词——逐个候选域调用 can_manage_domain_assets
             # （与 can_review 一致），避免「列表展示审批按钮但裁决 403」。
             candidate_domains = {
@@ -1711,12 +1713,12 @@ class ApprovalService:
         comment: str | None,
         db: AsyncSession | None = None,
     ) -> dict[str, Any]:
-        if not (comment or "").strip():
-            raise ValidationError("拒绝必须填写原因")
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             row = await self._load(session, approval_id, for_update=True)
-            # R1-A05：先校验主体可见性 / 令牌项目锁，再校验状态与处置资格。
+            # R1-A05 / R2-D04：先校验主体可见性 / 令牌项目锁，再校验内容、状态与处置资格。
             await self._assert_visible(session, row, user)
+            if not (comment or "").strip():
+                raise ValidationError("拒绝必须填写原因")
             self._assert_pending(row)
             await self._assert_reviewer(session, row, user)
             handler = handler_for(str(row.kind))
@@ -1759,12 +1761,12 @@ class ApprovalService:
         comment: str | None,
         db: AsyncSession | None = None,
     ) -> dict[str, Any]:
-        if not (comment or "").strip():
-            raise ValidationError("退回修改必须填写意见")
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             row = await self._load(session, approval_id, for_update=True)
-            # R1-A05：可见性 / 项目锁校验优先于类型与状态校验。
+            # R1-A05 / R2-D04：可见性 / 项目锁校验优先于内容、状态与类型校验。
             await self._assert_visible(session, row, user)
+            if not (comment or "").strip():
+                raise ValidationError("退回修改必须填写意见")
             self._assert_pending(row)
             if row.kind not in (
                 ApprovalKind.CASE_PROMOTION.value,
@@ -1973,10 +1975,9 @@ class ApprovalService:
             row = await self._load(session, approval_id, for_update=True)
             # R1-A05：先做令牌项目范围与申请人资格校验，再校验状态。
             self._assert_token_project_scope(row, user)
-            if (
-                row.requested_by_id is None
-                or int(row.requested_by_id) != int(user.id)
-            ) and not is_platform_admin(user):
+            # R2-D01：与 withdraw 对齐，重提语义仅限申请人本人（requested_by_id == user.id），
+            # 管理员处理他人申请统一走 reject / request_changes，与 _serialize / UI 一致。
+            if row.requested_by_id is None or int(row.requested_by_id) != int(user.id):
                 raise ForbiddenError("仅申请人可以重新提交")
             if row.status not in APPROVAL_RESUBMITTABLE_STATUSES:
                 raise ConflictError("仅退回修改或 STALE 的审批单可以重新提交")

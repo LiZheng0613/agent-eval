@@ -1212,16 +1212,21 @@ async def upsert_matrix(
     summary="本人外部投递记录",
 )
 async def list_deliveries(
-    delivery_kind: str = Query(default="EXTERNAL"),
+    delivery_kind: str = Query(
+        default="EXTERNAL", pattern=r"^(?i:EXTERNAL|INBOX|WEBSOCKET)$"
+    ),
     delivery_status: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=_MAX_LIMIT),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(require_notification_read),
 ) -> NotificationDeliveryLogOut:
+    # R2-A04：投递记录同样必须应用 PROJECT PAT 项目锁过滤与 delivery_kind 白名单收敛，
+    # 防止通过 delivery_kind=INBOX/WEBSOCKET 读取锁定项目之外的通知标题 / payload。
     conditions = [
         NotificationDelivery.user_id == user.id,
         NotificationDelivery.delivery_kind == delivery_kind.upper(),
+        *_pat_project_filter(user),
     ]
     if delivery_status:
         conditions.append(NotificationDelivery.status == delivery_status.upper())

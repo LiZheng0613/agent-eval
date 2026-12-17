@@ -14,7 +14,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import write_audit
@@ -39,7 +39,7 @@ from agent_eval.core.rbac_hierarchy import (
 )
 from agent_eval.core.search import keyword_condition
 from agent_eval.db.base import now
-from agent_eval.db.session import SessionLocal
+from agent_eval.db.session import SessionLocal, temporary_bypass_rls
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.enums import ApprovalKind, ApprovalStatus
 from agent_eval.models.user import SysRole, SysUser, sys_user_role
@@ -429,26 +429,30 @@ async def revoke_invites_created_by(
     project_id: int | None = None,
     domain_id: int | None = None,
     reason: str = "membership_changed",
+    all_scopes: bool = False,
 ) -> int:
     """AUDIT-044：成员被移出 / 降级时，同事务吊销其在该项目 / 域签发的未失效邀请码。
 
     邀请码是「免审批授权」，签发者失去权限后邀请码必须立即失效，不能继续按旧
     权限授予 OWNER 等角色。返回本次吊销数量。
+
+    R2-D03：``all_scopes=True`` 时吊销该用户签发的全部未失效邀请码（用户进入
+    DISABLED / LOCKED 等非 ACTIVE 状态时的安全撤回），不再要求 project/domain。
     """
-    if project_id is None and domain_id is None:
+    if not all_scopes and project_id is None and domain_id is None:
         return 0
     conditions = [
         ProjectInvite.created_by == int(user_id),
         ProjectInvite.revoked_at.is_(None),
     ]
-    if project_id is not None:
+    if not all_scopes and project_id is not None:
         conditions.extend(
             [
                 ProjectInvite.target_type == "PROJECT",
                 ProjectInvite.project_id == int(project_id),
             ]
         )
-    else:
+    elif not all_scopes:
         conditions.extend(
             [
                 ProjectInvite.target_type == "DOMAIN",
@@ -461,8 +465,9 @@ async def revoke_invites_created_by(
         )
     ).scalars().all()
     revoked = 0
+    stamp = now()
     for invite in rows:
-        invite.revoked_at = now()
+        invite.revoked_at = stamp
         revoked += 1
     if revoked:
         write_audit(
@@ -470,12 +475,347 @@ async def revoke_invites_created_by(
             project_id=project_id,
             domain_id=domain_id,
             user=None,
-            action="invite.revoke_by_membership_change",
+            action=(
+                "invite.revoke_by_user_status"
+                if all_scopes
+                else "invite.revoke_by_membership_change"
+            ),
             resource="project_invite",
             resource_id=None,
             detail={"created_by": int(user_id), "count": revoked, "reason": reason},
         )
     return revoked
+
+
+async def domain_role_permission_snapshot(
+    db: AsyncSession, role: SysRole | None
+) -> frozenset[str]:
+    """R2-A07 / R2-D02：域角色及其派生 DEV/QA 项目角色的有效权限快照。
+
+    派生阶段权限以 ``DEV:`` / ``QA:`` 前缀区分，避免仅交换派生阶段却并集相同
+    的变更被误判为“无权限缩减”。
+    """
+    if role is None or role.status != "ACTIVE":
+        return frozenset()
+    from agent_eval.core.project_scope import _role_permissions
+
+    perms = set(await _role_permissions(db, int(role.id), str(role.code)))
+    for stage, derived_id in (("DEV", role.dev_role_id), ("QA", role.qa_role_id)):
+        if derived_id is None:
+            continue
+        derived = await db.get(SysRole, int(derived_id))
+        if derived is None or derived.status != "ACTIVE" or derived.scope != "PROJECT":
+            continue
+        stage_perms = await _role_permissions(db, int(derived.id), str(derived.code))
+        perms.update(f"{stage}:{code}" for code in stage_perms)
+    return frozenset(perms)
+
+
+async def revoke_all_user_credentials(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    reason: str,
+    actor: CurrentUser | None = None,
+) -> dict[str, int]:
+    """R2-A03 / R2-D03：用户进入非 ACTIVE 状态时同事务永久吊销全部 PAT 与历史邀请码。
+
+    重新启用账号不会复活已吊销凭据；调用方负责在同一事务递增 ``token_version`` 并提交。
+    """
+    tokens = (
+        await db.execute(
+            select(SysApiToken)
+            .where(
+                SysApiToken.user_id == int(user_id),
+                SysApiToken.revoked_at.is_(None),
+            )
+            .with_for_update()
+        )
+    ).scalars().all()
+    stamp = now()
+    for token in tokens:
+        token.revoked_at = stamp
+    if tokens:
+        ids = ",".join(str(int(token.id)) for token in tokens)
+        write_audit(
+            db,
+            project_id=None,
+            user=actor,
+            actor_id=None if actor is not None else int(user_id),
+            actor_username=None if actor is not None else "system",
+            action="token.revoked_user_status",
+            resource="sys_api_token",
+            resource_id=ids[:64],
+            detail={
+                "user_id": int(user_id),
+                "reason": reason,
+                "count": len(tokens),
+            },
+        )
+    revoked_invites = await revoke_invites_created_by(
+        db, user_id=int(user_id), reason=reason, all_scopes=True
+    )
+    return {
+        "revoked_tokens": len(tokens),
+        "revoked_invites": revoked_invites,
+    }
+
+
+async def _stale_inflight_approvals(
+    db: AsyncSession,
+    *,
+    conditions: list[Any],
+    actor: CurrentUser | None,
+    reason: str,
+    message: str,
+) -> int:
+    rows = (
+        await db.execute(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.status.in_(
+                    [
+                        ApprovalStatus.PENDING.value,
+                        ApprovalStatus.CHANGES_REQUESTED.value,
+                    ]
+                ),
+                *conditions,
+            )
+            .order_by(ApprovalRequest.id)
+            .with_for_update()
+        )
+    ).scalars().all()
+    stamp = now()
+    reviewer_name = actor.username if actor is not None else "system"
+    reviewer_id = actor.id if actor is not None else None
+    for row in rows:
+        row.status = ApprovalStatus.STALE.value
+        row.reviewer_id = reviewer_id
+        row.reviewer_name = reviewer_name
+        row.reviewed_at = stamp
+        row.review_comment = message
+        row.last_error = None
+        write_audit(
+            db,
+            project_id=row.target_project_id or row.source_project_id,
+            domain_id=row.target_domain_id or row.source_domain_id,
+            user=actor,
+            actor_username=None if actor is not None else "system",
+            action="approval.stale",
+            resource="approval_request",
+            resource_id=int(row.id),
+            detail={
+                "kind": row.kind,
+                "approval_id": int(row.id),
+                "auto_stale": True,
+                "reason": reason,
+            },
+        )
+    return len(rows)
+
+
+async def cascade_project_deactivated(
+    db: AsyncSession,
+    *,
+    project_id: int,
+    actor: CurrentUser | None = None,
+    reason: str = "project_deactivated",
+) -> dict[str, int]:
+    """R2-D03：项目停用时同事务吊销范围 PROJECT PAT 与有效邀请码，并 STALE 在途审批。"""
+    pid = int(project_id)
+    async with temporary_bypass_rls(db):
+        tokens = (
+            await db.execute(
+                select(SysApiToken)
+                .where(
+                    SysApiToken.project_id == pid,
+                    SysApiToken.scope_type == "PROJECT",
+                    SysApiToken.revoked_at.is_(None),
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+        stamp = now()
+        for token in tokens:
+            token.revoked_at = stamp
+        invites = (
+            await db.execute(
+                select(ProjectInvite)
+                .where(
+                    ProjectInvite.target_type == "PROJECT",
+                    ProjectInvite.project_id == pid,
+                    ProjectInvite.revoked_at.is_(None),
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+        for invite in invites:
+            invite.revoked_at = stamp
+        staled = await _stale_inflight_approvals(
+            db,
+            conditions=[
+                or_(
+                    ApprovalRequest.target_project_id == pid,
+                    ApprovalRequest.source_project_id == pid,
+                )
+            ],
+            actor=actor,
+            reason=reason,
+            message="项目已停用，在途审批自动失效",
+        )
+        if tokens:
+            write_audit(
+                db,
+                project_id=pid,
+                user=actor,
+                actor_username=None if actor is not None else "system",
+                action="token.revoked_scope_deactivated",
+                resource="sys_api_token",
+                resource_id=",".join(str(int(token.id)) for token in tokens)[:64],
+                detail={
+                    "project_id": pid,
+                    "reason": reason,
+                    "count": len(tokens),
+                },
+            )
+        if invites:
+            write_audit(
+                db,
+                project_id=pid,
+                user=actor,
+                actor_username=None if actor is not None else "system",
+                action="invite.revoke_scope_deactivated",
+                resource="project_invite",
+                resource_id=None,
+                detail={
+                    "project_id": pid,
+                    "reason": reason,
+                    "count": len(invites),
+                },
+            )
+        if tokens or invites or staled:
+            await db.flush()
+    return {
+        "revoked_tokens": len(tokens),
+        "revoked_invites": len(invites),
+        "staled_approvals": staled,
+    }
+
+
+async def cascade_domain_deactivated(
+    db: AsyncSession,
+    *,
+    domain_id: int,
+    actor: CurrentUser | None = None,
+    reason: str = "domain_deactivated",
+) -> dict[str, int]:
+    """R2-D03：业务域停用时同事务吊销域内 PROJECT PAT / 邀请码，并 STALE 在途审批。"""
+    did = int(domain_id)
+    async with temporary_bypass_rls(db):
+        project_ids = [
+            int(item)
+            for item in (
+                await db.execute(select(Project.id).where(Project.domain_id == did))
+            )
+            .scalars()
+            .all()
+        ]
+        token_stmt = select(SysApiToken).where(
+            SysApiToken.scope_type == "PROJECT",
+            SysApiToken.revoked_at.is_(None),
+        )
+        if project_ids:
+            token_stmt = token_stmt.where(SysApiToken.project_id.in_(project_ids))
+        else:
+            token_stmt = token_stmt.where(SysApiToken.project_id.is_(None))
+        tokens = (
+            await db.execute(token_stmt.with_for_update())
+        ).scalars().all()
+        stamp = now()
+        for token in tokens:
+            token.revoked_at = stamp
+        invite_conditions: list[Any] = [
+            and_(
+                ProjectInvite.target_type == "DOMAIN",
+                ProjectInvite.domain_id == did,
+            )
+        ]
+        if project_ids:
+            invite_conditions.append(
+                and_(
+                    ProjectInvite.target_type == "PROJECT",
+                    ProjectInvite.project_id.in_(project_ids),
+                )
+            )
+        invites = (
+            await db.execute(
+                select(ProjectInvite)
+                .where(
+                    ProjectInvite.revoked_at.is_(None),
+                    or_(*invite_conditions),
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+        for invite in invites:
+            invite.revoked_at = stamp
+        approval_conditions: list[Any] = [
+            ApprovalRequest.target_domain_id == did,
+            ApprovalRequest.source_domain_id == did,
+        ]
+        if project_ids:
+            approval_conditions.extend(
+                [
+                    ApprovalRequest.target_project_id.in_(project_ids),
+                    ApprovalRequest.source_project_id.in_(project_ids),
+                ]
+            )
+        staled = await _stale_inflight_approvals(
+            db,
+            conditions=[or_(*approval_conditions)],
+            actor=actor,
+            reason=reason,
+            message="业务域已停用，在途审批自动失效",
+        )
+        if tokens:
+            write_audit(
+                db,
+                project_id=None,
+                domain_id=did,
+                user=actor,
+                actor_username=None if actor is not None else "system",
+                action="token.revoked_scope_deactivated",
+                resource="sys_api_token",
+                resource_id=",".join(str(int(token.id)) for token in tokens)[:64],
+                detail={
+                    "domain_id": did,
+                    "reason": reason,
+                    "count": len(tokens),
+                },
+            )
+        if invites:
+            write_audit(
+                db,
+                project_id=None,
+                domain_id=did,
+                user=actor,
+                actor_username=None if actor is not None else "system",
+                action="invite.revoke_scope_deactivated",
+                resource="project_invite",
+                resource_id=None,
+                detail={
+                    "domain_id": did,
+                    "reason": reason,
+                    "count": len(invites),
+                },
+            )
+        if tokens or invites or staled:
+            await db.flush()
+    return {
+        "revoked_tokens": len(tokens),
+        "revoked_invites": len(invites),
+        "staled_approvals": staled,
+    }
 
 
 async def revoke_invites_for_role(
@@ -562,78 +902,85 @@ async def complete_pending_access_approvals(
         conditions.append(ApprovalRequest.target_domain_id == int(domain_id))
     if project_id is None and domain_id is None:
         return []
-    rows = (
-        await db.execute(
-            select(ApprovalRequest)
-            .where(*conditions)
-            .order_by(ApprovalRequest.id)
-            .with_for_update()
-        )
-    ).scalars().all()
-    new_perms: frozenset[str] | None = None
-    if role_id is not None:
-        role = await db.get(SysRole, int(role_id))
-        if role is not None and role.status == "ACTIVE":
-            new_perms = await _role_permissions(db, int(role.id), str(role.code))
+    # R2-A02：审批表受 FORCE RLS（p_approval_participant）保护，管理员无项目/域上下文时
+    # 普通会话读不到目标用户（requested_by_id=他人）的审批单，会静默返回 0 行。
+    # 收口查询、状态更新与审计写入统一在受控短作用域 bypass 内完成并立即 flush，
+    # 退出即复位；外层调用方仍保留权限校验与同一事务一致性。
     reviewer_name = reviewer.username if reviewer is not None else (actor_username or "system")
     reviewer_id = reviewer.id if reviewer is not None else None
-    for row in rows:
-        detail = row.detail_json if isinstance(row.detail_json, dict) else {}
-        requested_role_id = detail.get("requested_role_id")
-        is_join = str(row.kind) in {
-            ApprovalKind.JOIN_PROJECT.value,
-            ApprovalKind.JOIN_DOMAIN.value,
-        }
-        if removed:
-            final_status = ApprovalStatus.STALE.value
-            comment = "成员已被管理员直接移除，在途入组 / 升级申请自动失效"
-        elif is_join:
-            final_status = ApprovalStatus.APPROVED.value
-            comment = "管理员已直接添加成员，审批单自动完结"
-        else:
-            covered = False
-            if new_perms is not None and requested_role_id is not None:
-                requested = await db.get(SysRole, int(requested_role_id))
-                if requested is not None:
-                    requested_perms = await _role_permissions(
-                        db, int(requested.id), str(requested.code)
-                    )
-                    covered = requested_perms <= new_perms
-            if covered:
-                final_status = ApprovalStatus.APPROVED.value
-                comment = "管理员已直接将成员角色调整为不低于申请角色，审批单自动完结"
-            else:
+    async with temporary_bypass_rls(db):
+        rows = (
+            await db.execute(
+                select(ApprovalRequest)
+                .where(*conditions)
+                .order_by(ApprovalRequest.id)
+                .with_for_update()
+            )
+        ).scalars().all()
+        new_perms: frozenset[str] | None = None
+        if role_id is not None:
+            role = await db.get(SysRole, int(role_id))
+            if role is not None and role.status == "ACTIVE":
+                new_perms = await _role_permissions(db, int(role.id), str(role.code))
+        for row in rows:
+            detail = row.detail_json if isinstance(row.detail_json, dict) else {}
+            requested_role_id = detail.get("requested_role_id")
+            is_join = str(row.kind) in {
+                ApprovalKind.JOIN_PROJECT.value,
+                ApprovalKind.JOIN_DOMAIN.value,
+            }
+            if removed:
                 final_status = ApprovalStatus.STALE.value
-                comment = (
-                    "成员角色已由管理员直接调整，升级申请不再适用；如仍需升级请重新提交"
-                )
-        row.status = final_status
-        row.reviewer_id = reviewer_id
-        row.reviewer_name = reviewer_name
-        row.review_comment = comment
-        row.reviewed_at = now()
-        row.last_error = None
-        write_audit(
-            db,
-            project_id=row.target_project_id or row.source_project_id,
-            domain_id=row.target_domain_id or row.source_domain_id,
-            user=reviewer,
-            actor_id=None if reviewer is not None else int(user_id),
-            actor_username=None if reviewer is not None else actor_username,
-            action=(
-                "approval.approved"
-                if final_status == ApprovalStatus.APPROVED.value
-                else "approval.stale"
-            ),
-            resource="approval_request",
-            resource_id=int(row.id),
-            detail={
-                "kind": row.kind,
-                "approval_id": int(row.id),
-                "auto_completed_by_direct_action": True,
-                "reason": comment,
-            },
-        )
+                comment = "成员已被管理员直接移除，在途入组 / 升级申请自动失效"
+            elif is_join:
+                final_status = ApprovalStatus.APPROVED.value
+                comment = "管理员已直接添加成员，审批单自动完结"
+            else:
+                covered = False
+                if new_perms is not None and requested_role_id is not None:
+                    requested = await db.get(SysRole, int(requested_role_id))
+                    if requested is not None:
+                        requested_perms = await _role_permissions(
+                            db, int(requested.id), str(requested.code)
+                        )
+                        covered = requested_perms <= new_perms
+                if covered:
+                    final_status = ApprovalStatus.APPROVED.value
+                    comment = "管理员已直接将成员角色调整为不低于申请角色，审批单自动完结"
+                else:
+                    final_status = ApprovalStatus.STALE.value
+                    comment = (
+                        "成员角色已由管理员直接调整，升级申请不再适用；如仍需升级请重新提交"
+                    )
+            row.status = final_status
+            row.reviewer_id = reviewer_id
+            row.reviewer_name = reviewer_name
+            row.review_comment = comment
+            row.reviewed_at = now()
+            row.last_error = None
+            write_audit(
+                db,
+                project_id=row.target_project_id or row.source_project_id,
+                domain_id=row.target_domain_id or row.source_domain_id,
+                user=reviewer,
+                actor_id=None if reviewer is not None else int(user_id),
+                actor_username=None if reviewer is not None else actor_username,
+                action=(
+                    "approval.approved"
+                    if final_status == ApprovalStatus.APPROVED.value
+                    else "approval.stale"
+                ),
+                resource="approval_request",
+                resource_id=int(row.id),
+                detail={
+                    "kind": row.kind,
+                    "approval_id": int(row.id),
+                    "auto_completed_by_direct_action": True,
+                    "reason": comment,
+                },
+            )
+        if rows:
+            await db.flush()
     return list(rows)
 
 
@@ -951,13 +1298,13 @@ async def upsert_domain_member(
     if member is not None and not allow_update:
         raise ConflictError("该用户已是业务域成员，请通过修改角色接口调整")
     before_role: str | None = None
+    role_downgraded = False
     if member is None:
         member = DomainMember(domain_id=domain.id, user_id=user_id, role_id=role.id)
         db.add(member)
     else:
-        before_role = (
-            await db.execute(select(SysRole.code).where(SysRole.id == member.role_id))
-        ).scalar_one_or_none()
+        before_role_obj = await db.get(SysRole, member.role_id)
+        before_role = before_role_obj.code if before_role_obj is not None else None
         if (
             before_role == "DOMAIN_OWNER"
             and role.code != "DOMAIN_OWNER"
@@ -965,9 +1312,14 @@ async def upsert_domain_member(
             and await count_domain_owners(db, domain.id, for_update=True) <= 1
         ):
             raise ConflictError("项目至少保留一位负责人，不能降级最后一位负责人")
+        # R2-A07 / R2-D02：比较权限快照，仅降权（旧权限集合存在新集合缺失项）才吊销
+        # 历史邀请码；纯同角色或升权不吊销。
+        before_perms = await domain_role_permission_snapshot(db, before_role_obj)
+        after_perms = await domain_role_permission_snapshot(db, role)
+        role_downgraded = bool(before_perms - after_perms)
         member.role_id = role.id
-    if before_role is not None and before_role != role.code:
-        # AUDIT-044：域成员降级 / 角色变化后，其历史签发的邀请码立即失效。
+    if role_downgraded:
+        # AUDIT-044 / R2-D02：域成员降权后，其在该域历史签发的邀请码立即失效。
         await revoke_invites_created_by(
             db,
             user_id=user_id,
@@ -982,9 +1334,15 @@ async def upsert_domain_member(
         action=action,
         resource="domain_member",
         resource_id=user_id,
-        detail={"domain_code": domain.code, "before_role": before_role, "after_role": role.code},
+        detail={
+            "domain_code": domain.code,
+            "before_role": before_role,
+            "after_role": role.code,
+            "role_downgraded": role_downgraded,
+        },
     )
     # D3-01：直改域成员 / 角色后收口在途 ACCESS 审批单；调用方提交后负责通知。
+    member._role_downgraded = role_downgraded  # type: ignore[attr-defined]
     member._completed_approvals = await complete_pending_access_approvals(  # type: ignore[attr-defined]
         db, domain_id=domain.id, user_id=user_id, reviewer=actor, role_id=role.id
     )

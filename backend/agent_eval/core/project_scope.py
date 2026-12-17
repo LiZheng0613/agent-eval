@@ -167,10 +167,25 @@ async def domain_derived_role_ids(
 async def compute_domain_permissions(
     db: AsyncSession, user: CurrentUser, domain_id: int
 ) -> frozenset[str]:
-    """用户在指定业务域的域级治理权限（仅 DOMAIN 作用域权限码；PAT 恒为空）。"""
+    """用户在指定业务域的域级治理权限（仅 DOMAIN 作用域权限码）。
+
+    R2-A05：超管全局令牌 ``ae_adm_`` 按显式 ``token.scopes`` 收敛授予域级治理权限；
+    PROJECT / USER 令牌恒为空集；无匹配 scope 的全局令牌同样为空集（后续 403）。
+    """
     from agent_eval.core.authz import is_platform_admin
 
     if user.is_pat:
+        if user.is_global_admin_token and user.token_scopes is not None:
+            perms = {
+                p
+                for p in DOMAIN_PERMISSION_CODES
+                if _scope_allows(user.token_scopes, p)
+            }
+            # R2-A05：平台级 ``domain:manage`` 表示全局项目管理（含域读取 / 成员 / 项目配置），
+            # 但域共享资产写权仍按 ``domain:asset_write``（或 ``domain:*``）显式 scope 收敛。
+            if _scope_allows(user.token_scopes, "domain:manage"):
+                perms |= DOMAIN_PERMISSION_CODES - {"domain:asset_write"}
+            return frozenset(perms)
         return frozenset()
     if is_platform_admin(user):
         return DOMAIN_PERMISSION_CODES

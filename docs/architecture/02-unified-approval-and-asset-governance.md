@@ -76,6 +76,7 @@ stateDiagram-v2
 3. **防自审 + 超管 Break-Glass**：除 `SYSTEM_ADMIN` 显式传 `break_glass=True`（写专项审计）外，任何用户不得审批自己发起的单据（`403 SELF_APPROVAL_FORBIDDEN`）；
 4. **失败不污染终态**：执行失败记录 `last_error` 仅对 `status == 'PENDING'` 生效，审批单保持待审可重试；
 5. **过期扫描并发安全**：`expire_overdue()` 使用 `FOR UPDATE SKIP LOCKED` + 条件更新 `WHERE id = :id AND status = 'PENDING'` 且检查 `rowcount == 1`，防止覆写并发中刚通过的审批单。
+6. **审批存在性与令牌项目锁（R2-D04）**：对受限个人令牌保留 `403 APPROVAL_PROJECT_LOCKED` 错误码契约以兼容客户端诊断与既有测试；所有读写动作（`approve` / `reject` / `request_changes` / `withdraw` / `resubmit` / 详情 / 证据追踪）均**先校验令牌项目锁与主体可见性，再校验状态 / 类型 / 内容**，确保零状态、类型、内容泄露。数值 ID 的“不存在（404）与越界存在（403）”存在性枚举风险经架构决策接受并在此记录（不统一改为 404）。
 
 ---
 
@@ -95,7 +96,7 @@ stateDiagram-v2
 | **`ACCESS`** | `DOMAIN_REGISTRATION` | `PLATFORM`（平台） | 任意活跃登录用户 | 平台 `domain:manage` | 创建 `AgentDomain`（项目）+ `DEV/QA` `Project`（团队）+ 绑定申请人为 `DOMAIN_OWNER` |
 | **`ACCESS`** | `USER_REGISTRATION` | `PLATFORM` | `REGISTRATION_MODE=APPROVAL` 自助注册自动生成（手工补建仅限超管或 `user:write`） | 平台 `user:write` | `SysUser.status: PENDING → ACTIVE`（拒绝则置 `DISABLED` 并递增 `token_version`） |
 
-> **`resubmit` 强约束**：`ASSET_*` 与 `ENV_SHARE_IN_PROJECT` 重新执行 `handler.prepare()` 刷新快照与指纹；`ASSET_PUBLISH` 重提保留原 `changelog`，并发撞唯一键时统一返回 `409 Conflict` 而非 500。`CASE_*` 必须重跑四道/三道门禁（`refresh_case_flow_for_resubmit`），门禁未通过直接拦截并保持不可审批状态，杜绝退回/漂移后绕过门禁合入。
+> **`resubmit` 强约束**：仅申请人本人（`requested_by_id == user.id`）可重新提交，与 `withdraw` 对齐；管理员处理他人申请统一走 `reject` / `request_changes`，与 `_serialize` actions / 前端 UI 一致。`ASSET_*` 与 `ENV_SHARE_IN_PROJECT` 重新执行 `handler.prepare()` 刷新快照与指纹；`ASSET_PUBLISH` 重提保留原 `changelog`，并发撞唯一键时统一返回 `409 Conflict` 而非 500。`CASE_*` 必须重跑四道/三道门禁（`refresh_case_flow_for_resubmit`），门禁未通过直接拦截并保持不可审批状态，杜绝退回/漂移后绕过门禁合入。
 >
 > **直办自动完结**：持权者直接执行后，同事务完结同资源在途审批单；环境直切 `PERSONAL → SHARED` 自动完结 `ENV_SHARE_IN_PROJECT`，管理员直接添加成员自动完结该用户对该项目的 `JOIN_PROJECT`。
 

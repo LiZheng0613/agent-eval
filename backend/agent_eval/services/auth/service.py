@@ -55,7 +55,7 @@ from agent_eval.core.security import (
     verify_password_async,
 )
 from agent_eval.db.base import now
-from agent_eval.db.session import open_bypass_session
+from agent_eval.db.session import open_bypass_session, temporary_bypass_rls
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.enums import ApprovalKind, ApprovalStatus, UserStatus
 from agent_eval.models.user import (
@@ -403,8 +403,18 @@ async def authenticate(
     if not await verify_password_async(password, user.password_hash):
         user.failed_login_count += 1
         if user.failed_login_count >= MAX_FAILED_LOGINS:
+            from agent_eval.services.workspaces.onboarding import (
+                revoke_all_user_credentials,
+            )
+
             user.locked_until = _now() + timedelta(minutes=LOCK_MINUTES)
             user.status = UserStatus.LOCKED.value
+            # R2-A03 / R2-D03：自动锁定同样递增 token_version 并同事务永久吊销全部 PAT
+            # 与历史邀请码；锁定到期自动恢复或人工解锁均不复活旧凭据。
+            user.token_version += 1
+            await revoke_all_user_credentials(
+                db, user_id=int(user.id), reason="login_failed_lock"
+            )
         # 失败计数与锁定先独立提交，审计再以独立事务落库：审计异常不回滚锁定。
         await _commit_login_outcome(
             db,
@@ -675,6 +685,11 @@ async def reject_registration(db: AsyncSession, *, user_id: int, actor: CurrentU
         raise ConflictError("仅待审批账号可以拒绝")
     user.status = UserStatus.DISABLED.value
     user.token_version += 1
+    from agent_eval.services.workspaces.onboarding import revoke_all_user_credentials
+
+    await revoke_all_user_credentials(
+        db, user_id=int(user.id), reason="registration_rejected", actor=actor
+    )
     add_audit(
         db,
         actor=actor,
@@ -766,10 +781,12 @@ async def set_user_domain_roles(
     """一键批量设置用户的多业务域角色（员工 → 主管自上而下提拔通道）。
 
     ``assignments`` 为 (domain_id, role_id) 全量列表；不在列表中的既有领域成员关系将被移除。
-    升权零中断；降权 / 移除递增 ``token_version`` 并吊销失去资格项目的 PAT。
+    R2-A07 / R2-D02：比较权限集合，仅权限缩减 / 移除递增 ``token_version``、吊销历史邀请码与
+    失去资格项目的 PAT；纯新增 / 升权保持旧会话与历史邀请码有效。
     """
     from agent_eval.services.workspaces.onboarding import (
         complete_pending_access_approvals,
+        domain_role_permission_snapshot,
         revoke_invites_created_by,
         sync_tokens_after_membership_change,
     )
@@ -810,7 +827,7 @@ async def set_user_domain_roles(
                 raise ForbiddenError("不能授予超出自身权限范围的项目角色")
     before_project_ids = await _accessible_project_ids(db, user_id)
     removed_any = False
-    changed_any = False
+    permission_reduced = False
     completed_approvals: list[ApprovalRequest] = []
     for domain_id in list(before):
         if domain_id not in target:
@@ -832,39 +849,45 @@ async def set_user_domain_roles(
                 )
             )
             removed_any = True
-            changed_any = True
     result: list[tuple[DomainMember, AgentDomain, SysRole]] = []
     for domain_id, role_id in target.items():
+        is_new = domain_id not in before
         role_changed = domain_id in before and int(before[domain_id][2].id) != role_id
         if role_changed:
-            # R1-A03：域角色变更后同事务吊销该成员在该域历史签发的邀请码。
-            await revoke_invites_created_by(
-                db,
-                user_id=user_id,
-                domain_id=domain_id,
-                reason="domain_role_changed",
-            )
-            changed_any = True
+            # R2-A07 / R2-D02：比较变更前后域 / 派生项目权限快照；仅权限集合缩减才吊销
+            # 其在该域历史签发的邀请码，纯升权 / 等价角色切换不吊销。
+            old_perms = await domain_role_permission_snapshot(db, before[domain_id][2])
+            new_perms = await domain_role_permission_snapshot(db, target_roles[domain_id])
+            if old_perms - new_perms:
+                permission_reduced = True
+                await revoke_invites_created_by(
+                    db,
+                    user_id=user_id,
+                    domain_id=domain_id,
+                    reason="domain_role_changed",
+                )
         member = await upsert_domain_member_internal(db, domain_id=domain_id, user_id=user_id, role_id=role_id)
         domain = await db.get(AgentDomain, domain_id)
         role = await db.get(SysRole, role_id)
         result.append((member, domain, role))  # type: ignore[arg-type]
-        # R1-A03：批量直改域角色同样收口该域在途 ACCESS 审批（JOIN 自动 APPROVED / UPGRADE 覆盖或 STALE）。
-        completed_approvals.extend(
-            await complete_pending_access_approvals(
-                db,
-                domain_id=domain_id,
-                user_id=user_id,
-                reviewer=actor,
-                role_id=role_id,
+        # R1-A03 / R2-A08：仅新增成员关系或角色真正变化的域收口在途 ACCESS 审批；
+        # 批量保存时未变更的域（如前端回传完整数组）不得误将原域 PENDING 升级单置 STALE。
+        if is_new or role_changed:
+            completed_approvals.extend(
+                await complete_pending_access_approvals(
+                    db,
+                    domain_id=domain_id,
+                    user_id=user_id,
+                    reviewer=actor,
+                    role_id=role_id,
+                )
             )
-        )
     await db.flush()
     after_project_ids = await _accessible_project_ids(db, user_id)
-    downgraded = removed_any or bool(before_project_ids - after_project_ids)
-    # ARCH-001 §3.3：任何原地域角色变更（含 DOMAIN_OWNER → DOMAIN_VIEWER 降权）一律递增 token_version，
-    # 保证旧会话 / 令牌立即按新角色重新算权；升权零中断仅适用于新增成员关系。
-    if changed_any or downgraded:
+    # R2-A07 / R2-D02：仅权限集合缩减、成员移除或失去可访问项目时递增 token_version；
+    # 纯新增 / 升权保持旧会话有效，权限通过实时算权与缓存 epoch 即时生效。
+    downgraded = removed_any or permission_reduced or bool(before_project_ids - after_project_ids)
+    if downgraded:
         user.token_version += 1
     # 任何成员关系变更后都重新收敛令牌（幂等）：失去资格项目的 PAT 立即吊销
     await sync_tokens_after_membership_change(db, user_id, reason="domain_roles_changed")
@@ -1224,45 +1247,50 @@ async def _complete_pending_registration_approvals(
         if user.status == UserStatus.ACTIVE.value
         else ApprovalStatus.REJECTED.value
     )
-    rows = (
-        await db.execute(
-            select(ApprovalRequest)
-            .where(
-                ApprovalRequest.kind == ApprovalKind.USER_REGISTRATION.value,
-                ApprovalRequest.resource_id == user.id,
-                ApprovalRequest.status == ApprovalStatus.PENDING.value,
+    # R2-A06：真实自助注册审批单的 requested_by_id 是待审批用户本人；管理员请求会话
+    # 在 FORCE RLS 下不可见（p_approval_participant），必须走受控短作用域 bypass 收口。
+    async with temporary_bypass_rls(db):
+        rows = (
+            await db.execute(
+                select(ApprovalRequest)
+                .where(
+                    ApprovalRequest.kind == ApprovalKind.USER_REGISTRATION.value,
+                    ApprovalRequest.resource_id == user.id,
+                    ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                )
+                .with_for_update()
             )
-            .with_for_update()
-        )
-    ).scalars().all()
-    for row in rows:
-        row.status = final_status
-        row.reviewer_id = actor.id if actor else None
-        row.reviewer_name = actor.username if actor else "system"
-        row.reviewed_at = _now()
-        row.review_comment = (
-            f"管理员直接将账号状态改为 {user.status}，在途注册审批单自动完结"
-        )
-        row.result_resource_id = user.id
-        # D3-06：审批时间线完全由 sys_audit_log 构建，自动完结必须留下裁决审计。
-        add_audit(
-            db,
-            actor=actor,
-            actor_username=actor.username if actor else "system",
-            action=(
-                "approval.approved"
-                if final_status == ApprovalStatus.APPROVED.value
-                else "approval.rejected"
-            ),
-            resource="approval_request",
-            resource_id=str(row.id),
-            detail={
-                "kind": row.kind,
-                "approval_id": int(row.id),
-                "auto_completed_by_direct_action": True,
-                "user_status": user.status,
-            },
-        )
+        ).scalars().all()
+        for row in rows:
+            row.status = final_status
+            row.reviewer_id = actor.id if actor else None
+            row.reviewer_name = actor.username if actor else "system"
+            row.reviewed_at = _now()
+            row.review_comment = (
+                f"管理员直接将账号状态改为 {user.status}，在途注册审批单自动完结"
+            )
+            row.result_resource_id = user.id
+            # D3-06：审批时间线完全由 sys_audit_log 构建，自动完结必须留下裁决审计。
+            add_audit(
+                db,
+                actor=actor,
+                actor_username=actor.username if actor else "system",
+                action=(
+                    "approval.approved"
+                    if final_status == ApprovalStatus.APPROVED.value
+                    else "approval.rejected"
+                ),
+                resource="approval_request",
+                resource_id=str(row.id),
+                detail={
+                    "kind": row.kind,
+                    "approval_id": int(row.id),
+                    "auto_completed_by_direct_action": True,
+                    "user_status": user.status,
+                },
+            )
+        if rows:
+            await db.flush()
     return [int(row.id) for row in rows]
 
 
@@ -1314,6 +1342,7 @@ async def update_user(
         "phone": user.phone,
         "status": user.status,
     }
+    revoked_credentials: dict[str, int] | None = None
     if status is not None and status not in {s.value for s in UserStatus}:
         raise ValidationError("无效的账号状态")
     # 无论变更为 DISABLED 还是 LOCKED，都必须触发防自锁与最后一位管理员保护
@@ -1332,7 +1361,19 @@ async def update_user(
     if status is not None:
         user.status = status
         if status != UserStatus.ACTIVE.value:
+            # R2-A03 / R2-D03：进入 DISABLED / LOCKED 等非 ACTIVE 状态时，同事务递增
+            # token_version 并永久吊销该用户全部 PAT 与其签发的有效邀请码；重新启用不复活。
             user.token_version += 1
+            from agent_eval.services.workspaces.onboarding import (
+                revoke_all_user_credentials,
+            )
+
+            revoked_credentials = await revoke_all_user_credentials(
+                db,
+                user_id=int(user.id),
+                reason=f"user_status_{status}",
+                actor=actor,
+            )
     if status == UserStatus.ACTIVE.value:
         user.locked_until = None
         user.failed_login_count = 0
@@ -1358,6 +1399,7 @@ async def update_user(
                 "status": user.status,
             },
             "completed_registration_approvals": completed_registrations,
+            "revoked_credentials": revoked_credentials,
         },
         ip=ip,
         user_agent=user_agent,

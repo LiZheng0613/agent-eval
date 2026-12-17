@@ -491,7 +491,8 @@ async def test_r1_a03_bulk_domain_roles_close_approvals_and_revoke_invites() -> 
                 invite_ids.append(int(inv1.id))
                 approval_ids.append(int(upgrade_req.id))
 
-            # 降权/改角色为 DOMAIN_QA_LEAD：UPGRADE 自动 APPROVED，历史邀请码吊销
+            # R2-A07 / R2-D02：纯升权（DOMAIN_VIEWER → DOMAIN_QA_LEAD）不吊销历史邀请码，
+            # 仅 UPGRADE 自动 APPROVED；后续移除成员才吊销其签发的邀请码。
             resp = await client.put(
                 f"/users/{user_id}/domain-roles",
                 headers=admin,
@@ -501,7 +502,7 @@ async def test_r1_a03_bulk_domain_roles_close_approvals_and_revoke_invites() -> 
             async with open_bypass_session() as db:
                 assert (await db.get(ApprovalRequest, approval_ids[1])).status == "APPROVED"
                 inv1 = await db.get(ProjectInvite, invite_ids[0])
-                assert inv1 is not None and inv1.revoked_at is not None
+                assert inv1 is not None and inv1.revoked_at is None
 
                 raw2 = "A03" + secrets.token_hex(4).upper()
                 inv2 = ProjectInvite(
@@ -529,7 +530,7 @@ async def test_r1_a03_bulk_domain_roles_close_approvals_and_revoke_invites() -> 
                 invite_ids.append(int(inv2.id))
                 approval_ids.append(int(remove_req.id))
 
-            # 移除成员：在途审批置 STALE，第二张邀请码吊销
+            # 移除成员：在途审批置 STALE，两张历史邀请码均吊销
             resp = await client.put(
                 f"/users/{user_id}/domain-roles",
                 headers=admin,
@@ -538,6 +539,8 @@ async def test_r1_a03_bulk_domain_roles_close_approvals_and_revoke_invites() -> 
             assert resp.status_code == 200, resp.text
             async with open_bypass_session() as db:
                 assert (await db.get(ApprovalRequest, approval_ids[2])).status == "STALE"
+                inv1 = await db.get(ProjectInvite, invite_ids[0])
+                assert inv1 is not None and inv1.revoked_at is not None
                 inv2 = await db.get(ProjectInvite, invite_ids[1])
                 assert inv2 is not None and inv2.revoked_at is not None
                 assert (
