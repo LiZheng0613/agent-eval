@@ -13,6 +13,10 @@ import { useToastStore } from '../../stores/toast'
 import { errorMessage } from '../../utils/errors'
 import { formatDateTime } from '../../utils/format'
 import { FAILURE_ISSUES, failureIssueMeta } from '../../utils/failureCategories'
+import {
+  DEFAULT_TRIAGE_QUEUE_QUERY,
+  buildTriageProcessingQuery,
+} from '../../utils/executionQueue'
 import FailureTrendChart from './FailureTrendChart.vue'
 
 const props = defineProps<{ refreshToken?: number }>()
@@ -332,9 +336,20 @@ function goTriage(cluster: BatchFailureCluster | null): void {
     params: { id: String(sample.task_id) },
     query: {
       tab: 'processing',
-      issue_type: cluster.issue_type,
-      ...(cluster.tag ? { tag: cluster.tag } : {}),
-      ...(cluster.error_code ? { keyword: cluster.error_code } : {}),
+      // R1-A32 / R1-A33：统一由 buildTriageProcessingQuery 生成 triage_* 键，
+      // 携带 issue_type / error_code / tag / keyword 与处理视图解析器和后端过滤口径对齐。
+      ...buildTriageProcessingQuery({
+        page: 1,
+        pageSize: 50,
+        view: 'board',
+        query: {
+          ...DEFAULT_TRIAGE_QUEUE_QUERY,
+          issue_type: cluster.issue_type || '',
+          error_code: cluster.error_code || '',
+          tag: cluster.tag || '',
+          keyword: keyword.value.trim(),
+        },
+      }),
     },
   })
 }

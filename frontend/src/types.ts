@@ -63,6 +63,12 @@ export interface UserProfile {
   roles: string[]
   permissions: string[]
   must_change_password: boolean
+  /** PAT / 受限令牌标识：前端不得将受限令牌误判为平台管理员（R1-A04）。 */
+  is_pat?: boolean
+  token_kind?: string | null
+  restricted?: boolean
+  is_restricted?: boolean
+  role?: string
 }
 
 export interface LoginResponse {
@@ -1092,6 +1098,8 @@ export interface CaseFieldDefinition {
   show_in_list: boolean
   sort_order: number
   is_system: boolean
+  is_active?: boolean
+  deleted_at?: string | null
   created_at?: string | null
   updated_at?: string | null
 }
@@ -2752,7 +2760,7 @@ export interface JoinRequestItem {
   requested_role_code?: string
   approved_role_id: number | null
   reason: string | null
-  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED'
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED' | 'WITHDRAWN' | 'EXPIRED' | 'CHANGES_REQUESTED' | 'STALE'
   reviewer_id: number | null
   review_comment: string | null
   reviewed_at: string | null
@@ -2969,8 +2977,8 @@ export interface NotificationEventCatalogItem {
   required_permission: string
   scope: string
   default_level: string
-  default_inbox: boolean
-  default_websocket: boolean
+  default_inbox?: boolean
+  default_websocket?: boolean
   suggested_tools: string[]
   suggested_prompt: string | null
 }

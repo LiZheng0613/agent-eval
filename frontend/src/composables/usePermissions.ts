@@ -27,7 +27,7 @@ export function usePermissions() {
   }
 
   function canPlatform(code: string): boolean {
-    return auth.isAdmin || auth.can(code)
+    return auth.isAdmin || auth.canPlatform(code)
   }
 
   function canPlatformAny(codes: string[]): boolean {

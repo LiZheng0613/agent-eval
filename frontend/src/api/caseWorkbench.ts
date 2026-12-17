@@ -12,8 +12,11 @@ import type {
 const BASE = '/cases'
 
 export const caseWorkbenchApi = {
-  facets: (facetField: string) =>
-    http.get<CaseFacets>(`${BASE}/facets`, { facet_field: facetField }),
+  facets: (facetField: string, execEnvId?: number | null) =>
+    http.get<CaseFacets>(`${BASE}/facets`, {
+      facet_field: facetField,
+      ...(execEnvId && execEnvId > 0 ? { exec_env_id: execEnvId } : {}),
+    }),
 
   fields: () => http.get<CaseFieldDefinition[]>(`${BASE}/fields`),
   createField: (payload: CaseFieldDefinitionPayload) =>

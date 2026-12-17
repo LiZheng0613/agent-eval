@@ -178,6 +178,7 @@ const activeFacetValue = computed(() => {
   if (field === 'owner') return runtimeFilters.owner
   if (field.startsWith('custom:')) {
     const value = runtimeFilters.customFilters[field.slice(7)]
+    if (Array.isArray(value)) return JSON.stringify(value.map(String))
     return value === null || value === undefined ? '' : String(value)
   }
   return ''
@@ -248,7 +249,10 @@ async function loadFacets(): Promise<void> {
   const run = facetsLatest.begin()
   facetsLoading.value = true
   try {
-    const data = await caseWorkbenchApi.facets(effective.value.explorer.facetField)
+    const data = await caseWorkbenchApi.facets(
+      effective.value.explorer.facetField,
+      runtimeFilters.execEnvId,
+    )
     if (!run.isLatest()) return
     facets.value = data
   } catch (exc) {
@@ -311,7 +315,10 @@ function onRuntimeField(key: string, value: string | string[]): void {
   }
   // 文本型条件（含自定义 TEXT）复用 keyword 防抖，避免逐字符请求风暴。
   if (isDebouncedTextField(key)) scheduleKeywordLoad()
-  else void loadCases()
+  else if (key === 'exec_env_id') {
+    // R1-D04：执行环境口径变化时列表与 facets 一起刷新。
+    void Promise.all([loadCases(), loadFacets()])
+  } else void loadCases()
 }
 
 function isDebouncedTextField(key: string): boolean {
@@ -323,7 +330,7 @@ function isDebouncedTextField(key: string): boolean {
 function clearRuntimeFilters(): void {
   Object.assign(runtimeFilters, emptyRuntimeFilters())
   clearSelection()
-  reloadWorkbench()
+  reloadAll()
 }
 
 function onFacetSelect(value: string): void {
@@ -824,7 +831,7 @@ async function deleteCaseRow(item: TestCase): Promise<void> {
     const result = await api.cases.remove(item.id)
     toast.success(result.message)
     if (selectedIds.value.includes(item.id)) clearSelection()
-    await loadCases()
+    await Promise.all([loadCases(), loadFacets()])
   } catch (exc) {
     toast.error(errorMessage(exc))
   }

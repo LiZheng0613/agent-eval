@@ -319,6 +319,8 @@ test('处理视图 URL 上下文：来源、视图、筛选与分页独立解析
     triage_stage: 'IN_PROGRESS',
     triage_assignee: 'alice',
     triage_issue_type: 'DATA',
+    triage_issue_type_unset: '0',
+    triage_error_code: 'HTTP 504',
     triage_tag: '合同',
     triage_priority: 'P0',
     triage_keyword: '金额',
@@ -334,6 +336,7 @@ test('处理视图 URL 上下文：来源、视图、筛选与分页独立解析
     assignee: 'alice',
     issue_type: 'DATA',
     issue_type_unset: false,
+    error_code: 'HTTP 504',
     tag: '合同',
     tag_unset: false,
     priority: 'P0',
@@ -348,6 +351,9 @@ test('处理视图返回参数与 Trace 队列参数分离', () => {
     scope: 'actionable' as const,
     stage: 'PENDING_VERIFY',
     priority: 'P1',
+    issue_type: 'SYSTEM',
+    error_code: 'HTTP 504',
+    tag: '支付',
     keyword: '超时',
     mine: true,
   }
@@ -361,9 +367,18 @@ test('处理视图返回参数与 Trace 队列参数分离', () => {
   assert.equal(processing.triage_view, 'table')
   assert.equal(processing.triage_page, '3')
   assert.equal(processing.triage_stage, 'PENDING_VERIFY')
+  assert.equal(processing.triage_issue_type, 'SYSTEM')
+  assert.equal(processing.triage_error_code, 'HTTP 504')
+  assert.equal(processing.triage_tag, '支付')
+  assert.equal(processing.triage_keyword, '超时')
   assert.equal(processing.triage_mine, '1')
   assert.equal(processing.focus, '88')
   assert.equal('eq_source' in processing, false)
+  const apiQuery = triageQueueApiQuery(query)
+  assert.equal(apiQuery.error_code, 'HTTP 504')
+  assert.equal(apiQuery.issue_type, 'SYSTEM')
+  assert.equal(apiQuery.tag, '支付')
+  assert.equal(apiQuery.keyword, '超时')
 
   const trace = buildTriageQueueRouteQuery({
     taskId: 9,
@@ -446,6 +461,7 @@ test('处理视图 API 参数：只下发非默认筛选', () => {
     assignee: undefined,
     issue_type: undefined,
     issue_type_unset: undefined,
+    error_code: undefined,
     tag: undefined,
     tag_unset: undefined,
     priority: undefined,

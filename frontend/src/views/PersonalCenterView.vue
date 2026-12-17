@@ -29,6 +29,12 @@ import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useNotificationStream } from '../composables/useNotificationStream'
 import { formatDateTime } from '../utils/format'
+import { notificationLink } from '../utils/notificationLink'
+import {
+  containsMaskPlaceholder,
+  emptyJsonFieldValue,
+  evaluateMaskedUrlEdit,
+} from '../utils/notificationChannelConfig'
 import type {
   ApiTokenItem,
   NotificationCatalog,
@@ -279,7 +285,7 @@ async function markRead(item: NotificationDeliveryItem): Promise<void> {
  */
 async function openItem(item: NotificationDeliveryItem): Promise<void> {
   if (!item.read_at) await markRead(item)
-  if (router) await router.push(itemLink(item))
+  if (router) await router.push(notificationLink(item))
 }
 
 async function markAllRead(): Promise<void> {
@@ -290,22 +296,6 @@ async function markAllRead(): Promise<void> {
   } catch {
     toast.error('全部已读失败')
   }
-}
-
-function itemLink(item: NotificationDeliveryItem): string {
-  const prefix = item.project_code ? `/p/${item.project_code}` : ''
-  if (item.event_type.startsWith('task.')) return `${prefix}/tasks/${item.resource_id ?? ''}`
-  if (item.event_type.includes('case_promotion') || item.event_type.includes('case_transfer')) {
-    return '/approvals?category=CASE'
-  }
-  if (item.event_type.startsWith('telemetry.')) {
-    const execId = Number(item.resource_id)
-    if (Number.isFinite(execId) && execId > 0) {
-      return `${prefix}/traces/${execId}?execution=${execId}`
-    }
-    return `${prefix}/settings?tab=telemetry`
-  }
-  return '/me'
 }
 
 const eventLabelMap = computed<Record<string, string>>(() => {
@@ -399,14 +389,25 @@ const matrixEventCount = computed(() =>
   (catalog.value?.groups ?? []).reduce((sum, group) => sum + group.events.length, 0),
 )
 
+function eventDefaultSubscription(
+  event: { event_type: string; default_inbox?: boolean; default_websocket?: boolean },
+  target: 'inbox' | 'websocket',
+): boolean {
+  const configured = target === 'inbox' ? event.default_inbox : event.default_websocket
+  if (typeof configured === 'boolean') return configured
+  // R1-A37：目录缺省时也不得把默认关闭的通过率骤降告警强制开启。
+  if (event.event_type === 'quality.pass_rate_drop') return false
+  return true
+}
+
 function ensureCell(eventType: string): MatrixCell {
   if (!matrix[eventType]) {
     const event = catalog.value?.groups
       .flatMap((group) => group.events)
       .find((item) => item.event_type === eventType)
     matrix[eventType] = {
-      inbox: event?.default_inbox ?? true,
-      websocket: event?.default_websocket ?? true,
+      inbox: event ? eventDefaultSubscription(event, 'inbox') : true,
+      websocket: event ? eventDefaultSubscription(event, 'websocket') : true,
       channels: {},
       scope: 'ALL_ACCESSIBLE',
       domainId: null,
@@ -459,8 +460,8 @@ async function loadCatalogAndMatrix(): Promise<void> {
     for (const group of cat.groups) {
       for (const event of group.events) {
         const cell = ensureCell(event.event_type)
-        cell.inbox = event.default_inbox ?? true
-        cell.websocket = event.default_websocket ?? true
+        cell.inbox = eventDefaultSubscription(event, 'inbox')
+        cell.websocket = eventDefaultSubscription(event, 'websocket')
         cell.channels = {}
         cell.scope = 'ALL_ACCESSIBLE'
         cell.domainId = null
@@ -588,6 +589,11 @@ const channelForm = reactive<{
 /** JSON / 模板类字段的编辑文本：对象值不再直接绑到 input，避免回显成 [object Object]。 */
 const channelConfigText = reactive<Record<string, string>>({})
 const channelFieldRefs = reactive<Record<string, HTMLTextAreaElement | null>>({})
+/** 编辑前的脱敏回显快照（R1-D10：用于区分未修改掩码与局部改写掩码 URL）。 */
+const originalChannelConfig = ref<Record<string, unknown>>({})
+const editingMaskedUrl = computed(
+  () => channelEditingId.value !== null && containsMaskPlaceholder(originalChannelConfig.value.url),
+)
 
 /** 请求体模板提示里的示例片段常量，避免模板内嵌套花括号被误解析。 */
 const TIP_EVENT_TITLE = '{{event.title}}'
@@ -725,6 +731,7 @@ function resetChannelFormState(): void {
   channelForm.channel_type = channelTypes.value[0]?.channel_type ?? 'GENERIC_WEBHOOK'
   channelForm.is_active = true
   channelForm.config = {}
+  originalChannelConfig.value = {}
   for (const key of Object.keys(channelConfigText)) delete channelConfigText[key]
   for (const key of Object.keys(channelFieldRefs)) delete channelFieldRefs[key]
 }
@@ -755,6 +762,7 @@ function editChannel(channel: NotificationChannel): void {
   channelForm.name = channel.name
   channelForm.channel_type = channel.channel_type
   channelForm.is_active = channel.is_active
+  originalChannelConfig.value = JSON.parse(JSON.stringify(channel.config ?? {})) as Record<string, unknown>
   channelForm.config = { ...channel.config }
   // 历史通道 / MCP 创建的通道可能缺省 method、timeout 等字段，用 schema 默认值补齐展示。
   applySchemaDefaults()
@@ -821,8 +829,8 @@ function buildChannelConfig(): Record<string, unknown> | null {
     const raw = (channelConfigText[key] ?? '').trim()
     delete config[key]
     if (!raw) {
-      // 显式提交空值，保存时才能清掉旧模板 / 旧请求头。
-      config[key] = null
+      // 显式提交空值，保存时才能清掉旧模板 / 旧请求头；headers 提交 {} 以真实删除全部旧键。
+      config[key] = emptyJsonFieldValue(key)
       continue
     }
     try {
@@ -841,6 +849,19 @@ function buildChannelConfig(): Record<string, unknown> | null {
       toast.error(`「${propertyLabel(key, schema)}」不是合法 JSON，请修正后再保存`)
       return null
     }
+  }
+  const urlResult = evaluateMaskedUrlEdit(
+    String(originalChannelConfig.value.url ?? ''),
+    typeof config.url === 'string' ? config.url : '',
+    channelEditingId.value !== null,
+  )
+  if (!urlResult.ok) {
+    toast.error(urlResult.message ?? '含脱敏占位符的 URL 不支持局部修改，请重新输入完整 URL 或保持原值不变')
+    return null
+  }
+  if (urlResult.preserve) {
+    // 未修改的脱敏 URL 不回传，后端保留原存储地址。
+    delete config.url
   }
   return config
 }
@@ -1597,6 +1618,9 @@ onMounted(async () => {
                   spellcheck="false"
                   :placeholder="propertyPlaceholder(String(key), schema)"
                 ></textarea>
+                <p v-if="String(key) === 'headers'" class="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+                  删除 JSON 中的某个 key 并保存会真实移除该请求头；值保持 <code class="font-mono">***</code> 会沿用原密文，填写新值可覆盖。
+                </p>
                 <div v-if="String(key) === 'body_template'" class="mt-2 space-y-2">
                   <ul class="space-y-1 rounded-lg border border-indigo-100 bg-indigo-50/70 px-3 py-2 text-[11px] leading-relaxed text-indigo-800">
                     <li>留空：发送平台标准 JSON 信封（event_type / title / message / project / agent_hint）。</li>
@@ -1642,6 +1666,13 @@ onMounted(async () => {
                   :placeholder="propertyPlaceholder(String(key), schema)"
                 />
                 <p v-if="schema.description" class="mt-1 text-[11px] leading-relaxed text-slate-500">{{ schema.description }}</p>
+                <p
+                  v-if="String(key) === 'url' && editingMaskedUrl"
+                  class="mt-1 text-[11px] leading-relaxed text-amber-700"
+                >
+                  当前地址含脱敏占位符 <code class="font-mono">***</code>：保持原值不变不会修改；
+                  如需更换主机或路径，请重新输入包含真实敏感参数的完整 URL，仅在原脱敏地址上局部修改会被拒绝。
+                </p>
               </div>
             </template>
           </div>

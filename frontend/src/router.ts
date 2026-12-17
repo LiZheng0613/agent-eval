@@ -368,14 +368,15 @@ router.beforeEach(async (to) => {
   if (to.name === 'root') {
     const code = workspace.currentProject?.code
     // ARCH-001 §6.2：零项目用户自动引导至 /onboarding，不再落入 /403 死循环
+    // R1-A41：指向真实子路由 onboarding-home，避免命名父路由渲染空白壳
     return code
       ? { path: firstProjectEntryPath(code, auth, workspace), replace: true }
-      : { name: 'onboarding', replace: true }
+      : { name: 'onboarding-home', replace: true }
   }
 
   if (to.name === 'forbidden' && workspace.projects.length === 0 && !auth.isAdmin) {
     // 无任何可进入项目的用户：直接引导至入驻中心
-    return { name: 'onboarding', replace: true }
+    return { name: 'onboarding-home', replace: true }
   }
 
   if (to.meta.requiresAdmin && !auth.isAdmin) {
@@ -387,9 +388,10 @@ router.beforeEach(async (to) => {
     'ops:workers:read',
     'ops:platform:read',
   ])
+  // 平台级页面仅校验平台权限（受限 PAT 不展示平台管理入口，见 auth.canPlatform）
   const isPlatformRoute = to.path.startsWith('/admin')
   const hasPermission = isPlatformRoute
-    ? (code: string) => auth.can(code)
+    ? (code: string) => auth.canPlatform(code)
     : (code: string) =>
         auth.isAdmin ||
         workspace.can(code) ||

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type {
   CaseColumnDescriptor,
   CaseFilterDescriptor,
@@ -7,6 +7,7 @@ import type {
   CaseViewScope,
   CaseWorkbenchConfig,
 } from '../../types'
+import { isConfirmOpen } from '../../composables/useConfirm'
 import { copyConfig, defaultWorkbenchConfig, moveColumn } from '../../utils/caseWorkbench'
 import SelectButton from '../../components/SelectButton.vue'
 
@@ -62,9 +63,91 @@ const description = ref('')
 const scope = ref<CaseViewScope>('PERSONAL')
 const scopeChanged = ref(false)
 const importInput = ref<HTMLInputElement | null>(null)
+const drawerRef = ref<HTMLElement | null>(null)
+let lastFocused: HTMLElement | null = null
 
 const canShareTeam = computed(() => props.canUpdate)
 const isCreatingNew = computed(() => props.creatingNewView === true)
+
+/** 是否存在叠在本抽屉之上的弹窗（如确认框 / BaseModal），确保 Esc 只关最上层。 */
+function hasHigherModal(): boolean {
+  if (isConfirmOpen()) return true
+  const dialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
+  return dialogs.some((dialog) => dialog !== drawerRef.value && !drawerRef.value?.contains(dialog))
+}
+
+function minimize(): void {
+  emit('minimize')
+}
+
+function focusableElements(): HTMLElement[] {
+  if (!drawerRef.value) return []
+  return Array.from(
+    drawerRef.value.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((element) => element.offsetParent !== null)
+}
+
+function onDrawerKeydown(event: KeyboardEvent): void {
+  if (!props.modelValue) return
+  if (event.key === 'Escape') {
+    // 嵌套确认框 / 其他弹窗打开时，Esc 只关闭最上层，不关闭本抽屉。
+    if (hasHigherModal()) return
+    event.preventDefault()
+    event.stopPropagation()
+    minimize()
+    return
+  }
+  if (event.key !== 'Tab') return
+  const nodes = focusableElements()
+  if (!nodes.length) {
+    event.preventDefault()
+    drawerRef.value?.focus()
+    return
+  }
+  const first = nodes[0]
+  const last = nodes[nodes.length - 1]
+  const active = document.activeElement
+  if (event.shiftKey) {
+    if (active === first || active === drawerRef.value || !drawerRef.value?.contains(active)) {
+      event.preventDefault()
+      last.focus()
+    }
+  } else if (active === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function handleWindowKeydown(event: KeyboardEvent): void {
+  onDrawerKeydown(event)
+}
+
+watch(
+  () => props.modelValue,
+  (open, wasOpen) => {
+    if (open && !wasOpen) {
+      lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      void nextTick(() => drawerRef.value?.focus())
+    } else if (!open && wasOpen) {
+      const target = lastFocused
+      lastFocused = null
+      if (target && document.contains(target)) void nextTick(() => target.focus())
+    }
+  },
+  { immediate: true },
+)
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('keydown', handleWindowKeydown, true)
+}
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleWindowKeydown, true)
+  if (props.modelValue) {
+    lastFocused = null
+  }
+})
 
 const activeView = computed(
   () => props.views.find((view) => view.id === props.activeViewId) ?? null,
@@ -292,8 +375,16 @@ function setAsDefault(): void {
 </script>
 
 <template>
-  <div v-if="modelValue" class="case-drawer-backdrop" @click.self="emit('minimize')">
-    <aside class="case-settings-drawer" role="dialog" aria-label="视图设置">
+  <div v-if="modelValue" class="case-drawer-backdrop" @click.self="minimize">
+    <aside
+      ref="drawerRef"
+      class="case-settings-drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-label="视图设置"
+      tabindex="-1"
+      @keydown="onDrawerKeydown"
+    >
       <header class="case-drawer__head">
         <div>
           <h3>
@@ -302,7 +393,7 @@ function setAsDefault(): void {
           </h3>
           <p class="case-drawer__sub">修改即时预览；收起抽屉可看全屏效果且草稿不丢失，保存后正式生效</p>
         </div>
-        <button type="button" class="case-toolbar-btn case-toolbar-btn--amber" @click="emit('minimize')">
+        <button type="button" class="case-toolbar-btn case-toolbar-btn--amber" @click="minimize">
           收起看效果
         </button>
       </header>

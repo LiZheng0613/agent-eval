@@ -6,6 +6,7 @@ import { ApiError, getToken, setToken } from '../api/client'
 import type { UserProfile } from '../types'
 import { clearAiDraftsForUser } from '../utils/aiDraftStorage'
 import { CURRENT_USER_KEY } from '../utils/lastWorkspace'
+import { isPlatformAdminProfile, isRestrictedTokenProfile } from '../utils/authIdentity'
 import { useDebugStore } from './debug'
 import { useWorkspaceStore } from './workspace'
 
@@ -19,12 +20,18 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isAuthenticated = computed(() => Boolean(token.value))
   const displayName = computed(() => user.value?.display_name || username.value || '未登录')
-  const roles = computed(() => user.value?.roles ?? [])
+  const isRestrictedToken = computed(() => isRestrictedTokenProfile(user.value, token.value))
+  const roles = computed(() => {
+    const raw = user.value?.roles ?? []
+    // 受限 PAT 即使后端误回显 SYSTEM_ADMIN，前端也不以角色集展示/判定管理员。
+    return isRestrictedToken.value ? raw.filter((role) => role !== 'SYSTEM_ADMIN') : raw
+  })
   const permissions = computed(() => new Set(user.value?.permissions ?? []))
-  const isAdmin = computed(() => roles.value.includes('SYSTEM_ADMIN'))
+  const isAdmin = computed(() => isPlatformAdminProfile(user.value, token.value))
   const mustChangePassword = computed(() => Boolean(user.value?.must_change_password))
 
   function hasRole(role: string): boolean {
+    if (role === 'SYSTEM_ADMIN' && isRestrictedToken.value) return false
     return roles.value.includes(role)
   }
 
@@ -33,11 +40,13 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   /**
-   * 平台级权限（ARCH-001 §3.3）：仅看 /auth/me 返回的平台权限集（PLATFORM 作用域权限码），
+   * 平台级权限（ARCH-001 §3.5）：仅看 /auth/me 返回的平台权限集（PLATFORM 作用域权限码），
    * 不与任何项目权限合并；平台导航 / 平台页面统一使用本判定。
+   * 受限 PAT 永远不展示平台管理入口（R1-A04）。
    */
   function canPlatform(code: string): boolean {
-    return permissions.value.has(code)
+    if (isRestrictedToken.value) return false
+    return isAdmin.value || permissions.value.has(code)
   }
 
   function canAny(codes: string[]): boolean {
@@ -51,7 +60,7 @@ export const useAuthStore = defineStore('auth', () => {
       const result = await api.login(name, password)
       setToken(result.access_token)
       token.value = result.access_token
-      user.value = result.user
+      user.value = { ...result.user }
       username.value = result.user.username
       loaded.value = true
       localStorage.setItem(CURRENT_USER_KEY, result.user.username)
@@ -121,6 +130,7 @@ export const useAuthStore = defineStore('auth', () => {
         const profile = await api.me()
         if (gen !== sessionGen || !token.value) return
         user.value = {
+          ...profile,
           id: profile.id,
           username: profile.username,
           display_name: profile.display_name,
@@ -143,7 +153,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function applyProfile(profile: UserProfile): void {
-    user.value = profile
+    user.value = { ...profile }
     username.value = profile.username
     loaded.value = true
     localStorage.setItem(CURRENT_USER_KEY, profile.username)
@@ -172,6 +182,7 @@ export const useAuthStore = defineStore('auth', () => {
     roles,
     permissions,
     isAdmin,
+    isRestrictedToken,
     mustChangePassword,
     loading,
     loaded,

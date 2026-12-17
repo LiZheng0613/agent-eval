@@ -27,6 +27,8 @@ export interface RequestOptions {
   body?: unknown
   formData?: FormData
   signal?: AbortSignal
+  /** R1-D01：Onboarding / 全局审批等免项目请求不携带任何陈旧 X-Project-Id 头。 */
+  skipProjectHeader?: boolean
 }
 
 export function getToken(): string | null {
@@ -195,7 +197,7 @@ export async function request<T>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    ...projectHeader(path, options.query),
+    ...(options.skipProjectHeader ? {} : projectHeader(path, options.query)),
   }
   const token = getToken()
   rejectExpiredToken(token, path)
@@ -242,6 +244,20 @@ export const http = {
   delete: <T>(path: string) => request<T>('DELETE', path),
   upload: <T>(path: string, formData: FormData, query?: Record<string, QueryValue>) =>
     request<T>('POST', path, { formData, query }),
+}
+
+/** 不携带任何 X-Project-Id 的平台/Onboarding 请求（R1-D01 严格校验配套）。 */
+export const platformHttp = {
+  get: <T>(path: string, query?: Record<string, QueryValue>, signal?: AbortSignal) =>
+    request<T>('GET', path, { query, signal, skipProjectHeader: true }),
+  post: <T>(path: string, body?: unknown, query?: Record<string, QueryValue>) =>
+    request<T>('POST', path, { body, query, skipProjectHeader: true }),
+  put: <T>(path: string, body?: unknown) =>
+    request<T>('PUT', path, { body, skipProjectHeader: true }),
+  patch: <T>(path: string, body?: unknown) =>
+    request<T>('PATCH', path, { body, skipProjectHeader: true }),
+  delete: <T>(path: string) =>
+    request<T>('DELETE', path, { skipProjectHeader: true }),
 }
 
 /** 生成带 token 的 WebSocket 地址（开发环境走 Vite 代理）。

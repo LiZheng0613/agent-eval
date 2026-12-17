@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { createPinia } from 'pinia'
+import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 const analytics = {
@@ -142,5 +142,56 @@ describe('BatchFailureAnalytics', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('受影响用例')
     expect(wrapper.text()).toContain('CASE-11')
+  })
+
+  it('R1-A32：去任务视图统一走 buildTriageProcessingQuery 并携带 triage_* 过滤条件', async () => {
+    const BatchFailureAnalytics = (
+      await import('../../src/views/components/BatchFailureAnalytics.vue')
+    ).default
+    const { useAuthStore } = await import('../../src/stores/auth')
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/p/:projectCode/dashboard', name: 'dashboard', component: { template: '<div />' } },
+        { path: '/p/:projectCode/tasks/:id', name: 'task-detail', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/p/demo/dashboard')
+    await router.isReady()
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useAuthStore().applyProfile({
+      id: 1,
+      username: 'admin',
+      display_name: '管理员',
+      roles: ['SYSTEM_ADMIN'],
+      permissions: [],
+      must_change_password: false,
+    })
+    const wrapper = mount(BatchFailureAnalytics, {
+      global: {
+        plugins: [pinia, router],
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    await wrapper.find('tbody tr').trigger('click')
+    await flushPromises()
+    const button = wrapper.findAll('button').find((item) => item.text().includes('去任务视图'))
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('task-detail')
+    expect(router.currentRoute.value.params.id).toBe('101')
+    expect(router.currentRoute.value.query).toMatchObject({
+      tab: 'processing',
+      triage_view: 'board',
+      triage_issue_type: 'SYSTEM',
+      triage_error_code: 'HTTP 504',
+      triage_tag: '支付',
+    })
+    expect(router.currentRoute.value.query.triage_keyword).toBeUndefined()
+    expect('issue_type' in router.currentRoute.value.query).toBe(false)
+    expect('keyword' in router.currentRoute.value.query).toBe(false)
   })
 })

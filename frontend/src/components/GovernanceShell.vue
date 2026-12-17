@@ -23,17 +23,17 @@ const useWorkbenchShell = computed(
   () => workspace.projects.length > 0 || auth.isAdmin,
 )
 const showMultiProjectOverview = computed(
-  () => auth.isAdmin || workspace.multiProjectView,
+  () => !auth.isRestrictedToken && (auth.isAdmin || workspace.multiProjectView),
 )
 const showPlatformAudit = computed(
-  () => auth.can('audit:read') || auth.can('user:read') || auth.can('role:read'),
+  () => auth.canPlatform('audit:read') || auth.canPlatform('user:read') || auth.canPlatform('role:read'),
 )
 const showPlatformOps = computed(
-  () => auth.can('ops:workers:read') || auth.can('ops:platform:read') || auth.can('grader:run'),
+  () => auth.canPlatform('ops:workers:read') || auth.canPlatform('ops:platform:read') || auth.canPlatform('grader:run'),
 )
 const platformAuditPath = computed(() => {
-  if (auth.can('user:read')) return '/admin/users'
-  if (auth.can('role:read')) return '/admin/roles'
+  if (auth.canPlatform('user:read')) return '/admin/users'
+  if (auth.canPlatform('role:read')) return '/admin/roles'
   return '/admin/audit'
 })
 const tokensOpen = computed({

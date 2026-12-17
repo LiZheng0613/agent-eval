@@ -155,7 +155,18 @@ vi.mock('../../src/api/onboarding', () => ({
 }))
 
 vi.mock('../../src/api/client', () => ({
-  ApiError: class ApiError extends Error {},
+  AUTH_EXPIRED_MESSAGE: '登录已过期，请重新登录',
+  ApiError: class ApiError extends Error {
+    status = 0
+    code = ''
+    detail: unknown = null
+    constructor(status?: number, code?: string, message?: string, detail?: unknown) {
+      super(message ?? '')
+      if (status !== undefined) this.status = status
+      if (code !== undefined) this.code = code
+      this.detail = detail ?? null
+    }
+  },
   getToken: () => mocks.token,
   setToken: vi.fn(),
   openWebSocket: mocks.openWebSocket,
@@ -251,6 +262,8 @@ describe('ARCH-007 PersonalCenterView', () => {
     vi.mocked(api.notifications.inbox).mockImplementation(async () => mocks.inbox)
     vi.mocked(api.notifications.saveMatrix).mockClear()
     vi.mocked(api.notifications.createChannel).mockClear()
+    vi.mocked(api.notifications.updateChannel).mockClear()
+    vi.mocked(api.notifications.channels).mockClear()
     vi.mocked(api.notifications.markRead).mockClear()
     document.body.innerHTML = ''
   })
@@ -619,5 +632,210 @@ describe('ARCH-007 PersonalCenterView', () => {
     expect(mocks.openWebSocket).toHaveBeenCalledTimes(1)
     mocks.token = 'test-token'
     disconnect()
+  })
+
+  it('R1-A37 订阅矩阵遵循 catalog default_inbox/default_websocket，不强制开启默认关闭事件', async () => {
+    vi.mocked(api.notifications.catalog).mockResolvedValueOnce({
+      ...mocks.catalog,
+      groups: [
+        {
+          category: 'TASK',
+          label: '批量任务',
+          events: [
+            {
+              ...mocks.catalog.groups[0].events[0],
+              event_type: 'task.completed',
+              display_name: '批量任务完成',
+              default_inbox: true,
+              default_websocket: true,
+            },
+          ],
+        },
+        {
+          category: 'QUALITY',
+          label: '质量告警',
+          events: [
+            {
+              ...mocks.catalog.groups[0].events[0],
+              category: 'QUALITY',
+              category_label: '质量告警',
+              event_type: 'quality.pass_rate_drop',
+              display_name: '通过率骤降告警',
+              default_inbox: false,
+              default_websocket: false,
+            },
+          ],
+        },
+      ],
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    const matrixTab = wrapper.findAll('button').find((button) => button.text() === '订阅与推送开关')
+    await matrixTab!.trigger('click')
+    await flushPromises()
+    const qualityInbox = wrapper.find('input[aria-label="通过率骤降告警 站内通知"]')
+    const qualityWs = wrapper.find('input[aria-label="通过率骤降告警 实时推送"]')
+    const taskInbox = wrapper.find('input[aria-label="批量任务完成 站内通知"]')
+    expect((qualityInbox.element as HTMLInputElement).checked).toBe(false)
+    expect((qualityWs.element as HTMLInputElement).checked).toBe(false)
+    expect((taskInbox.element as HTMLInputElement).checked).toBe(true)
+
+    const save = wrapper.findAll('button').find((button) => button.text() === '保存矩阵')
+    await save!.trigger('click')
+    await flushPromises()
+    const rows = vi.mocked(api.notifications.saveMatrix).mock.calls[0][0] as Array<Record<string, unknown>>
+    expect(
+      rows.find((row) => row.event_type === 'quality.pass_rate_drop' && row.target_kind === 'INBOX')?.enabled,
+    ).toBe(false)
+    expect(
+      rows.find((row) => row.event_type === 'quality.pass_rate_drop' && row.target_kind === 'WEBSOCKET')?.enabled,
+    ).toBe(false)
+    expect(
+      rows.find((row) => row.event_type === 'task.completed' && row.target_kind === 'INBOX')?.enabled,
+    ).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('R1-D10 编辑通道：未修改脱敏 URL 不回传，局部改掩码 URL 阻止保存并提示，完整新 URL 可提交', async () => {
+    const maskedUrl = 'https://example.com/hook?access_token=***'
+    const channel = {
+      id: 21,
+      name: '掩码通道',
+      channel_type: 'GENERIC_WEBHOOK',
+      is_active: true,
+      config: { url: maskedUrl, method: 'POST', headers: { Authorization: '***' } },
+      quiet_hours: null,
+      last_test_at: null,
+      last_test_status: null,
+      last_error: null,
+      created_at: '2026-12-06T00:00:00',
+      updated_at: '2026-12-06T00:00:00',
+    }
+    vi.mocked(api.notifications.channels).mockResolvedValueOnce([channel])
+    const wrapper = mountView()
+    await flushPromises()
+    await openChannelTab(wrapper)
+    const card = wrapper.findAll('button').find((button) => button.text().includes('掩码通道'))
+    await card!.trigger('click')
+    await flushPromises()
+    const dialog = modalElement()!
+    expect(dialog.textContent).toContain('含脱敏占位符')
+    const urlInput = dialog.querySelector('input[placeholder="https://example.com/webhook"]') as HTMLInputElement
+    expect(urlInput.value).toBe(maskedUrl)
+
+    // 保持原值保存：config 不包含 url（后端保留原存储 URL）。
+    modalButton('保存通道')!.click()
+    await flushPromises()
+    expect(api.notifications.updateChannel).toHaveBeenCalledTimes(1)
+    const unchangedPayload = vi.mocked(api.notifications.updateChannel).mock.calls[0][1] as Record<string, unknown>
+    const unchangedConfig = unchangedPayload.config as Record<string, unknown>
+    expect('url' in unchangedConfig).toBe(false)
+    expect(unchangedConfig.headers).toEqual({ Authorization: '***' })
+    wrapper.unmount()
+
+    // 局部修改掩码 URL：阻止提交并提示。
+    vi.mocked(api.notifications.updateChannel).mockClear()
+    vi.mocked(api.notifications.channels).mockResolvedValueOnce([channel])
+    const wrapper2 = mountView()
+    await flushPromises()
+    await openChannelTab(wrapper2)
+    const card2 = wrapper2.findAll('button').find((button) => button.text().includes('掩码通道'))
+    await card2!.trigger('click')
+    await flushPromises()
+    const dialog2 = modalElement()!
+    const urlInput2 = dialog2.querySelector('input[placeholder="https://example.com/webhook"]') as HTMLInputElement
+    setNativeValue(urlInput2, 'https://evil.example.com/hook?access_token=***')
+    await flushPromises()
+    modalButton('保存通道')!.click()
+    await flushPromises()
+    expect(api.notifications.updateChannel).not.toHaveBeenCalled()
+    wrapper2.unmount()
+
+    // 重新输入完整新 URL：允许提交。
+    vi.mocked(api.notifications.channels).mockResolvedValueOnce([channel])
+    const wrapper3 = mountView()
+    await flushPromises()
+    await openChannelTab(wrapper3)
+    const card3 = wrapper3.findAll('button').find((button) => button.text().includes('掩码通道'))
+    await card3!.trigger('click')
+    await flushPromises()
+    const dialog3 = modalElement()!
+    const urlInput3 = dialog3.querySelector('input[placeholder="https://example.com/webhook"]') as HTMLInputElement
+    setNativeValue(urlInput3, 'https://new.example.com/hook?access_token=real-token')
+    await flushPromises()
+    modalButton('保存通道')!.click()
+    await flushPromises()
+    expect(api.notifications.updateChannel).toHaveBeenCalledTimes(1)
+    const changedPayload = vi.mocked(api.notifications.updateChannel).mock.calls[0][1] as Record<string, unknown>
+    expect((changedPayload.config as Record<string, unknown>).url).toBe(
+      'https://new.example.com/hook?access_token=real-token',
+    )
+    wrapper3.unmount()
+  })
+
+  it('R1-D10 编辑通道：headers 删除 key 真实提交删除，保留 *** 值沿用原密文', async () => {
+    const channel = {
+      id: 22,
+      name: '请求头通道',
+      channel_type: 'GENERIC_WEBHOOK',
+      is_active: true,
+      config: {
+        url: 'https://example.com/hook',
+        method: 'POST',
+        headers: { Authorization: '***', 'X-Trace': 'old' },
+      },
+      quiet_hours: null,
+      last_test_at: null,
+      last_test_status: null,
+      last_error: null,
+      created_at: '2026-12-06T00:00:00',
+      updated_at: '2026-12-06T00:00:00',
+    }
+    vi.mocked(api.notifications.channels).mockResolvedValueOnce([channel])
+    const wrapper = mountView()
+    await flushPromises()
+    await openChannelTab(wrapper)
+    const card = wrapper.findAll('button').find((button) => button.text().includes('请求头通道'))
+    await card!.trigger('click')
+    await flushPromises()
+    const dialog = modalElement()!
+    expect(dialog.textContent).toContain('删除 JSON 中的某个 key')
+    const headersTextarea = Array.from(dialog.querySelectorAll('textarea')).find((el) =>
+      el.placeholder.includes('Authorization'),
+    ) as HTMLTextAreaElement
+    expect(headersTextarea.value).toContain('Authorization')
+    // 删除 Authorization，仅保留新的 X-Trace；提交字典不含 Authorization。
+    setNativeValue(headersTextarea, '{"X-Trace":"new"}')
+    await flushPromises()
+    modalButton('保存通道')!.click()
+    await flushPromises()
+    expect(api.notifications.updateChannel).toHaveBeenCalledTimes(1)
+    const payload = vi.mocked(api.notifications.updateChannel).mock.calls[0][1] as Record<string, unknown>
+    expect((payload.config as Record<string, unknown>).headers).toEqual({ 'X-Trace': 'new' })
+    wrapper.unmount()
+
+    // 保留 *** 值：原样提交给后端以沿用密文。
+    vi.mocked(api.notifications.updateChannel).mockClear()
+    vi.mocked(api.notifications.channels).mockResolvedValueOnce([channel])
+    const wrapper2 = mountView()
+    await flushPromises()
+    await openChannelTab(wrapper2)
+    const card2 = wrapper2.findAll('button').find((button) => button.text().includes('请求头通道'))
+    await card2!.trigger('click')
+    await flushPromises()
+    const dialog2 = modalElement()!
+    const headers2 = Array.from(dialog2.querySelectorAll('textarea')).find((el) =>
+      el.placeholder.includes('Authorization'),
+    ) as HTMLTextAreaElement
+    setNativeValue(headers2, '{"Authorization":"***","X-Trace":"new"}')
+    await flushPromises()
+    modalButton('保存通道')!.click()
+    await flushPromises()
+    const payload2 = vi.mocked(api.notifications.updateChannel).mock.calls[0][1] as Record<string, unknown>
+    expect((payload2.config as Record<string, unknown>).headers).toEqual({
+      Authorization: '***',
+      'X-Trace': 'new',
+    })
+    wrapper2.unmount()
   })
 })

@@ -4,7 +4,7 @@ import { api } from '../../api'
 import ScopeBadge from '../../components/ScopeBadge.vue'
 import UserSearchSelect from '../../components/UserSearchSelect.vue'
 import { ENV_RUNTIME_VARS } from '../../utils/templateVariables'
-import { clearMissingCustomFields } from '../../utils/caseWorkbench'
+import { clearMissingCustomFields, filterActiveCustomFields } from '../../utils/caseWorkbench'
 import type {
   AnswerEnvelope,
   CaseAIDraft,
@@ -1304,7 +1304,8 @@ function resetForm(): void {
       : source
         ? source.environment_id ?? null
         : props.environments[0]?.id ?? null
-  form.custom_fields = { ...(source?.custom_fields ?? {}) }
+  // R1-A08：编辑/复制时过滤掉已停用/软删字段的历史值，避免回传触发 422。
+  form.custom_fields = filterActiveCustomFields(source?.custom_fields, props.fields)
   form.query = source?.query ?? ''
   form.expected_answer = source?.expected_answer ?? ''
   rulesFromCase(source?.expected_rules)
@@ -1667,7 +1668,7 @@ function buildPayload(): CasePayload | null {
     priority: form.priority,
     tags: reuseListIfUnchanged(copySource.value?.tags, form.tagsText),
     environment_id: form.environment_id,
-    custom_fields: { ...form.custom_fields },
+    custom_fields: filterActiveCustomFields(form.custom_fields, props.fields),
     request_variables: requestVariables,
     max_turns: form.maxTurns,
     simulator_template_id: form.simulator_template_id,

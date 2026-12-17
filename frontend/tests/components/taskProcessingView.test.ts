@@ -195,4 +195,47 @@ describe('TaskProcessingView', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('处理记录')
   })
+
+  it('R1-A32 / R1-A33：解析 triage_* 过滤条件并透传到 triage items 请求', async () => {
+    const { api } = await import('../../src/api')
+    const TaskProcessingView = (await import('../../src/views/components/TaskProcessingView.vue')).default
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
+    })
+    await router.push(
+      '/p/demo/tasks/1?tab=processing&triage_view=board&triage_issue_type=UNKNOWN&triage_error_code=BUSINESS&triage_tag=支付&triage_keyword=超时',
+    )
+    await router.isReady()
+    vi.mocked(api.tasks.triageItems).mockClear()
+    const wrapper = mount(TaskProcessingView, {
+      props: {
+        task: {
+          id: 1,
+          code: 'TASK-1',
+          name: '演示任务',
+          status: 'COMPLETED',
+          total_cases: 2,
+          fail_count: 2,
+          error_count: 0,
+          max_turns_count: 0,
+        } as never,
+      },
+      global: {
+        plugins: [createPinia(), router],
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    expect(api.tasks.triageItems).toHaveBeenCalled()
+    const calls = vi.mocked(api.tasks.triageItems).mock.calls
+    expect(calls[0][0]).toBe(1)
+    expect(calls[0][1]).toMatchObject({
+      issue_type: 'UNKNOWN',
+      error_code: 'BUSINESS',
+      tag: '支付',
+      keyword: '超时',
+    })
+    wrapper.unmount()
+  })
 })

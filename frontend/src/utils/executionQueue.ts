@@ -25,6 +25,7 @@ export interface TriageQueueQuery {
   assignee: string
   issue_type: string
   issue_type_unset: boolean
+  error_code: string
   tag: string
   tag_unset: boolean
   priority: string
@@ -38,6 +39,7 @@ export const DEFAULT_TRIAGE_QUEUE_QUERY: TriageQueueQuery = {
   assignee: '',
   issue_type: '',
   issue_type_unset: false,
+  error_code: '',
   tag: '',
   tag_unset: false,
   priority: '',
@@ -285,6 +287,12 @@ export function normalizeTriageQueueQuery(
       rawQuery.triage_issue_type_unset !== undefined
         ? ['1', 'true'].includes(first(rawQuery.triage_issue_type_unset).toLowerCase())
         : Boolean(input.issue_type_unset),
+    error_code: (
+      first(rawQuery.triage_error_code) ||
+      first(rawQuery.error_code) ||
+      input.error_code ||
+      ''
+    ).trim().slice(0, 100),
     tag: (first(rawQuery.triage_tag) || input.tag || '').trim().slice(0, 100),
     tag_unset:
       rawQuery.triage_tag_unset !== undefined
@@ -307,6 +315,7 @@ export function triageQueueQuerySignature(query: TriageQueueQuery): string {
     normalized.assignee,
     normalized.issue_type,
     normalized.issue_type_unset,
+    normalized.error_code,
     normalized.tag,
     normalized.tag_unset,
     normalized.priority,
@@ -423,6 +432,7 @@ export function buildTriageProcessingQuery(
   if (query.assignee) result.triage_assignee = query.assignee
   if (query.issue_type) result.triage_issue_type = query.issue_type
   if (query.issue_type_unset) result.triage_issue_type_unset = '1'
+  if (query.error_code) result.triage_error_code = query.error_code
   if (query.tag) result.triage_tag = query.tag
   if (query.tag_unset) result.triage_tag_unset = '1'
   if (query.priority) result.triage_priority = query.priority
@@ -518,6 +528,7 @@ export function triageQueueApiQuery(query: TriageQueueQuery): {
   assignee: string | undefined
   issue_type: string | undefined
   issue_type_unset: boolean | undefined
+  error_code: string | undefined
   tag: string | undefined
   tag_unset: boolean | undefined
   priority: string | undefined
@@ -531,6 +542,7 @@ export function triageQueueApiQuery(query: TriageQueueQuery): {
     assignee: normalized.assignee || undefined,
     issue_type: normalized.issue_type || undefined,
     issue_type_unset: normalized.issue_type_unset || undefined,
+    error_code: normalized.error_code || undefined,
     tag: normalized.tag || undefined,
     tag_unset: normalized.tag_unset || undefined,
     priority: normalized.priority || undefined,

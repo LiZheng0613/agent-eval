@@ -14,6 +14,7 @@ import type { BreadcrumbItem } from '../stores/breadcrumb'
 import type { NotificationDeliveryItem } from '../types'
 import { useNotificationStream } from '../composables/useNotificationStream'
 import { APP_NAME, buildDocumentTitle } from '../utils/branding'
+import { notificationLink } from '../utils/notificationLink'
 import { viewScopeKey as buildViewScopeKey } from '../utils/viewScope'
 import { projectCrumbPath, projectNavPath } from '../utils/projectNav'
 import { firstAdminAccessPath, firstProjectEntryPath } from '../utils/accessibleRoute'
@@ -154,37 +155,6 @@ async function markAllNotificationsRead(): Promise<void> {
   } catch {
     // 静默失败
   }
-}
-
-function safeDeepLink(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const link = value.trim()
-  // SEC-06：只允许站内相对路径，拒绝 //evil.com、javascript: 等协议注入。
-  if (!link.startsWith('/') || link.startsWith('//') || link.includes('\\')) return null
-  return link
-}
-
-function notificationLink(item: NotificationDeliveryItem): string {
-  // ARCH-009 §8.1：优先使用后端 payload.deep_link，直达全局 /approvals?id={id}。
-  const deepLink = safeDeepLink(item.payload?.deep_link)
-  if (deepLink) return deepLink
-  const prefix = item.project_code ? `/p/${item.project_code}` : ''
-  if (item.event_type.startsWith('task.')) return `${prefix}/tasks/${item.resource_id ?? ''}`
-  if (item.event_type.startsWith('approval.')) {
-    const id = Number(item.resource_id)
-    return Number.isFinite(id) && id > 0 ? `/approvals?id=${id}` : '/approvals'
-  }
-  if (item.event_type.includes('case_promotion') || item.event_type.includes('case_transfer')) {
-    return '/approvals?category=CASE'
-  }
-  if (item.event_type.startsWith('telemetry.')) {
-    const execId = Number(item.resource_id)
-    if (Number.isFinite(execId) && execId > 0) {
-      return `${prefix}/traces/${execId}?execution=${execId}`
-    }
-    return `${prefix}/settings?tab=telemetry`
-  }
-  return '/me'
 }
 
 /**
@@ -421,6 +391,9 @@ const navItems: NavItem[] = [
 const showMultiProjectOverview = computed(
   () => auth.isAdmin || workspace.multiProjectView,
 )
+const canShowMultiProjectOverview = computed(
+  () => !auth.isRestrictedToken && showMultiProjectOverview.value,
+)
 
 /** 项目内导航显式拼接当前 Tab 的项目前缀，不再依赖 localStorage 记忆做裸路径重定向（防跨 Tab 串台）。 */
 function navPath(item: NavItem): string {
@@ -435,7 +408,7 @@ function navPath(item: NavItem): string {
 const visibleNavItems = computed(() =>
   navItems.filter((item) => {
     if (item.adminOnly && !auth.isAdmin) return false
-    if (item.multiProject && !showMultiProjectOverview.value) return false
+    if (item.multiProject && !canShowMultiProjectOverview.value) return false
     if (item.scope === 'project' && !workspace.currentProject) return false
     // 平台导航只看平台权限；项目导航只看当前项目的有效权限（系统管理员全量放行）
     const has = (code: string) =>

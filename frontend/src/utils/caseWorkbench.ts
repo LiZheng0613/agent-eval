@@ -368,7 +368,7 @@ export function buildColumnCatalog(fields: CaseFieldDefinition[]): CaseColumnDes
       key: `custom:${field.key}`,
       label: field.label,
       valueType: customFieldValueType(field),
-      filterControl: field.field_type === 'SELECT' ? 'select' : 'text',
+      filterControl: customFieldControl(field),
       supportsGrouping: true,
       supportsSorting: false,
       supportsFacet: true,
@@ -619,6 +619,28 @@ export function clearMissingCustomFields(
   return custom
 }
 
+/**
+ * 编辑 / 复制用例时按当前启用的自定义字段目录过滤取值（R1-A08）。
+ * 软删除 / 停用字段不在 `/cases/fields` 目录中，历史值不再回传，避免触发后端
+ * “字段已停用，不能写入”的 422；后端未收到该 key 时会保留历史值不丢失。
+ */
+export function filterActiveCustomFields(
+  customFields: Record<string, unknown> | null | undefined,
+  fields: Pick<CaseFieldDefinition, 'key' | 'deleted_at' | 'is_active'>[] | null | undefined,
+): Record<string, unknown> {
+  const custom = { ...(customFields ?? {}) }
+  if (!Array.isArray(fields)) return custom
+  const activeKeys = new Set(
+    fields
+      .filter((field) => !field.deleted_at && field.is_active !== false)
+      .map((field) => field.key),
+  )
+  for (const key of Object.keys(custom)) {
+    if (!activeKeys.has(key)) delete custom[key]
+  }
+  return custom
+}
+
 function setFilterValue(
   filters: CaseRuntimeFilters,
   field: string,
@@ -704,7 +726,18 @@ export function applyFacetSelection(
       : ''
   } else if (field === 'owner') next.owner = sentinel
   else if (field === 'case_type') next.customFilters.case_type = value
-  else if (field.startsWith('custom:')) next.customFilters[field.slice(7)] = sentinel
+  else if (field.startsWith('custom:')) {
+    const key = field.slice(7)
+    // R1-A09：MULTI_SELECT 分面返回 JSON 数组文本（如 ["A"]），必须还原为数组提交；
+    // 单选 / 文本分面仍是普通字符串（如 "A"）。
+    const parts = facetValueParts(value)
+    if (parts) {
+      if (parts.length) next.customFilters[key] = parts
+      else delete next.customFilters[key]
+    } else {
+      next.customFilters[key] = sentinel
+    }
+  }
   return next
 }
 

@@ -510,4 +510,37 @@ describe('ARCH-010 v2 工作台组件', () => {
     expect(text).toContain('账单')
     expect(text).not.toContain('bill')
   })
+
+  it('R1-A44 视图设置抽屉支持 Esc 关闭、aria-modal 与嵌套弹层 Esc 层级', async () => {
+    const wrapper = mountComponent(CaseViewSettingsDrawer, {
+      modelValue: true,
+      config: defaultWorkbenchConfig(),
+      views: [],
+      activeViewId: null,
+      defaultViewId: null,
+      dirty: false,
+      canUpdate: true,
+      columnCatalog: [descriptor({ key: 'code' })],
+      filterCatalog: [{ key: 'keyword', label: '关键词搜索', control: 'text' }],
+      saving: false,
+    })
+    const dialog = wrapper.find('[role="dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.attributes('aria-modal')).toBe('true')
+    expect(dialog.attributes('tabindex')).toBe('-1')
+
+    // 上层 BaseModal / 确认框存在时，Esc 不得关闭抽屉。
+    const higher = document.createElement('div')
+    higher.setAttribute('role', 'dialog')
+    higher.setAttribute('aria-modal', 'true')
+    document.body.appendChild(higher)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.emitted('minimize')).toBeUndefined()
+    higher.remove()
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.emitted('minimize')).toHaveLength(1)
+  })
 })

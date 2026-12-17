@@ -66,6 +66,7 @@ const view = ref<'board' | 'table' | 'people' | 'clusters'>(
 const stage = ref(INITIAL_TRIAGE_ROUTE.query.stage)
 const assignee = ref(INITIAL_TRIAGE_ROUTE.query.assignee)
 const issueType = ref(INITIAL_TRIAGE_ROUTE.query.issue_type)
+const errorCode = ref(INITIAL_TRIAGE_ROUTE.query.error_code)
 const clusterTag = ref(INITIAL_TRIAGE_ROUTE.query.tag)
 const clusterTagUnset = ref(INITIAL_TRIAGE_ROUTE.query.tag_unset)
 const clusterIssueUnset = ref(INITIAL_TRIAGE_ROUTE.query.issue_type_unset)
@@ -239,6 +240,7 @@ function currentTriageQuery(): TriageQueueQuery {
     assignee: assignee.value,
     issue_type: issueType.value,
     issue_type_unset: clusterIssueUnset.value,
+    error_code: errorCode.value,
     tag: clusterTag.value,
     tag_unset: clusterTagUnset.value,
     priority: priority.value,
@@ -261,6 +263,7 @@ function applyTriageRoute(): void {
   assignee.value = parsed.query.assignee
   issueType.value = parsed.query.issue_type
   clusterIssueUnset.value = parsed.query.issue_type_unset
+  errorCode.value = parsed.query.error_code
   clusterTag.value = parsed.query.tag
   clusterTagUnset.value = parsed.query.tag_unset
   priority.value = parsed.query.priority
@@ -327,6 +330,7 @@ function triageBaseQuery(): {
   assignee: string | undefined
   issue_type: string | undefined
   issue_type_unset: boolean | undefined
+  error_code: string | undefined
   tag: string | undefined
   tag_unset: boolean | undefined
   priority: string | undefined
@@ -338,6 +342,7 @@ function triageBaseQuery(): {
     assignee: assignee.value || undefined,
     issue_type: issueType.value || undefined,
     issue_type_unset: clusterIssueUnset.value || undefined,
+    error_code: errorCode.value || undefined,
     tag: clusterTag.value || undefined,
     tag_unset: clusterTagUnset.value || undefined,
     priority: priority.value || undefined,
@@ -498,6 +503,7 @@ function resetFilters(): void {
   stage.value = ''
   assignee.value = ''
   issueType.value = ''
+  errorCode.value = ''
   clusterTag.value = ''
   clusterTagUnset.value = false
   clusterIssueUnset.value = false
@@ -861,9 +867,15 @@ function clearTagFilter(): void {
   applyFilters()
 }
 
+function clearErrorCodeFilter(): void {
+  errorCode.value = ''
+  applyFilters()
+}
+
 function openCluster(cluster: TriageCluster): void {
   issueType.value = cluster.issue_type || ''
   clusterIssueUnset.value = !cluster.issue_type
+  errorCode.value = ''
   clusterTag.value = cluster.tag || ''
   clusterTagUnset.value = !cluster.tag
   keyword.value = ''
@@ -1124,6 +1136,9 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
       </select>
       <button v-if="clusterTag || clusterTagUnset" class="tag border-indigo-200 bg-indigo-50 text-indigo-700" :aria-label="`清除标签筛选 ${clusterTag || '未打标签'}`" @click="clearTagFilter">
         {{ clusterTag ? `#${clusterTag}` : '未打标签' }} ✕
+      </button>
+      <button v-if="errorCode" class="tag border-rose-200 bg-rose-50 text-rose-700" :aria-label="`清除错误码筛选 ${errorCode}`" @click="clearErrorCodeFilter">
+        错误码 {{ errorCode }} ✕
       </button>
       <button
         class="px-3 py-2 text-sm"

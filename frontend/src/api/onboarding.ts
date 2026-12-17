@@ -2,7 +2,7 @@
  * ARCH-001 新增 API：自助注册、个人 MCP 令牌、入驻引导、多领域总览、聚合审批、
  * 业务域成员 / 邀请码 / 新域注册、环境跨阶段协作与 L2 资产协作。
  */
-import { http } from './client'
+import { http, platformHttp } from './client'
 import type {
   ApiTokenItem,
   AssetImpact,
@@ -45,22 +45,56 @@ export interface TokenCreatePayload {
   expires_in_days?: number | null
 }
 
+/** R1-A42 / R1-D11：我的申请记录只包含入组 / 升权类审批，新项目注册独立展示。 */
+export const JOIN_REQUEST_KINDS = [
+  'JOIN_PROJECT',
+  'UPGRADE_PROJECT_ROLE',
+  'JOIN_DOMAIN',
+  'UPGRADE_DOMAIN_ROLE',
+] as const
+
+const JOIN_REQUEST_KIND_SET = new Set<string>(JOIN_REQUEST_KINDS)
+const PROJECT_JOIN_KINDS = new Set(['JOIN_PROJECT', 'UPGRADE_PROJECT_ROLE'])
+const DOMAIN_JOIN_KINDS = new Set(['JOIN_DOMAIN', 'UPGRADE_DOMAIN_ROLE'])
+
+export function isJoinRequestKind(kind: string | null | undefined): boolean {
+  return Boolean(kind && JOIN_REQUEST_KIND_SET.has(kind))
+}
+
+function isDomainJoinKind(kind: string | null | undefined): boolean {
+  return Boolean(kind && DOMAIN_JOIN_KINDS.has(kind))
+}
+
+function mapJoinRequests(rows: ApprovalItem[] | null | undefined, kindFilter?: Set<string>): JoinRequestItem[] {
+  const seen = new Set<number>()
+  const result: JoinRequestItem[] = []
+  for (const row of rows ?? []) {
+    if (!row || !isJoinRequestKind(row.kind)) continue
+    if (kindFilter && !kindFilter.has(row.kind)) continue
+    if (seen.has(row.id)) continue
+    seen.add(row.id)
+    result.push(toJoinRequestItem(row))
+  }
+  return result
+}
+
 function toJoinRequestItem(row: ApprovalItem): JoinRequestItem {
   const detail = row.detail_summary ?? {} as Record<string, unknown>
+  const targetType = isDomainJoinKind(row.kind) || row.target_scope === 'DOMAIN' ? 'DOMAIN' : 'PROJECT'
   return {
     id: row.id,
-    target_type: row.target_scope === 'DOMAIN' ? 'DOMAIN' : 'PROJECT',
+    target_type: targetType,
     request_kind: row.kind.startsWith('UPGRADE') ? 'UPGRADE' : 'JOIN',
-    project_id: row.target_project_id,
-    domain_id: row.target_domain_id,
+    project_id: row.target_project_id ?? null,
+    domain_id: row.target_domain_id ?? null,
     user_id: row.requested_by_id ?? 0,
     requested_role_id: Number(detail.requested_role_id ?? 0),
     requested_role_code: detail.requested_role_code ? String(detail.requested_role_code) : undefined,
     approved_role_id: detail.approved_role_id ? Number(detail.approved_role_id) : null,
     reason: row.submit_note ?? row.summary,
-    status: row.status === 'CHANGES_REQUESTED' || row.status === 'STALE'
+    status: (row.status === 'CHANGES_REQUESTED' || row.status === 'STALE'
       ? 'PENDING'
-      : (row.status as JoinRequestItem['status']),
+      : (row.status as JoinRequestItem['status'])),
     reviewer_id: row.reviewer_id,
     review_comment: row.review_comment,
     reviewed_at: row.reviewed_at,
@@ -93,7 +127,7 @@ function toDomainRegistrationItem(row: ApprovalItem): DomainRegistrationItem {
 }
 
 async function userRegistrationApprovalId(userId: number): Promise<number> {
-  const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+  const data = await platformHttp.get<{ items: ApprovalItem[] }>('/approvals', {
     box: 'incoming',
     kind: 'USER_REGISTRATION',
     page_size: 200,
@@ -105,18 +139,18 @@ async function userRegistrationApprovalId(userId: number): Promise<number> {
 
 export const onboardingApi = {
   // ---- 自助注册 ----
-  registrationConfig: () => http.get<RegistrationConfig>('/auth/registration-config'),
-  register: (payload: RegisterPayload) => http.post<RegisterResult>('/auth/register', payload),
+  registrationConfig: () => platformHttp.get<RegistrationConfig>('/auth/registration-config'),
+  register: (payload: RegisterPayload) => platformHttp.post<RegisterResult>('/auth/register', payload),
 
   // ---- 个人 MCP / API 令牌 ----
   tokens: {
-    list: () => http.get<ApiTokenItem[]>('/auth/tokens'),
-    create: (payload: TokenCreatePayload) => http.post<ApiTokenItem & { token: string }>('/auth/tokens', payload),
-    revoke: (id: number) => http.delete<{ revoked: boolean }>(`/auth/tokens/${id}`),
+    list: () => platformHttp.get<ApiTokenItem[]>('/auth/tokens'),
+    create: (payload: TokenCreatePayload) => platformHttp.post<ApiTokenItem & { token: string }>('/auth/tokens', payload),
+    revoke: (id: number) => platformHttp.delete<{ revoked: boolean }>(`/auth/tokens/${id}`),
     /** 再次查看本人令牌明文（仅持有人；后端写审计日志） */
-    reveal: (id: number) => http.get<{ token: string; note: string }>(`/auth/tokens/${id}/secret`),
+    reveal: (id: number) => platformHttp.get<{ token: string; note: string }>(`/auth/tokens/${id}/secret`),
     scopes: (params: { scope_type: TokenScopeType; project_id?: number | null }) =>
-      http.get<TokenScopeOption[]>('/auth/tokens/scopes', params),
+      platformHttp.get<TokenScopeOption[]>('/auth/tokens/scopes', params),
   },
 
   // ---- 工作空间引导 ----
@@ -124,20 +158,20 @@ export const onboardingApi = {
     scope: 'PROJECT' | 'DOMAIN',
     context?: { projectId?: number; domainId?: number },
   ) =>
-    http.get<WorkspaceRole[]>('/workspaces/roles', {
+    platformHttp.get<WorkspaceRole[]>('/workspaces/roles', {
       scope,
       ...(context?.projectId ? { project_id: context.projectId } : {}),
       ...(context?.domainId ? { domain_id: context.domainId } : {}),
     }),
-  directory: () => http.get<WorkspaceDirectory>('/workspaces/directory'),
+  directory: () => platformHttp.get<WorkspaceDirectory>('/workspaces/directory'),
   /** 责任人 / 负责人模糊搜索：仅身份展示字段（项目只读成员可用）。 */
   userOptions: (projectId: number, keyword: string) =>
     http.get<UserOption[]>(`/workspaces/projects/${projectId}/user-options`, { keyword }),
-  domainsOverview: () => http.get<DomainsOverview>('/workspaces/domains/overview'),
+  domainsOverview: () => platformHttp.get<DomainsOverview>('/workspaces/domains/overview'),
   pendingApprovals: async () => {
     const [summary, incoming] = await Promise.all([
-      http.get<{ incoming_total: number; by_category?: Record<string, number> }>('/approvals/summary'),
-      http.get<{ items: ApprovalItem[]; total: number }>('/approvals', {
+      platformHttp.get<{ incoming_total: number; by_category?: Record<string, number> }>('/approvals/summary'),
+      platformHttp.get<{ items: ApprovalItem[]; total: number }>('/approvals', {
         box: 'incoming',
         category: 'ACCESS',
         status: 'PENDING',
@@ -146,12 +180,12 @@ export const onboardingApi = {
     ])
     const rows = incoming.items ?? []
     return {
-      projects: rows
-        .filter((row) => ['JOIN_PROJECT', 'UPGRADE_PROJECT_ROLE'].includes(row.kind))
-        .map(toJoinRequestItem),
-      domains: rows
-        .filter((row) => ['JOIN_DOMAIN', 'UPGRADE_DOMAIN_ROLE'].includes(row.kind))
-        .map(toJoinRequestItem),
+      projects: mapJoinRequests(
+        rows.filter((row) => PROJECT_JOIN_KINDS.has(row.kind)),
+      ),
+      domains: mapJoinRequests(
+        rows.filter((row) => DOMAIN_JOIN_KINDS.has(row.kind)),
+      ),
       domain_registrations: rows
         .filter((row) => row.kind === 'DOMAIN_REGISTRATION')
         .map(toDomainRegistrationItem),
@@ -179,7 +213,7 @@ export const onboardingApi = {
           : upgrade
             ? 'UPGRADE_DOMAIN_ROLE'
             : 'JOIN_DOMAIN'
-      const data = await http.post<{ created: ApprovalItem[]; count: number }>('/approvals', {
+      const data = await platformHttp.post<{ created: ApprovalItem[]; count: number }>('/approvals', {
         kind,
         project_id: payload.project_id ?? undefined,
         domain_id: payload.domain_id ?? undefined,
@@ -188,18 +222,26 @@ export const onboardingApi = {
         note: payload.reason,
       })
       const created = data.created ?? []
-      return { created: created.map(toJoinRequestItem), count: data.count }
+      return { created: mapJoinRequests(created), count: data.count }
     },
     mine: async () => {
-      const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+      const data = await platformHttp.get<{ items: ApprovalItem[] }>('/approvals', {
         box: 'outgoing',
         category: 'ACCESS',
         page_size: 200,
       })
-      return data.items.map(toJoinRequestItem)
+      // R1-A42：只保留入组/升权申请，排除 DOMAIN_REGISTRATION 新项目注册申请；
+      // 同时过滤目标 id 缺失的脏行，避免渲染 `#null`。
+      const valid = (data.items ?? []).filter((row) => {
+        if (!isJoinRequestKind(row.kind)) return false
+        if (PROJECT_JOIN_KINDS.has(row.kind)) return row.target_project_id != null
+        if (DOMAIN_JOIN_KINDS.has(row.kind)) return row.target_domain_id != null
+        return false
+      })
+      return mapJoinRequests(valid)
     },
     cancel: async (id: number) => {
-      await http.post(`/approvals/${id}/withdraw`, {})
+      await platformHttp.post(`/approvals/${id}/withdraw`, {})
       return { cancelled: true }
     },
     review: async (
@@ -207,48 +249,48 @@ export const onboardingApi = {
       payload: { action: 'approve' | 'reject'; approved_role_id?: number | null; comment?: string | null },
     ) => {
       if (payload.action === 'approve') {
-        const detail = await http.post<ApprovalItem>(`/approvals/${id}/approve`, {
+        const detail = await platformHttp.post<ApprovalItem>(`/approvals/${id}/approve`, {
           approved_role_id: payload.approved_role_id,
           comment: payload.comment,
         })
         return toJoinRequestItem(detail)
       }
-      const detail = await http.post<ApprovalItem>(`/approvals/${id}/reject`, {
+      const detail = await platformHttp.post<ApprovalItem>(`/approvals/${id}/reject`, {
         comment: payload.comment || '不同意该申请',
       })
       return toJoinRequestItem(detail)
     },
     forProject: async (projectId: number) => {
-      const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+      const data = await platformHttp.get<{ items: ApprovalItem[] }>('/approvals', {
         box: 'incoming',
         category: 'ACCESS',
         project_id: projectId,
         page_size: 200,
       })
-      return data.items.map(toJoinRequestItem)
+      return mapJoinRequests(data.items, PROJECT_JOIN_KINDS)
     },
     forDomain: async (domainId: number) => {
-      const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+      const data = await platformHttp.get<{ items: ApprovalItem[] }>('/approvals', {
         box: 'incoming',
         category: 'ACCESS',
         domain_id: domainId,
         page_size: 200,
       })
-      return data.items.map(toJoinRequestItem)
+      return mapJoinRequests(data.items, DOMAIN_JOIN_KINDS)
     },
   },
 
   // ---- 业务域成员 ----
   domainMembers: {
-    list: (domainId: number) => http.get<DomainMemberItem[]>(`/workspaces/domains/${domainId}/members`),
+    list: (domainId: number) => platformHttp.get<DomainMemberItem[]>(`/workspaces/domains/${domainId}/members`),
     candidates: (domainId: number, keyword: string) =>
-      http.get<MemberCandidate[]>(`/workspaces/domains/${domainId}/member-candidates`, { keyword }),
+      platformHttp.get<MemberCandidate[]>(`/workspaces/domains/${domainId}/member-candidates`, { keyword }),
     upsert: (domainId: number, payload: { user_id: number; role_id: number }) =>
-      http.post<{ id: number; role_code: string }>(`/workspaces/domains/${domainId}/members`, payload),
+      platformHttp.post<{ id: number; role_code: string }>(`/workspaces/domains/${domainId}/members`, payload),
     update: (domainId: number, memberId: number, payload: { role_id: number }) =>
-      http.patch<{ id: number; role_code: string }>(`/workspaces/domains/${domainId}/members/${memberId}`, payload),
+      platformHttp.patch<{ id: number; role_code: string }>(`/workspaces/domains/${domainId}/members/${memberId}`, payload),
     remove: (domainId: number, memberId: number) =>
-      http.delete<{ deleted: boolean }>(`/workspaces/domains/${domainId}/members/${memberId}`),
+      platformHttp.delete<{ deleted: boolean }>(`/workspaces/domains/${domainId}/members/${memberId}`),
   },
 
   // ---- 项目成员（直属 / 继承 + 候选搜索） ----
@@ -271,18 +313,18 @@ export const onboardingApi = {
       http.post<InviteItem>(`/workspaces/projects/${projectId}/invites`, payload),
     revokeForProject: (projectId: number, inviteId: number) =>
       http.delete<{ revoked: boolean }>(`/workspaces/projects/${projectId}/invites/${inviteId}`),
-    listForDomain: (domainId: number) => http.get<InviteItem[]>(`/workspaces/domains/${domainId}/invites`),
+    listForDomain: (domainId: number) => platformHttp.get<InviteItem[]>(`/workspaces/domains/${domainId}/invites`),
     createForDomain: (domainId: number, payload: { role_id: number; label?: string | null; max_uses?: number; expires_in_hours?: number | null }) =>
-      http.post<InviteItem>(`/workspaces/domains/${domainId}/invites`, payload),
+      platformHttp.post<InviteItem>(`/workspaces/domains/${domainId}/invites`, payload),
     revokeForDomain: (domainId: number, inviteId: number) =>
-      http.delete<{ revoked: boolean }>(`/workspaces/domains/${domainId}/invites/${inviteId}`),
-    redeem: (code: string) => http.post<{ target_type: string; role_code: string }>('/workspaces/invites/redeem', { code }),
+      platformHttp.delete<{ revoked: boolean }>(`/workspaces/domains/${domainId}/invites/${inviteId}`),
+    redeem: (code: string) => platformHttp.post<{ target_type: string; role_code: string }>('/workspaces/invites/redeem', { code }),
   },
 
   // ---- 新业务域注册（ARCH-009：统一走 /approvals） ----
   domainRegistrations: {
     create: async (payload: { domain_code: string; domain_name: string; description?: string | null; stages?: string[]; reason?: string | null }) => {
-      const data = await http.post<{ created: ApprovalItem[] }>('/approvals', {
+      const data = await platformHttp.post<{ created: ApprovalItem[] }>('/approvals', {
         kind: 'DOMAIN_REGISTRATION',
         domain_code: payload.domain_code,
         domain_name: payload.domain_name,
@@ -294,7 +336,7 @@ export const onboardingApi = {
       return toDomainRegistrationItem(created)
     },
     list: async (status?: string) => {
-      const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+      const data = await platformHttp.get<{ items: ApprovalItem[] }>('/approvals', {
         box: 'outgoing',
         category: 'ACCESS',
         kind: 'DOMAIN_REGISTRATION',
@@ -304,14 +346,14 @@ export const onboardingApi = {
       return data.items.map(toDomainRegistrationItem)
     },
     cancel: async (id: number) => {
-      await http.post(`/approvals/${id}/withdraw`, {})
+      await platformHttp.post(`/approvals/${id}/withdraw`, {})
       return { cancelled: true }
     },
     review: async (id: number, payload: { action: 'approve' | 'reject'; comment?: string | null }) => {
       const detail =
         payload.action === 'approve'
-          ? await http.post<ApprovalItem>(`/approvals/${id}/approve`, { comment: payload.comment })
-          : await http.post<ApprovalItem>(`/approvals/${id}/reject`, {
+          ? await platformHttp.post<ApprovalItem>(`/approvals/${id}/approve`, { comment: payload.comment })
+          : await platformHttp.post<ApprovalItem>(`/approvals/${id}/reject`, {
               comment: payload.comment || '不同意该注册申请',
             })
       return toDomainRegistrationItem(detail)
@@ -323,16 +365,16 @@ export const onboardingApi = {
     // 审批接口返回的是审批单（ApprovalItem），而非用户详情；调用方需重新拉取用户。
     approve: async (id: number) => {
       const approvalId = await userRegistrationApprovalId(id)
-      return http.post<ApprovalItem>(`/approvals/${approvalId}/approve`, {})
+      return platformHttp.post<ApprovalItem>(`/approvals/${approvalId}/approve`, {})
     },
     reject: async (id: number) => {
       const approvalId = await userRegistrationApprovalId(id)
-      return http.post<ApprovalItem>(`/approvals/${approvalId}/reject`, {
+      return platformHttp.post<ApprovalItem>(`/approvals/${approvalId}/reject`, {
         comment: '管理员拒绝该自助注册申请',
       })
     },
     setDomainRoles: (id: number, assignments: Array<{ domain_id: number; role_id: number }>) =>
-      http.put<SystemUserDetail>(`/users/${id}/domain-roles`, { assignments }),
+      platformHttp.put<SystemUserDetail>(`/users/${id}/domain-roles`, { assignments }),
   },
 
   // ---- 环境跨阶段协作 ----
@@ -354,17 +396,17 @@ export const onboardingApi = {
       id: number,
     ) => http.get<AssetImpact>(`/${kind}/${id}/impact`),
     fork: (
-      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'telemetry-providers',
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts' | 'telemetry-providers',
       id: number,
       payload?: { code?: string | null; name?: string | null },
     ) => http.post(`/${kind}/${id}/fork`, payload ?? {}),
     publish: (
-      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'telemetry-providers',
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts' | 'telemetry-providers',
       id: number,
       overwrite = false,
     ) => http.post(`/${kind}/${id}/publish-to-domain`, { overwrite_existing: overwrite }),
     requestPublish: (
-      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'telemetry-providers',
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts' | 'telemetry-providers',
       id: number,
     ) => {
       if (kind === 'data-sources') {

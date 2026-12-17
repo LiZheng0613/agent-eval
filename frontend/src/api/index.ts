@@ -732,6 +732,7 @@ export const api = {
         assignee?: string
         issue_type?: string
         issue_type_unset?: boolean
+        error_code?: string
         tag?: string
         tag_unset?: boolean
         priority?: string

@@ -26,6 +26,11 @@ const workspace = useWorkspaceStore()
 const directory = ref<WorkspaceDirectory | null>(null)
 const roles = ref<{ PROJECT: WorkspaceRole[]; DOMAIN: WorkspaceRole[] }>({ PROJECT: [], DOMAIN: [] })
 const myRequests = ref<JoinRequestItem[]>([])
+const visibleJoinRequests = computed(() =>
+  myRequests.value.filter((item) =>
+    item.target_type === 'DOMAIN' ? item.domain_id != null : item.project_id != null,
+  ),
+)
 const registrations = ref<DomainRegistrationItem[]>([])
 const loading = ref(false)
 const busy = ref(false)
@@ -53,7 +58,26 @@ const codePreview = computed(() => {
 const zeroProject = computed(() => workspace.projects.length === 0)
 const projects = computed<DirectoryProject[]>(() => directory.value?.projects ?? [])
 const domains = computed<DirectoryEntry[]>(() => directory.value?.domains ?? [])
-const pendingRequests = computed(() => myRequests.value.filter((r) => r.status === 'PENDING'))
+// R1-A42 / R1-D11：待审批徽章统计入组/升权申请与新项目注册两项 PENDING 的准确并集。
+const pendingRequestCount = computed(() => {
+  const ids = new Set<number>()
+  for (const item of visibleJoinRequests.value) {
+    if (item.status === 'PENDING') ids.add(item.id)
+  }
+  for (const item of registrations.value) {
+    if (item.status === 'PENDING') ids.add(item.id)
+  }
+  return ids.size
+})
+
+function dedupeRows<T extends { id: number }>(rows: T[]): T[] {
+  const seen = new Set<number>()
+  return rows.filter((row) => {
+    if (seen.has(row.id)) return false
+    seen.add(row.id)
+    return true
+  })
+}
 
 async function loadAll(): Promise<void> {
   loading.value = true
@@ -67,8 +91,8 @@ async function loadAll(): Promise<void> {
     ])
     directory.value = dir
     roles.value = { PROJECT: projectRoles, DOMAIN: domainRoles }
-    myRequests.value = mine
-    registrations.value = regs
+    myRequests.value = dedupeRows(mine)
+    registrations.value = dedupeRows(regs)
     selectedProjectRole.value = projectRoles.find((r) => r.code === 'PROJECT_RUNNER')?.id ?? projectRoles[0]?.id ?? null
     selectedDomainRole.value = domainRoles.find((r) => r.code === 'DOMAIN_VIEWER')?.id ?? domainRoles[0]?.id ?? null
   } catch (exc) {
@@ -142,11 +166,16 @@ async function submitJoinRequests(): Promise<void> {
   }
 }
 
-/** 刷新我的申请与目录（pending 标记）；失败只提示，不影响已完成的提交结果。 */
+/** 刷新我的申请（入组/升权 + 新建项目）与目录（pending 标记）；失败只提示，不影响已完成的提交结果。 */
 async function refreshRequestsAndDirectory(): Promise<void> {
   try {
-    const [mine, dir] = await Promise.all([onboardingApi.joinRequests.mine(), onboardingApi.directory()])
-    myRequests.value = mine
+    const [mine, regs, dir] = await Promise.all([
+      onboardingApi.joinRequests.mine(),
+      onboardingApi.domainRegistrations.list(),
+      onboardingApi.directory(),
+    ])
+    myRequests.value = dedupeRows(mine)
+    registrations.value = dedupeRows(regs)
     directory.value = dir
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '刷新申请记录失败')
@@ -156,7 +185,7 @@ async function refreshRequestsAndDirectory(): Promise<void> {
 async function cancelRequest(id: number): Promise<void> {
   try {
     await onboardingApi.joinRequests.cancel(id)
-    myRequests.value = await onboardingApi.joinRequests.mine()
+    await refreshRequestsAndDirectory()
     toast.success('已撤销申请')
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '撤销失败')
@@ -166,7 +195,7 @@ async function cancelRequest(id: number): Promise<void> {
 async function cancelRegistration(id: number): Promise<void> {
   try {
     await onboardingApi.domainRegistrations.cancel(id)
-    registrations.value = await onboardingApi.domainRegistrations.list()
+    await refreshRequestsAndDirectory()
     toast.success('已撤销新建项目申请')
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '撤销失败')
@@ -195,7 +224,7 @@ async function submitRegistration(): Promise<void> {
     regName.value = ''
     regStages.value = ['DEV', 'QA']
     regReason.value = ''
-    registrations.value = await onboardingApi.domainRegistrations.list()
+    await refreshRequestsAndDirectory()
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '提交失败')
   } finally {
@@ -209,7 +238,17 @@ function toggle<T>(list: T[], value: T): void {
   else list.push(value)
 }
 
-const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '已通过', REJECTED: '已拒绝', CANCELLED: '已撤销' }
+const statusLabel: Record<string, string> = {
+  PENDING: '待审批',
+  APPROVED: '已通过',
+  REJECTED: '已拒绝',
+  CANCELLED: '已撤销',
+  WITHDRAWN: '已撤销',
+  EXPIRED: '已过期',
+  STALE: '已失效',
+  CHANGES_REQUESTED: '需修改',
+  RESUBMITTED: '待审批',
+}
 </script>
 
 <template>
@@ -306,12 +345,12 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
         </section>
 
         <section class="card p-5">
-          <h2 class="text-[13.5px] font-semibold text-ink">我的申请记录 <span v-if="pendingRequests.length" class="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700">{{ pendingRequests.length }} 待审批</span></h2>
+          <h2 class="text-[13.5px] font-semibold text-ink">我的申请记录 <span v-if="pendingRequestCount" class="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700">{{ pendingRequestCount }} 待审批</span></h2>
           <ul class="mt-2 divide-y divide-line-soft text-[11.5px]">
-            <li v-if="!myRequests.length && !registrations.length" class="py-3 text-center text-slate-400">暂无申请</li>
-            <li v-for="item in myRequests" :key="`j${item.id}`" class="flex items-center gap-2 py-2">
+            <li v-if="!visibleJoinRequests.length && !registrations.length" class="py-3 text-center text-slate-400">暂无申请</li>
+            <li v-for="item in visibleJoinRequests" :key="`j${item.id}`" class="flex items-center gap-2 py-2">
               <span class="font-mono text-[9.5px] text-slate-500">{{ item.target_type === 'DOMAIN' ? `项目 #${item.domain_id}` : `团队 #${item.project_id}` }}</span>
-              <span class="flex-1 truncate">{{ item.request_kind === 'UPGRADE' ? '角色升权' : '加入' }} · {{ item.requested_role_code }}</span>
+              <span class="flex-1 truncate">{{ item.request_kind === 'UPGRADE' ? '角色升权' : '加入' }}<template v-if="item.requested_role_code"> · {{ item.requested_role_code }}</template></span>
               <span class="rounded-full px-2 py-0.5 text-[9.5px] font-semibold" :class="item.status === 'PENDING' ? 'bg-amber-50 text-amber-700' : item.status === 'APPROVED' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'">
                 {{ statusLabel[item.status] ?? item.status }}
               </span>
