@@ -64,6 +64,9 @@ async def triage_summary(
     ),
     since: datetime | None = Query(default=None, description="起始时间（含）"),
     until: datetime | None = Query(default=None, description="截止时间（含）"),
+    environment_id: int | None = Query(
+        default=None, ge=0, description="执行环境筛选；0 表示未绑定环境（UNBOUND）"
+    ),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> TriageSummaryOut:
@@ -75,6 +78,7 @@ async def triage_summary(
         range_key=range,
         since=normalize_local(since),
         until=normalize_local(until),
+        environment_id=environment_id,
     )
 
 
@@ -101,6 +105,9 @@ async def triage_items(
     until: datetime | None = Query(default=None, description="截止时间（含）"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
+    environment_id: int | None = Query(
+        default=None, ge=0, description="执行环境筛选；0 表示未绑定环境（UNBOUND）"
+    ),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> Page[TriageItemOut]:
@@ -127,6 +134,7 @@ async def triage_items(
         range_key=range,
         since=normalize_local(since),
         until=normalize_local(until),
+        environment_id=environment_id,
     )
     return Page[TriageItemOut](items=items, total=total, page=page, page_size=page_size)
 
@@ -207,6 +215,9 @@ async def triage_clusters(
     ),
     since: datetime | None = Query(default=None, description="起始时间（含）"),
     until: datetime | None = Query(default=None, description="截止时间（含）"),
+    environment_id: int | None = Query(
+        default=None, ge=0, description="执行环境筛选；0 表示未绑定环境（UNBOUND）"
+    ),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> list[TriageClusterOut]:
@@ -218,4 +229,5 @@ async def triage_clusters(
         range_key=range,
         since=normalize_local(since),
         until=normalize_local(until),
+        environment_id=environment_id,
     )

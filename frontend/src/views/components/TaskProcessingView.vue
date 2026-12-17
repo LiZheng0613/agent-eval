@@ -106,6 +106,7 @@ const priority = ref(INITIAL_TRIAGE_ROUTE.query.priority)
 const keyword = ref(INITIAL_TRIAGE_ROUTE.query.keyword)
 const mine = ref(INITIAL_TRIAGE_ROUTE.query.mine)
 const triageRange = ref<'' | '24h' | '7d' | '30d'>(INITIAL_TRIAGE_ROUTE.query.range)
+const environmentId = ref<number | null>(INITIAL_TRIAGE_ROUTE.query.environment_id)
 const page = ref(INITIAL_TRIAGE_ROUTE.page)
 const pageSize = ref(
   pageSizeOptions.includes(INITIAL_TRIAGE_ROUTE.pageSize)
@@ -249,9 +250,11 @@ function selectionIds(): number[] {
 async function loadSummary(): Promise<void> {
   const seq = ++summarySeq
   try {
-    const result = await api.tasks.triageSummary(props.task.id, {
+    const query: { range?: '24h' | '7d' | '30d'; environment_id?: number } = {
       range: triageRange.value || undefined,
-    })
+    }
+    if (environmentId.value !== null) query.environment_id = environmentId.value
+    const result = await api.tasks.triageSummary(props.task.id, query)
     if (seq === summarySeq) summary.value = result
   } catch (exc) {
     if (seq === summarySeq) toast.error(errorMessage(exc))
@@ -282,6 +285,7 @@ function currentTriageQuery(): TriageQueueQuery {
     keyword: keyword.value.trim(),
     mine: mine.value,
     range: triageRange.value,
+    environment_id: environmentId.value,
   }
 }
 
@@ -306,6 +310,7 @@ function applyTriageRoute(): void {
   keyword.value = parsed.query.keyword
   mine.value = parsed.query.mine
   triageRange.value = parsed.query.range
+  environmentId.value = parsed.query.environment_id
   page.value = parsed.page
   pageSize.value = pageSizeOptions.includes(parsed.pageSize) ? parsed.pageSize : 50
   focusExecutionId.value = parsed.focusId
@@ -374,6 +379,7 @@ function triageBaseQuery(): {
   keyword: string | undefined
   mine: boolean
   range: '24h' | '7d' | '30d' | undefined
+  environment_id: number | undefined
 } {
   return {
     scope: scope.value,
@@ -387,6 +393,7 @@ function triageBaseQuery(): {
     keyword: keyword.value.trim() || undefined,
     mine: mine.value,
     range: triageRange.value || undefined,
+    environment_id: environmentId.value === null ? undefined : environmentId.value,
   }
 }
 
@@ -484,9 +491,11 @@ async function loadClusters(): Promise<void> {
   const seq = ++requestSeq
   clustersLoading.value = true
   try {
-    clusters.value = await api.tasks.triageClusters(props.task.id, {
+    const query: { range?: '24h' | '7d' | '30d'; environment_id?: number } = {
       range: triageRange.value || undefined,
-    })
+    }
+    if (environmentId.value !== null) query.environment_id = environmentId.value
+    clusters.value = await api.tasks.triageClusters(props.task.id, query)
   } catch (exc) {
     if (seq === requestSeq) toast.error(errorMessage(exc))
   } finally {
@@ -552,6 +561,7 @@ function resetFilters(): void {
   keyword.value = ''
   mine.value = false
   triageRange.value = ''
+  environmentId.value = null
   clearFocusedExecution()
   page.value = 1
   resetSelection()
@@ -1153,7 +1163,7 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
       <div class="flex flex-wrap items-center gap-2">
         <span>
           跨 <b>{{ clusterContext.tasks }}</b> 个任务（共 <b>{{ clusterContext.failures }}</b> 条），
-          当前查看任务 <b>#{{ task.id }}</b>（<b>{{ summary?.total ?? total }}</b> 条）
+          当前查看任务 <b>#{{ task.id }}</b>（<b>{{ total }}</b> 条）
         </span>
         <span class="flex flex-wrap items-center gap-1.5">
           <button

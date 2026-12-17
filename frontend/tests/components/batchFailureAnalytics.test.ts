@@ -265,4 +265,72 @@ describe('BatchFailureAnalytics', () => {
       cluster_task_ids: '101,202',
     })
   })
+
+  it('R3-A16/A17：未打标签/待定位聚类下钻携带 tag_unset、issue_type_unset 与环境筛选', async () => {
+    const BatchFailureAnalytics = (
+      await import('../../src/views/components/BatchFailureAnalytics.vue')
+    ).default
+    const { api } = await import('../../src/api')
+    vi.mocked(api.stats.batchFailures).mockResolvedValue({
+      ...analytics,
+      environments: [
+        { id: 0, name: '未绑定环境' },
+        { id: 1, name: 'QA-Finance-02' },
+      ],
+      clusters: [
+        {
+          ...analytics.clusters[0],
+          id: 'UNKNOWN||ENV',
+          issue_type: 'UNKNOWN',
+          tag: null,
+          title: '待定位 · 未打标签',
+          error_code: 'ENV',
+        },
+      ],
+    } as never)
+    const { useAuthStore } = await import('../../src/stores/auth')
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/p/:projectCode/dashboard', name: 'dashboard', component: { template: '<div />' } },
+        { path: '/p/:projectCode/tasks/:id', name: 'task-detail', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/p/demo/dashboard')
+    await router.isReady()
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useAuthStore().applyProfile({
+      id: 1,
+      username: 'admin',
+      display_name: '管理员',
+      roles: ['SYSTEM_ADMIN'],
+      permissions: [],
+      must_change_password: false,
+    })
+    const wrapper = mount(BatchFailureAnalytics, {
+      global: {
+        plugins: [pinia, router],
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    const envSelect = wrapper.find('select[aria-label="按执行环境筛选"]')
+    await envSelect.setValue(0)
+    await flushPromises()
+    await wrapper.find('tbody tr').trigger('click')
+    await flushPromises()
+    const button = wrapper.findAll('button').find((item) => item.text().includes('去任务视图'))
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toMatchObject({
+      tab: 'processing',
+      triage_tag_unset: '1',
+      triage_issue_type_unset: '1',
+      triage_env_id: '0',
+      triage_error_code: 'ENV',
+    })
+    expect(router.currentRoute.value.query.triage_tag).toBeUndefined()
+  })
 })

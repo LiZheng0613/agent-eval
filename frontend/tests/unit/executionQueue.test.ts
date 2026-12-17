@@ -343,6 +343,7 @@ test('处理视图 URL 上下文：来源、视图、筛选与分页独立解析
     keyword: '金额',
     mine: true,
     range: '',
+    environment_id: null,
   })
 })
 
@@ -469,6 +470,7 @@ test('处理视图 API 参数：只下发非默认筛选', () => {
     keyword: undefined,
     mine: false,
     range: undefined,
+    environment_id: undefined,
   })
   const api = triageQueueApiQuery({
     ...DEFAULT_TRIAGE_QUEUE_QUERY,
@@ -483,4 +485,29 @@ test('处理视图 API 参数：只下发非默认筛选', () => {
   assert.equal(api.priority, 'P0')
   assert.equal(api.keyword, '超时')
   assert.equal(api.mine, true)
+})
+
+test('R3-A17：triage_env_id 支持 0=UNBOUND 解析、序列化与 API 透传', () => {
+  const parsed = parseTriageProcessingRoute({ triage_view: 'table', triage_env_id: '0' })
+  assert.equal(parsed.query.environment_id, 0)
+  const built = buildTriageProcessingQuery({
+    page: 1,
+    pageSize: 50,
+    view: 'board',
+    query: { ...DEFAULT_TRIAGE_QUEUE_QUERY, environment_id: 0 },
+  })
+  assert.equal(built.triage_env_id, '0')
+  assert.equal(triageQueueApiQuery({ ...DEFAULT_TRIAGE_QUEUE_QUERY, environment_id: 0 }).environment_id, 0)
+  assert.equal(
+    triageQueueApiQuery({ ...DEFAULT_TRIAGE_QUEUE_QUERY, environment_id: null }).environment_id,
+    undefined,
+  )
+  const parsedDefault = parseTriageProcessingRoute({ triage_view: 'board' })
+  assert.equal(parsedDefault.query.environment_id, null)
+  assert.equal('triage_env_id' in buildTriageProcessingQuery({
+    page: 1,
+    pageSize: 50,
+    view: 'board',
+    query: DEFAULT_TRIAGE_QUEUE_QUERY,
+  }), false)
 })

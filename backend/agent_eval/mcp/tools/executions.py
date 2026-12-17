@@ -208,11 +208,19 @@ async def raw_excerpt(
 ) -> McpToolResult:
     if mask_secrets is False:
         # MCP-08：关闭原始报文脱敏必须两阶段确认（门禁放在实现函数内，任何调用路径都无法绕过）
+        # R3-A15：section / offset / max_bytes 等完整动作参数纳入确认指纹。
         pending = await unmask_confirmation(
             tool_name="get_execution_raw_excerpt",
             confirm_token=confirm_token,
             target={"execution_id": execution_id, "turn_index": turn_index},
             subject="执行原始报文",
+            extra_params={
+                "execution_id": execution_id,
+                "turn_index": turn_index,
+                "section": section,
+                "offset": offset,
+                "max_bytes": max_bytes,
+            },
         )
         if pending is not None:
             return pending

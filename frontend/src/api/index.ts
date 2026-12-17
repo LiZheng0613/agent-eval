@@ -727,7 +727,12 @@ export const api = {
     ) => http.get<Page<CaseExecutionItem>>(`/tasks/${id}/executions`, query),
     triageSummary: (
       id: number,
-      query?: { range?: '24h' | '7d' | '30d'; since?: string; until?: string },
+      query?: {
+        range?: '24h' | '7d' | '30d'
+        since?: string
+        until?: string
+        environment_id?: number
+      },
     ) => http.get<TriageSummary>(`/tasks/${id}/triage/summary`, query),
     triageItems: (
       id: number,
@@ -748,6 +753,7 @@ export const api = {
         until?: string
         page?: number
         page_size?: number
+        environment_id?: number
       },
     ) => http.get<Page<TriageItem>>(`/tasks/${id}/triage/items`, query),
     triageUpdate: (id: number, executionId: number, payload: TriageUpdatePayload) =>
@@ -760,7 +766,12 @@ export const api = {
       http.get<TriageEvent[]>(`/tasks/${id}/triage/items/${executionId}/events`),
     triageClusters: (
       id: number,
-      query?: { range?: '24h' | '7d' | '30d'; since?: string; until?: string },
+      query?: {
+        range?: '24h' | '7d' | '30d'
+        since?: string
+        until?: string
+        environment_id?: number
+      },
     ) => http.get<TriageCluster[]>(`/tasks/${id}/triage/clusters`, query),
     exportResults: (
       id: number,

@@ -465,6 +465,8 @@ class ExecutionListItem(BaseModel):
     attempt_no: int = 1
     attempt_count: int = 1
     error_kind: str | None = None
+    # R3-A19：REST 列表与 MCP compact 列表均返回真实错误信息
+    error_message: str | None = None
     pass_flag: bool | None
     total_score: float | None
     termination_status: str | None
@@ -509,7 +511,6 @@ class ExecutionDetail(ExecutionListItem):
     judge_template_version: int | None
     rule_result: dict | None
     judge_result: dict | None
-    error_message: str | None
     case_snapshot: dict | None = None
     trace_uid: str
     trace_expired: bool = False

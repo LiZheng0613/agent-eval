@@ -32,6 +32,8 @@ export interface TriageQueueQuery {
   keyword: string
   mine: boolean
   range: '' | '24h' | '7d' | '30d'
+  /** R3-A17：执行环境筛选；0 表示未绑定环境（UNBOUND），null 表示全部环境。 */
+  environment_id: number | null
 }
 
 export const DEFAULT_TRIAGE_QUEUE_QUERY: TriageQueueQuery = {
@@ -47,6 +49,7 @@ export const DEFAULT_TRIAGE_QUEUE_QUERY: TriageQueueQuery = {
   keyword: '',
   mine: false,
   range: '',
+  environment_id: null,
 }
 
 const TRIAGE_RANGES = new Set(['24h', '7d', '30d'])
@@ -283,6 +286,16 @@ export function normalizeTriageQueueQuery(
   const stageRaw = first(rawQuery.triage_stage) || input.stage || ''
   const priorityRaw = first(rawQuery.triage_priority) || input.priority || ''
   const rangeRaw = first(rawQuery.triage_range) || input.range || ''
+  const envRaw = first(rawQuery.triage_env_id)
+  const parsedEnv = envRaw === '' ? Number.NaN : Number(envRaw)
+  const environmentId =
+    rawQuery.triage_env_id !== undefined
+      ? Number.isInteger(parsedEnv) && parsedEnv >= 0
+        ? parsedEnv
+        : null
+      : input.environment_id !== undefined
+        ? input.environment_id
+        : null
   return {
     scope: scopeRaw === 'actionable' ? 'actionable' : 'queue',
     stage: TRIAGE_STAGES.has(stageRaw) ? stageRaw : '',
@@ -310,6 +323,7 @@ export function normalizeTriageQueueQuery(
         ? ['1', 'true'].includes(first(rawQuery.triage_mine).toLowerCase())
         : Boolean(input.mine),
     range: TRIAGE_RANGES.has(rangeRaw) ? (rangeRaw as TriageQueueQuery['range']) : '',
+    environment_id: environmentId,
   }
 }
 
@@ -328,6 +342,7 @@ export function triageQueueQuerySignature(query: TriageQueueQuery): string {
     normalized.keyword,
     normalized.mine,
     normalized.range,
+    normalized.environment_id,
   ])
 }
 
@@ -446,6 +461,7 @@ export function buildTriageProcessingQuery(
   if (query.keyword) result.triage_keyword = query.keyword
   if (query.mine) result.triage_mine = '1'
   if (query.range) result.triage_range = query.range
+  if (query.environment_id !== null) result.triage_env_id = String(query.environment_id)
   return result
 }
 
@@ -543,6 +559,7 @@ export function triageQueueApiQuery(query: TriageQueueQuery): {
   keyword: string | undefined
   mine: boolean
   range: '24h' | '7d' | '30d' | undefined
+  environment_id: number | undefined
 } {
   const normalized = normalizeTriageQueueQuery(query)
   return {
@@ -558,6 +575,7 @@ export function triageQueueApiQuery(query: TriageQueueQuery): {
     keyword: normalized.keyword || undefined,
     mine: normalized.mine,
     range: normalized.range || undefined,
+    environment_id: normalized.environment_id === null ? undefined : normalized.environment_id,
   }
 }
 

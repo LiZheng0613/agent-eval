@@ -403,10 +403,12 @@ def _scope_allows(scopes: frozenset[str], permission: str) -> bool:
     )
 
 
-_RESOURCE_REQUIREMENTS: dict[str, str | None] = {
+_RESOURCE_REQUIREMENTS: dict[str, str | tuple[str, ...] | None] = {
     "my_projects": None,
     "my_inbox": "notification:read",
-    "dashboard_overview": "dashboard:read",
+    # R3-A20：dashboard_overview 实际调用 /executions/* 与 /stats/*，必须同时具备
+    # execution:read 与 stats:read 才可见且可读（可见即可读 100% 一致）。
+    "dashboard_overview": ("execution:read", "stats:read"),
     "environments": "environment:read",
     "models": "model:read",
     "prompts": "prompt:read",
@@ -420,7 +422,7 @@ _RESOURCE_REQUIREMENTS: dict[str, str | None] = {
 
 
 def filter_resources_for_token(resources: list[Any]) -> list[Any]:
-    """AUDIT-055：``resources/list`` 按当前 PAT scopes 裁剪，避免隐藏资源仍可枚举。"""
+    """AUDIT-055 / R3-A20：``resources/list`` 按当前 PAT scopes 裁剪，与读取权限对齐。"""
     scope_type = (mcp_token_scope_type_var.get() or "").upper()
     if scope_type == "":
         return resources
@@ -431,7 +433,12 @@ def filter_resources_for_token(resources: list[Any]) -> list[Any]:
     for resource in resources:
         name = str(getattr(resource, "name", "") or "")
         required = _RESOURCE_REQUIREMENTS.get(name)
-        if required is None or _scope_allows(scopes, required):
+        if required is None:
+            result.append(resource)
+        elif isinstance(required, tuple):
+            if all(_scope_allows(scopes, item) for item in required):
+                result.append(resource)
+        elif _scope_allows(scopes, required):
             result.append(resource)
     return result
 

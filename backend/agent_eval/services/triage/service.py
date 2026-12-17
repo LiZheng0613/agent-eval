@@ -484,12 +484,14 @@ async def _load_triage_entries(
     range_key: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    environment_id: int | None = None,
 ) -> list[_TriageEntry]:
     """加载任务最新失败执行的 triage 视图（只读用户不写库，缺失行动态派生）。
 
     - 有写权限（``allow_write=True``）：先幂等物化 ``case_triage`` 行，再读取真实行；
     - 只读权限（``allow_write=False``）：零写入，基于 ``execution_record LEFT JOIN
       case_triage`` + ``test_case`` 动态派生完整只读视图，字段口径与物化结果一致。
+    R3-A17：``environment_id`` 与 BatchFailure 同口径（0 表示未绑定 UNBOUND）。
     """
     task_id = int(task.id)
     effective_since, effective_until = _resolve_time_window(range_key, since, until)
@@ -500,16 +502,24 @@ async def _load_triage_entries(
         since=effective_since,
         until=effective_until,
     )
+    exec_conditions = [
+        ExecutionRecord.task_id == task_id,
+        ExecutionRecord.status.in_(TRIAGE_STATUSES),
+        ExecutionRecord.id.in_(_latest_exec_subquery(task_id)),
+    ]
+    if environment_id is not None:
+        if int(environment_id) == 0:
+            exec_conditions.append(ExecutionRecord.environment_id.is_(None))
+        else:
+            exec_conditions.append(
+                ExecutionRecord.environment_id == int(environment_id)
+            )
     rows = (
         await db.execute(
             select(ExecutionRecord, CaseTriage, TestCase)
             .outerjoin(CaseTriage, CaseTriage.execution_id == ExecutionRecord.id)
             .join(TestCase, TestCase.id == ExecutionRecord.case_id)
-            .where(
-                ExecutionRecord.task_id == task_id,
-                ExecutionRecord.status.in_(TRIAGE_STATUSES),
-                ExecutionRecord.id.in_(_latest_exec_subquery(task_id)),
-            )
+            .where(*exec_conditions)
             .order_by(ExecutionRecord.id)
         )
     ).all()
@@ -668,6 +678,7 @@ async def triage_summary(
     range_key: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    environment_id: int | None = None,
 ) -> TriageSummaryOut:
     task_id = int(task.id)
     entries = await _load_triage_entries(
@@ -677,6 +688,7 @@ async def triage_summary(
         range_key=range_key,
         since=since,
         until=until,
+        environment_id=environment_id,
     )
     timestamp = now()
     counts = TriageStageCounts()
@@ -733,6 +745,7 @@ async def triage_items(
     range_key: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    environment_id: int | None = None,
 ) -> tuple[list[TriageItemOut], int]:
     task_id = int(task.id)
     entries = await _load_triage_entries(
@@ -742,6 +755,7 @@ async def triage_items(
         range_key=range_key,
         since=since,
         until=until,
+        environment_id=environment_id,
     )
     wanted_issue = issue_type.strip().upper() if issue_type else None
     wanted_error_code = error_code.strip().upper() if error_code else None
@@ -1334,6 +1348,7 @@ async def triage_clusters(
     range_key: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    environment_id: int | None = None,
 ) -> list[TriageClusterOut]:
     entries = await _load_triage_entries(
         db,
@@ -1342,6 +1357,7 @@ async def triage_clusters(
         range_key=range_key,
         since=since,
         until=until,
+        environment_id=environment_id,
     )
     timestamp = now()
     groups: dict[tuple[str, str | None], dict] = {}

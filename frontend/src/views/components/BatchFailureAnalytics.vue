@@ -356,6 +356,8 @@ function goTriage(cluster: BatchFailureCluster | null, preferredTaskId?: number 
     return
   }
   const taskIds = drawerClusterTasks(cluster).map((item) => item.task_id)
+  const tagUnset = cluster.tag == null
+  const issueTypeUnset = !cluster.issue_type || cluster.issue_type === 'UNKNOWN'
   void router.push({
     name: 'task-detail',
     params: { id: String(sample.task_id) },
@@ -371,10 +373,15 @@ function goTriage(cluster: BatchFailureCluster | null, preferredTaskId?: number 
         query: {
           ...DEFAULT_TRIAGE_QUEUE_QUERY,
           issue_type: cluster.issue_type || '',
+          issue_type_unset: issueTypeUnset,
           error_code: cluster.error_code || '',
-          tag: cluster.tag || '',
+          // R3-A16：cluster.tag == null 表示“未打标签”桶，必须显式传 tag_unset 而非空标签。
+          tag: tagUnset ? '' : cluster.tag || '',
+          tag_unset: tagUnset,
           keyword: keyword.value.trim(),
           range: range.value,
+          // R3-A17：环境筛选（含 0=UNBOUND）贯通到 Triage 三接口。
+          environment_id: environmentId.value,
         },
       }),
       ...(cluster.tasks > 1

@@ -274,7 +274,9 @@ describe('TaskProcessingView', () => {
     })
     await flushPromises()
     expect(wrapper.text()).toContain('跨 5 个任务（共 30 条）')
-    expect(wrapper.text()).toContain('当前查看任务 #1（2 条）')
+    // R3-A21：横幅当前任务条数使用过滤后列表 total（看板 3 列 × mock 每列 total=2 = 6），
+    // 不再使用未过滤的 summary.total（2）。
+    expect(wrapper.text()).toContain('当前查看任务 #1（6 条）')
     expect(api.tasks.triageSummary).toHaveBeenCalledWith(1, { range: '7d' })
     expect(vi.mocked(api.tasks.triageItems).mock.calls[0][1]).toMatchObject({ range: '7d' })
     const switchButton = wrapper.findAll('button').find((item) => item.text().trim() === '任务 #2')
@@ -282,6 +284,57 @@ describe('TaskProcessingView', () => {
     await switchButton!.trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.params.id).toBe('2')
+    wrapper.unmount()
+  })
+
+  it('R3-A16/A17/A21：恢复环境/未打标签筛选，横幅当前任务条数使用过滤后列表 total', async () => {
+    const { api } = await import('../../src/api')
+    const TaskProcessingView = (await import('../../src/views/components/TaskProcessingView.vue')).default
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
+    })
+    await router.push(
+      '/p/demo/tasks/1?tab=processing&triage_view=table&triage_range=7d&triage_env_id=0&triage_tag_unset=1&triage_issue_type_unset=1&triage_issue_type=UNKNOWN&cluster_tasks=3&cluster_failures=9&cluster_task_ids=1,2,3',
+    )
+    await router.isReady()
+    vi.mocked(api.tasks.triageSummary).mockClear()
+    vi.mocked(api.tasks.triageSummary).mockResolvedValueOnce({ ...summary, total: 3 })
+    vi.mocked(api.tasks.triageItems).mockClear()
+    vi.mocked(api.tasks.triageItems).mockResolvedValueOnce({ items: [items[0]], total: 1, page: 1, page_size: 50 })
+    const wrapper = mount(TaskProcessingView, {
+      props: {
+        task: {
+          id: 1,
+          code: 'TASK-1',
+          name: '演示任务',
+          status: 'COMPLETED',
+          total_cases: 2,
+          fail_count: 2,
+          error_count: 0,
+          max_turns_count: 0,
+        } as never,
+      },
+      global: {
+        plugins: [createPinia(), router],
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    const call = vi.mocked(api.tasks.triageItems).mock.calls[0]
+    expect(call[1]).toMatchObject({
+      environment_id: 0,
+      tag_unset: true,
+      issue_type_unset: true,
+      issue_type: 'UNKNOWN',
+      range: '7d',
+    })
+    expect(vi.mocked(api.tasks.triageSummary).mock.calls[0][1]).toMatchObject({
+      environment_id: 0,
+      range: '7d',
+    })
+    expect(wrapper.text()).toContain('当前查看任务 #1（1 条）')
+    expect(wrapper.text()).not.toContain('当前查看任务 #1（3 条）')
     wrapper.unmount()
   })
 })

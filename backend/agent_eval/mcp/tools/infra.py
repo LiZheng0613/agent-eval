@@ -109,11 +109,20 @@ async def manage_environment(
 ) -> McpToolResult:
     if unmask_required(mask_secrets, action):
         # MCP-08：关闭脱敏必须两阶段确认（门禁放在实现函数内，任何调用路径都无法绕过）
+        # R3-A15：完整动作参数纳入确认指纹，杜绝 stage1 后篡改 payload 复用票据。
         pending = await unmask_confirmation(
             tool_name="manage_environment",
             confirm_token=confirm_token,
             target={"action": action, "env_id": env_id},
             subject="被测环境",
+            extra_params={
+                "env_id": env_id,
+                "payload": payload,
+                "keyword": keyword,
+                "is_active": is_active,
+                "page": page,
+                "page_size": page_size,
+            },
         )
         if pending is not None:
             return pending
@@ -284,22 +293,20 @@ async def environment_variables_and_debug(
 ) -> McpToolResult:
     unmask_confirmed = False
     if unmask_required(mask_secrets, action):
-        # MCP-08：关闭脱敏必须两阶段确认（R2-A38：replace_variables 同样受控）
+        # MCP-08 / R3-A15：关闭脱敏必须两阶段确认，且全部动作参数（含 payload）
+        # 纳入确认指纹，篡改入参不可复用票据。
         target: dict[str, Any] = {"action": action, "env_id": env_id}
-        extra_params: dict[str, Any] | None = None
+        variables = (payload or {}).get("variables") if isinstance(payload, dict) else None
         if action == "replace_variables":
-            variables = (payload or {}).get("variables") if isinstance(payload, dict) else None
             target["variable_count"] = (
                 len(variables) if isinstance(variables, (list, dict)) else 0
             )
-            # 指纹绑定完整入参与 mask_secrets，篡改 payload 不可复用确认票据。
-            extra_params = {"env_id": int(env_id), "payload": payload}
         pending = await unmask_confirmation(
             tool_name="manage_environment_variables_and_debug",
             confirm_token=confirm_token,
             target=target,
             subject="环境变量池",
-            extra_params=extra_params,
+            extra_params={"env_id": int(env_id), "payload": payload},
         )
         if pending is not None:
             return pending
@@ -383,11 +390,19 @@ async def manage_model(
 ) -> McpToolResult:
     if unmask_required(mask_secrets, action):
         # MCP-08：关闭 API Key 脱敏必须两阶段确认
+        # R3-A15：完整动作参数纳入确认指纹，篡改 payload / 分页筛选不可复用票据。
         pending = await unmask_confirmation(
             tool_name="manage_model",
             confirm_token=confirm_token,
             target={"action": action, "model_id": model_id},
             subject="模型注册",
+            extra_params={
+                "model_id": model_id,
+                "payload": payload,
+                "keyword": keyword,
+                "page": page,
+                "page_size": page_size,
+            },
         )
         if pending is not None:
             return pending
@@ -647,11 +662,19 @@ async def manage_telemetry_provider(
     """TelemetryProvider 管理（默认掩码 auth_config 密钥字段）。"""
     if unmask_required(mask_secrets, action):
         # MCP-08：关闭脱敏必须两阶段确认
+        # R3-A15：完整动作参数纳入确认指纹，篡改 payload / 分页筛选不可复用票据。
         pending = await unmask_confirmation(
             tool_name="manage_telemetry_provider",
             confirm_token=confirm_token,
             target={"action": action, "provider_id": provider_id},
             subject="外部 Telemetry 底座",
+            extra_params={
+                "provider_id": provider_id,
+                "payload": payload,
+                "keyword": keyword,
+                "page": page,
+                "page_size": page_size,
+            },
         )
         if pending is not None:
             return pending
