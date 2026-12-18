@@ -328,7 +328,8 @@ async def _commit_result(
                 new_status = "PARTIAL" if result.patches else "PENDING"
                 next_retry = now() + timedelta(seconds=delays[min(old_attempts, len(delays) - 1)])
 
-        secrets_delete_allowed = False
+        had_secrets = False
+        write_succeeded = False
         if trace_ref:
             if had_runtime_secrets is None:
                 had_secrets = bool(
@@ -408,8 +409,7 @@ async def _commit_result(
                     domain_code=domain_code,
                     stage=stage,
                 )
-                if new_status in {"ENRICHED", "FAILED"} and had_secrets:
-                    secrets_delete_allowed = True
+                write_succeeded = True
             except TraceStorageError:
                 logger.warning(
                     "遥测异步轨道写盘失败，保持可重试状态 execution=%s",
@@ -455,9 +455,13 @@ async def _commit_result(
                 )
             except Exception:
                 logger.exception("Telemetry 回填失败通知埋点异常（已忽略）")
-        if new_status in {"ENRICHED", "FAILED"} and secrets_delete_allowed:
-            # P1-05 / R2-A30：仅当 runtime_secrets_discarded 标记已随冷盘写盘成功
-            # 落盘后才删除动态密钥旁路文件；写盘失败保留 secrets 供守卫拒绝重拉。
+        if (
+            new_status in {"ENRICHED", "FAILED"}
+            and trace_ref
+            and (write_succeeded or not had_secrets)
+        ):
+            # P1-05 / R2-A30 / SR-09：收敛后写盘成功（或本无运行期密钥）时清理动态密钥
+            # 旁路文件（含空/损坏的孤儿 .secrets.enc）；写盘失败且存在密钥时保留供守卫拒绝重拉。
             await trace_store.delete_execution_secrets(
                 project_id=project_id,
                 ref=trace_ref,

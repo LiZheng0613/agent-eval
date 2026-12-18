@@ -49,6 +49,7 @@ class BatchTelemetryTarget:
 
     execution_id: int
     trace_blob_ref: str | None
+    telemetry_status: str | None = None
 
 
 def _chunked(items: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
@@ -70,6 +71,7 @@ async def select_task_telemetry_targets(
                 ExecutionRecord.id,
                 ExecutionRecord.trace_blob_ref,
                 ExecutionRecord.status,
+                ExecutionRecord.telemetry_status,
             )
             .where(
                 ExecutionRecord.task_id == task_id,
@@ -88,6 +90,11 @@ async def select_task_telemetry_targets(
             BatchTelemetryTarget(
                 execution_id=int(row.id),
                 trace_blob_ref=(str(row.trace_blob_ref) if row.trace_blob_ref else None),
+                telemetry_status=(
+                    str(row.telemetry_status)
+                    if row.telemetry_status is not None
+                    else None
+                ),
             )
         )
     return targets, skipped
@@ -174,6 +181,7 @@ async def _filter_refreshable(
                     trace_ref=target.trace_blob_ref,
                     domain_code=domain_code,
                     stage=stage,
+                    telemetry_status=target.telemetry_status,
                 )
             except Exception:
                 # 守卫自身失败不阻断整批：按可重拉处理，交由阶段 B 自身的写盘保护兜底。

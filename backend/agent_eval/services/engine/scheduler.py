@@ -581,6 +581,8 @@ class BatchScheduler:
                 await control_store.release_lock(self._task_lock_name(task_id), token)
                 logger.info("数据库运行租约被占用，跳过启动 task=%s", task_id)
                 return False
+            # SR-13：持分布式锁与运行租约后刷新控制面基线，避免使用锁外旧状态回滚覆盖并发写入。
+            previous_store_state = await control_store.get_state(task_id)
 
             async def _rollback_start(*, restore_control: bool = False) -> None:
                 """R5-A13：失败回滚不得覆盖并发写入的 ABORTING。
@@ -590,6 +592,9 @@ class BatchScheduler:
                 * 仅当 ``restore_control=True``（transition 已写入 RUNNING 后同步 DB
                   失败）时按条件回滚控制面；先完成 DB 条件回滚，再释放租约与分布式锁。
                 """
+                restored_store_state = (
+                    await control_store.get_state(task_id) if restore_control else None
+                )
                 async with SessionLocal() as restore_db:
                     row = (
                         await restore_db.execute(
@@ -613,6 +618,15 @@ class BatchScheduler:
                             == ControlState.RUNNING.value
                         ):
                             row.control_state = previous_control_state
+                            changed = True
+                        elif (
+                            restore_control
+                            and restored_store_state == ControlState.ABORTING.value
+                            and str(row.control_state or "")
+                            != ControlState.ABORTING.value
+                        ):
+                            # 控制面已被并发 abort 置为 ABORTING：DB 对齐为 ABORTING（绝不写回旧态）。
+                            row.control_state = ControlState.ABORTING.value
                             changed = True
                         if changed:
                             await restore_db.commit()
@@ -649,15 +663,37 @@ class BatchScheduler:
                         previous_store_state,
                     )
                     return False
+                abort_start = False
                 try:
                     async with SessionLocal() as db:
-                        row = await db.get(BatchTask, task_id)
-                        if row is not None:
-                            row.control_state = ControlState.RUNNING.value
-                            await db.commit()
+                        row = (
+                            await db.execute(
+                                select(BatchTask)
+                                .where(BatchTask.id == task_id)
+                                .with_for_update()
+                            )
+                        ).scalar_one_or_none()
+                        if row is None or str(row.control_state or "") == (
+                            ControlState.ABORTING.value
+                        ):
+                            abort_start = True
+                        else:
+                            current_store_state = await control_store.get_state(task_id)
+                            if current_store_state != ControlState.RUNNING.value:
+                                abort_start = True
+                            else:
+                                row.control_state = ControlState.RUNNING.value
+                                await db.commit()
                 except Exception:
                     await _rollback_start(restore_control=True)
                     logger.exception("同步任务控制态失败，已回滚启动 task=%s", task_id)
+                    return False
+                if abort_start:
+                    # SR-13：行锁内发现并发 ABORTING / 控制面已非 RUNNING，中止启动且不覆写。
+                    await _rollback_start(restore_control=False)
+                    logger.warning(
+                        "任务启动期间检测到并发终止，已中止启动 task=%s", task_id
+                    )
                     return False
             else:
                 # 普通启动允许 ABORTING 进入 worker 收口路径；条件切换仅尽力同步控制位。

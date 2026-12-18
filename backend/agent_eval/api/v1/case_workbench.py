@@ -205,7 +205,9 @@ async def get_case_facets(
             .table_valued("value")
             .render_derived()
         )
-        value_expr = func.coalesce(elem.c.value, "未设置")
+        value_expr = func.coalesce(
+            func.nullif(func.btrim(elem.c.value), ""), "未设置"
+        )
         count_expr = func.count(func.distinct(TestCase.id))
         stmt = (
             select(value_expr.label("value"), count_expr)
@@ -618,7 +620,10 @@ async def batch_fields(
             incoming_keys = {
                 key
                 for key, value in custom_fields.items()
-                if value is None or existing_custom.get(key) != value
+                if value is None
+                or not field_service.strict_value_equal(
+                    existing_custom.get(key), value
+                )
             }
             merged_custom = dict(existing_custom)
             for key, value in custom_fields.items():

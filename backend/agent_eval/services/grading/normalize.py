@@ -191,25 +191,38 @@ def normalize_date_text(text: str | None) -> str:
     return re.sub(r"-{2,}", "-", "".join(chars)).lower()
 
 
+def _normalize_for_token_match_with_index(text: str | None) -> tuple[str, list[int]]:
+    """与 ``normalize_for_token_match`` 同口径，并保留每个归一化字符的原文索引。
+
+    SR-08：U+2212 数学负号折叠为 ASCII ``-``，保证 ``−10`` 解析为 ``-10``。
+    """
+    if not text:
+        return "", []
+    chars: list[str] = []
+    index_map: list[int] = []
+    for index, char in enumerate(str(text)):
+        if _is_invisible_char(char):
+            continue
+        folded = "-" if char == "\u2212" else _fold_char(char)
+        if _is_invisible_char(folded):
+            continue
+        lowered = folded.lower()
+        for piece in lowered:
+            chars.append(piece)
+            index_map.append(index)
+    return "".join(chars), index_map
+
+
 def normalize_for_token_match(text: str | None) -> str:
-    """R6-A01 / R7-A01 / R8-A08：数字/ASCII token 匹配专用归一化。
+    """R6-A01 / R7-A01 / R8-A08 / SR-08：数字/ASCII token 匹配专用归一化。
 
     仅剥离不可见 / 格式控制字符（``1\\u200b0`` → ``10``）；可见范围/标点分隔符
     （``~`` / ``—`` / ``～`` / ``…`` / ``〜`` 等）与空白控制字符（``\\n`` /
     ``\\t`` / ``\\r`` 等）保持为词边界，严禁跨数字粘连合并（``范围 10~20 元``
-    仍提取 ``[10, 20]``、``10\\n20`` 仍提取 ``[10, 20]`` 而非 ``1020``）。
+    仍提取 ``[10, 20]``、``10\\n20`` 仍提取 ``[10, 20]`` 而非 ``1020``）；
+    U+2212 数学负号折叠为 ASCII ``-``。
     """
-    if not text:
-        return ""
-    chars: list[str] = []
-    for char in str(text):
-        if _is_invisible_char(char):
-            continue
-        folded = _fold_char(char)
-        if _is_invisible_char(folded):
-            continue
-        chars.append(folded)
-    return "".join(chars).lower()
+    return _normalize_for_token_match_with_index(text)[0]
 
 
 def variants(term: str, aliases: dict[str, list[str]] | None) -> list[str]:
@@ -318,11 +331,26 @@ def is_negated(
     return True
 
 
-def _bounded_text(text: str) -> str:
-    """把标点/空白替换为边界哨兵，保留分句边界，防止否定词跨标点误匹配。"""
-    return "".join(
-        "\x00" if _is_ignorable_char(char) else char for char in str(text or "")
-    ).lower()
+#: SR-08：否定词只在同一分句 / 换行内生效，禁止跨句、跨分句、跨换行误判否定。
+_CLAUSE_DELIMITERS = frozenset("，,。.；;：:！!？?\n\r(（)）")
+
+
+def _raw_clause_prefix(raw: str, raw_index: int, window: int = 24) -> str:
+    """取原文命中位置之前、同一分句/行内的前缀（遇标点或换行截断）。"""
+    start = max(0, raw_index - window)
+    segment = raw[start:raw_index]
+    last_delim = -1
+    for position, char in enumerate(segment):
+        if char in _CLAUSE_DELIMITERS:
+            last_delim = position
+    if last_delim >= 0:
+        segment = segment[last_delim + 1 :]
+    return segment
+
+
+def _raw_prefix_is_negated(raw: str, raw_index: int) -> bool:
+    prefix = normalize_text(_raw_clause_prefix(raw, raw_index))
+    return _is_immediately_negated(prefix)
 
 
 def _normalize_with_index(text: str) -> tuple[str, list[int]]:
@@ -350,25 +378,44 @@ def _normalize_with_index(text: str) -> tuple[str, list[int]]:
 def _format_token_match(
     term_text: str,
     stripped: str,
-    lowered: str,
+    raw_text: str,
 ) -> str | None:
-    """数字 / ASCII 整词匹配（R6-A01：统一归一化基座 + 保留整词边界与紧邻否定）。"""
+    """数字 / ASCII 整词匹配（SR-08：统一归一化基座 + 整词边界 + 原文分句否定）。"""
     token = stripped.lower()
-    token_text = normalize_for_token_match(lowered)
-    if _unnegated_token_hit(token_text, token):
+    token_plain = token.replace(",", "")
+    token_text, index_map = _normalize_for_token_match_with_index(raw_text)
+    if _unnegated_token_hit(raw_text, token_text, index_map, token):
         return term_text
-    if "," in token_text and _unnegated_token_hit(token_text.replace(",", ""), token):
+    if token_plain != token and _unnegated_token_hit(
+        raw_text, token_text, index_map, token_plain
+    ):
         return term_text
+    if "," in token_text:
+        plain_chars: list[str] = []
+        plain_map: list[int] = []
+        for position, char in enumerate(token_text):
+            if char == ",":
+                continue
+            plain_chars.append(char)
+            plain_map.append(index_map[position])
+        plain_text = "".join(plain_chars)
+        if _unnegated_token_hit(raw_text, plain_text, plain_map, token_plain):
+            return term_text
     return None
 
 
-def _unnegated_token_hit(text: str, token: str) -> bool:
+def _unnegated_token_hit(
+    raw_text: str,
+    token_text: str,
+    index_map: list[int],
+    token: str,
+) -> bool:
     regex = re.compile(
         r"(?<![0-9A-Za-z_.])" + re.escape(token) + r"(?![0-9A-Za-z_.])"
     )
-    for match in regex.finditer(text):
-        prefix = normalize_text(text[max(0, match.start() - 16) : match.start()])
-        if not _is_immediately_negated(prefix):
+    for match in regex.finditer(token_text):
+        raw_index = index_map[match.start()] if index_map else 0
+        if not _raw_prefix_is_negated(raw_text, raw_index):
             return True
     return False
 
@@ -377,15 +424,16 @@ _ANSWER_NUMBER_RE = re.compile(r"(?<![0-9A-Za-z_.])-?\d+(?:,\d{3})*(?:\.\d+)?")
 
 
 def iter_unnegated_numbers(text: str) -> list[Decimal]:
-    """R6-A01 / R6-A02：提取文本中未被紧邻否定的数值（统一 token 归一化基座）。"""
-    token_text = normalize_for_token_match(text)
+    """R6-A01 / R6-A02 / SR-08：提取文本中未被紧邻否定的数值（原文分句边界守卫）。"""
+    raw = str(text or "")
+    token_text, index_map = _normalize_for_token_match_with_index(raw)
     values: list[Decimal] = []
     for match in _ANSWER_NUMBER_RE.finditer(token_text):
         parsed = to_decimal(match.group(0))
         if parsed is None:
             continue
-        prefix = normalize_text(token_text[max(0, match.start() - 16) : match.start()])
-        if not _is_immediately_negated(prefix):
+        raw_index = index_map[match.start()] if index_map else 0
+        if not _raw_prefix_is_negated(raw, raw_index):
             values.append(parsed)
     return values
 
@@ -440,29 +488,34 @@ def contains_any_unnegated(
     """
     del window  # 保留签名兼容；否定判断只认紧邻前缀，不使用宽窗口
     raw = text or ""
-    lowered_raw = raw.lower()
     for term in terms or []:
         term_text = str(term or "")
         if not term_text:
             continue
         stripped = term_text.strip()
-        if _NUMERIC_TOKEN.match(stripped):
-            hit = _format_token_match(term_text, stripped, lowered_raw)
+        normalized_term = normalize_for_token_match(stripped)
+        is_numeric_term = bool(_NUMERIC_TOKEN.match(normalized_term)) or (
+            "," in normalized_term
+            and bool(_NUMERIC_TOKEN.match(normalized_term.replace(",", "")))
+        )
+        if is_numeric_term:
+            hit = _format_token_match(term_text, normalized_term, raw)
             if hit is not None:
                 return hit
             continue
         norm_term, _term_index = _normalize_with_index(term_text)
         if not norm_term:
             continue
-        normalized_text, _index_map = _normalize_with_index(raw)
+        normalized_text, index_map = _normalize_with_index(raw)
         start = 0
         while True:
             index = normalized_text.find(norm_term, start)
             if index < 0:
                 break
-            # R5-A11：否定前缀基于去分隔符后的紧邻前缀匹配，支持词内空格 / 复合否定 / 双重否定。
-            prefix = normalized_text[max(0, index - 16) : index]
-            if not _is_immediately_negated(prefix):
+            # SR-08：否定前缀映射回原文并在分句/换行标点处截断，
+            # 既支持词内空格 / 复合否定 / 双重否定，又禁止跨句误判否定。
+            raw_index = index_map[index] if index_map else 0
+            if not _raw_prefix_is_negated(raw, raw_index):
                 return term_text
             start = index + 1
     return None

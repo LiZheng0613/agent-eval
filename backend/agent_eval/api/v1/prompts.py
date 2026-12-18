@@ -693,10 +693,11 @@ async def publish_template_to_domain(
         no_change = (
             target_latest is not None
             and target_latest.content == source_ver.content
+            and getattr(target, "deprecated_at", None) is None
+            and bool(getattr(target, "is_active", True))
         )
     if (
         target is not None
-        and not no_change
         and target.id != (parent.id if parent else None)
         and not overwrite
     ):
@@ -1062,6 +1063,11 @@ async def rollback_template(
                     domain_id=locked.domain_id,
                 )
             )
+            await db.flush()
+            # SR-18：提交前快照响应，避免提交后 reload 读到并发请求的新版本。
+            response_snapshot = PromptOut.model_validate(
+                await _reload_template(db, template_id)
+            )
             info = current_project_var.get()
             write_audit(
                 db,
@@ -1095,7 +1101,7 @@ async def rollback_template(
         ),
         platform=(locked.project_id is None and locked.domain_id is None),
     )
-    return PromptOut.model_validate(await _reload_template(db, template_id))
+    return response_snapshot
 
 
 @router.get(

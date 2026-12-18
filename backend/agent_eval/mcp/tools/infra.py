@@ -336,20 +336,60 @@ async def environment_variables_and_debug(
         # 纳入确认指纹，篡改入参不可复用票据。
         target: dict[str, Any] = {"action": action, "env_id": env_id}
         variables = (payload or {}).get("variables") if isinstance(payload, dict) else None
+        variable_count = len(variables) if isinstance(variables, (list, dict)) else 0
         if action == "replace_variables":
-            target["variable_count"] = (
-                len(variables) if isinstance(variables, (list, dict)) else 0
+            target["variable_count"] = variable_count
+
+            async def _replace_unmask_preview() -> Any:
+                return {
+                    "mask_secrets": False,
+                    "target": {
+                        "action": action,
+                        "env_id": int(env_id),
+                        "variable_count": variable_count,
+                    },
+                    "warning": (
+                        "确认后将整体覆盖环境变量池，且返回的密钥 / 凭据为明文，"
+                        "将直接进入外部模型上下文"
+                    ),
+                }
+
+            # SR-19：replace_variables + mask_secrets=False 合并提示「覆盖变量池 + 明文返回风险」。
+            pending = await ensure_confirmed(
+                tool_name="manage_environment_variables_and_debug",
+                action="replace_variables",
+                params={
+                    "env_id": int(env_id),
+                    "payload": payload,
+                    "mask_secrets": False,
+                    "unmask": True,
+                },
+                confirm_token=confirm_token,
+                preview_factory=_replace_unmask_preview,
+                summary=(
+                    f"整体覆盖环境 {env_id} 的变量池（共 {variable_count} 个变量，"
+                    "原变量将被替换），并关闭敏感信息掩码（密钥 / 凭据将以明文返回给外部模型）"
+                ),
+                web_url=web_url("/settings"),
+                hints=[
+                    "预览仅包含变量数量，不包含变量值",
+                    "如只需覆盖变量且保持掩码，请使用 mask_secrets=True（默认掩码）",
+                ],
             )
-        pending = await unmask_confirmation(
-            tool_name="manage_environment_variables_and_debug",
-            confirm_token=confirm_token,
-            target=target,
-            subject="环境变量池",
-            extra_params={"env_id": int(env_id), "payload": payload},
-        )
-        if pending is not None:
-            return pending
-        unmask_confirmed = True
+            if pending is not None:
+                return pending
+            unmask_confirmed = True
+        else:
+            pending = await unmask_confirmation(
+                tool_name="manage_environment_variables_and_debug",
+                confirm_token=confirm_token,
+                target=target,
+                subject="环境变量池",
+                extra_params={"env_id": int(env_id), "payload": payload},
+            )
+            if pending is not None:
+                return pending
+            unmask_confirmed = True
     if action == "list_variables":
         data = await client.request_json("GET", f"/environments/{env_id}/variables")
         return McpToolResult(

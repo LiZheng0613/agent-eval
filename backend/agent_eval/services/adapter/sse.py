@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import copy
 import json
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -189,6 +190,7 @@ async def consume_sse(
     raw_lines_buf: deque[str] = deque(maxlen=MAX_FRAMES)
     budget = _MetadataBudget()
     collectors = build_sse_collectors(extractors)
+    saw_json = False
 
     def append_content(text: str) -> None:
         nonlocal content_chars
@@ -200,7 +202,7 @@ async def consume_sse(
         _append_content(result, content_parts, piece, started_at)
 
     def dispatch() -> None:
-        nonlocal data_buffer, data_buffer_chars, event_name, total_frames
+        nonlocal data_buffer, data_buffer_chars, event_name, total_frames, saw_json
         if not data_buffer:
             event_name = None
             return
@@ -214,13 +216,22 @@ async def consume_sse(
         if not trimmed or trimmed == "[DONE]":
             return
         payloads: list[Any] = []
+        parsed_json = False
+        raw_recorded = False
         try:
             payloads = [json.loads(trimmed)]
-        except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
-            if _is_json_like_text(trimmed):
+            parsed_json = True
+        except (json.JSONDecodeError, ValueError, RecursionError, MemoryError) as exc:
+            # SR-10：仅当帧确实呈 JSON 语法特征（本流已解析过 JSON、JSON 结构开头、
+            # 超大整数 / 深嵌套异常）才计 malformed；纯文本 Markdown 帧（[1] / [注意] /
+            # {示例} 等）回退为普通纯文本正常拼接。
+            json_syntax_error = isinstance(exc, (RecursionError, MemoryError)) or (
+                isinstance(exc, ValueError)
+                and not isinstance(exc, json.JSONDecodeError)
+            )
+            if saw_json or _looks_like_json_frame(trimmed) or json_syntax_error:
                 # R2-A24 / R3-A10：同一事件多条 data 行容错——逐行解析合法 JSON；
-                # 任一行是畸形的 JSON-like 帧（含超大整数 ValueError / 深嵌套 RecursionError）
-                # 则整事件标记 malformed，不污染答案，由 chat() 转为可重试错误。
+                # 任一行是畸形的 JSON-like 帧则整事件标记 malformed，不污染答案。
                 if len(buffered_lines) > 1:
                     malformed_any = False
                     for item in buffered_lines:
@@ -229,21 +240,27 @@ async def consume_sse(
                             continue
                         try:
                             payloads.append(json.loads(piece))
+                            parsed_json = True
                         except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
                             malformed_any = True
                     if malformed_any or not payloads:
                         result.malformed_frames += 1
                         raw_lines_buf.append(trimmed)
+                        raw_recorded = True
                         if not payloads:
                             return
                 else:
                     result.malformed_frames += 1
                     raw_lines_buf.append(trimmed)
+                    raw_recorded = True
                     return
             else:
                 # 纯文本流保留前导/内部空格，避免 token 拼接丢失词间空白
                 payloads = [raw_joined]
-        raw_lines_buf.append(trimmed)
+        if parsed_json:
+            saw_json = True
+        if not raw_recorded:
+            raw_lines_buf.append(trimmed)
         for payload in payloads:
             if not isinstance(payload, dict):
                 if payload is None or payload == []:
@@ -323,7 +340,7 @@ async def consume_sse(
             payload_text = _truncated_line_payload(line)
             if payload_text is None:
                 return
-            if _is_json_like_text(payload_text):
+            if _looks_like_json_frame(payload_text) or saw_json:
                 result.malformed_frames += 1
                 return
         handle_line(line)
@@ -390,6 +407,21 @@ async def consume_sse(
                 trace,
             )
     return result
+
+
+_JSON_OBJECT_FRAME_RE = re.compile(r'^\s*\{\s*"')
+_JSON_ARRAY_FRAME_RE = re.compile(r'^\s*\[\s*[\{"\[]')
+
+
+def _looks_like_json_frame(text: str) -> bool:
+    """SR-10：仅把明确呈 JSON 结构开头的文本视为 JSON 帧（纯文本 Markdown 不算）。"""
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    return bool(
+        _JSON_OBJECT_FRAME_RE.match(stripped)
+        or _JSON_ARRAY_FRAME_RE.match(stripped)
+    )
 
 
 def _is_json_like_text(text: str) -> bool:

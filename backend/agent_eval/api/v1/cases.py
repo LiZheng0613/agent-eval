@@ -1637,8 +1637,19 @@ async def import_cases(
                 updates.pop("change_summary", None)
                 if "custom_fields" in updates:
                     incoming_custom = updates.get("custom_fields") or {}
+                    incoming_update_keys = set(incoming_custom_keys)
+                    existing_custom = dict(existing.custom_fields or {})
+                    coerced_custom = cleaned.get("custom_fields") or {}
+                    for key in custom_values:
+                        if key in active_field_keys:
+                            continue
+                        # SR-17：已软删字段值未变照常放行，Excel 改写则纳入 incoming 拒绝篡改。
+                        if not field_service.strict_value_equal(
+                            existing_custom.get(key), coerced_custom.get(key)
+                        ):
+                            incoming_update_keys.add(key)
                     merged_custom = {
-                        **(existing.custom_fields or {}),
+                        **existing_custom,
                         **incoming_custom,
                     }
                     updates["custom_fields"] = (
@@ -1648,16 +1659,18 @@ async def import_cases(
                             case_type=str(existing.case_type),
                             project_id=current_project_id(),
                             field_defs=field_defs_for_validation,
-                            incoming_keys=incoming_custom_keys,
+                            incoming_keys=incoming_update_keys,
                         )
                     )
-                # R1-A12：逐字段真实差异比较，原样重导（含 JSON 结构化字段与
-                # custom_fields）不产生 update / 版本递增 / 修订记录。
+                # R1-A12 / SR-17：逐字段真实差异比较（严格类型），原样重导
+                # （含 JSON 结构化字段与 custom_fields）不产生 update / 版本递增 / 修订记录。
                 changes = {
                     key: value
                     for key, value in updates.items()
-                    if _comparable_field_value(getattr(existing, key, None))
-                    != _comparable_field_value(value)
+                    if not field_service.strict_value_equal(
+                        _comparable_field_value(getattr(existing, key, None)),
+                        _comparable_field_value(value),
+                    )
                 }
                 updates = changes
                 if not updates:
@@ -2015,7 +2028,10 @@ async def update_case(
             incoming_keys = {
                 key
                 for key, value in incoming_map.items()
-                if value is None or existing_custom.get(key) != value
+                if value is None
+                or not field_service.strict_value_equal(
+                    existing_custom.get(key), value
+                )
             }
             # PATCH 语义：以现有值为底做合并；显式传 None 表示清除该 key。
             merged_custom = dict(existing_custom)
@@ -3735,7 +3751,7 @@ async def export_case_executions(
                 include_sandbox=include_sandbox,
                 exported_by=operator,
                 exported_at=exported_at,
-                row_count=row_count,
+                row_count=int(stats.get("total") or 0),
                 stats=stats,
             ),
             media_type="application/x-ndjson; charset=utf-8",

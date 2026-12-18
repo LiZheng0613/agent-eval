@@ -841,6 +841,8 @@ def _compile_expression(expression: str) -> Any:
     except jinja2.TemplateSyntaxError:
         # 语法错误交由 compile_expression 给出原始错误信息
         pass
+    except (RecursionError, MemoryError) as exc:
+        raise _TemplateBudgetError("模板表达式解析递归或内存超过编译安全上限") from exc
     try:
         return _ENV.compile_expression(expression)
     except RecursionError as exc:

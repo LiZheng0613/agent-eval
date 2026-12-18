@@ -208,17 +208,18 @@ ExecutionStatScope = tuple[int, int, list[int]]
 
 async def _purge_task_executions(
     db: AsyncSession, task_id: int, *, batch_size: int = 500
-) -> list[ExecutionStatScope]:
-    """删除任务下的执行明细，返回受影响用例的执行态重算范围。
+) -> tuple[list[ExecutionStatScope], list[dict[str, Any]]]:
+    """删除任务下的执行明细，返回受影响用例范围与待清理冷盘元信息。
 
-    删除仍在调用方事务内完成，保证与任务删除原子；执行态读模型重算改由
-    ``_refresh_purged_case_stats`` 在提交后用独立事务分批完成，避免长事务内
-    堆积大量 ``pg_advisory_xact_lock``，也避免重算失败污染删除事务。
+    删除仍在调用方事务内完成，保证与任务删除原子；执行态读模型重算与冷盘 Trace
+    清理改由调用方在 **``await db.commit()`` 成功之后** 执行，确保事务回滚绝不
+    丢失磁盘 Trace，也避免在 ``FOR UPDATE`` 锁内执行磁盘扫描。
 
     R2-P2-08：删除前对执行行加 ``FOR UPDATE``，并依赖调用方已持有的任务行锁
     阻止新执行入队，消除“最后一次空查询到删除任务之间又插入新执行”的窗口。
     """
     affected: dict[tuple[int, int], set[int]] = {}
+    trace_cleanup: list[dict[str, Any]] = []
     while True:
         rows = (
             await db.execute(
@@ -238,12 +239,14 @@ async def _purge_task_executions(
         ).all()
         ids = [int(row[0]) for row in rows]
         if not ids:
-            return [
-                (project_id, case_id, sorted(envs))
-                for (project_id, case_id), envs in affected.items()
-            ]
-        # R1-A25：热删执行行前同步清理冷盘 Trace / journal / .secrets.enc，
-        # 与维护清理同口径；冷盘清理失败仅告警，绝不阻断数据库删除。
+            return (
+                [
+                    (project_id, case_id, sorted(envs))
+                    for (project_id, case_id), envs in affected.items()
+                ],
+                trace_cleanup,
+            )
+        # R1-A25 / SR-14：仅收集冷盘清理元信息，提交成功后再执行磁盘删除。
         project_ids = {
             int(row[1]) for row in rows if row[1] is not None
         }
@@ -269,32 +272,16 @@ async def _purge_task_executions(
             ) or current_domain_code_var.get()
             if project_id is None:
                 continue
-            try:
-                if trace_ref:
-                    await trace_store.delete_execution_trace(
-                        project_id=project_id,
-                        ref=trace_ref,
-                        domain_code=domain_code,
-                        stage=stage,
-                    )
-                else:
-                    # trace_blob_ref 缺失的历史行按执行 id 兜底扫描清理。
-                    await trace_store.reset_execution_trace(
-                        project_id=project_id,
-                        execution_id=execution_id,
-                        trace_ref=None,
-                        domain_code=domain_code,
-                        stage=stage,
-                        task_id=task_id,
-                    )
-            except Exception:
-                logger.warning(
-                    "删除任务时清理冷盘 Trace 失败 task=%s execution=%s ref=%s",
-                    task_id,
-                    execution_id,
-                    trace_ref,
-                    exc_info=True,
-                )
+            trace_cleanup.append(
+                {
+                    "execution_id": execution_id,
+                    "project_id": project_id,
+                    "trace_ref": trace_ref,
+                    "domain_code": domain_code,
+                    "stage": stage,
+                    "task_id": task_id,
+                }
+            )
         for row in rows:
             project_id = int(row[1]) if row[1] is not None else None
             case_id = int(row[2]) if row[2] is not None else None
@@ -308,6 +295,41 @@ async def _purge_task_executions(
         await db.execute(delete(FactResult).where(FactResult.execution_id.in_(ids)))
         await db.execute(delete(ExecutionRecord).where(ExecutionRecord.id.in_(ids)))
         await db.flush()
+
+
+async def _cleanup_purged_traces(targets: list[dict[str, Any]]) -> None:
+    """SR-14：事务提交成功后清理冷盘 Trace / journal / .secrets.enc（失败仅告警）。"""
+    for item in targets:
+        project_id = int(item["project_id"])
+        execution_id = int(item["execution_id"])
+        trace_ref = item.get("trace_ref")
+        task_id = int(item["task_id"])
+        try:
+            if trace_ref:
+                await trace_store.delete_execution_trace(
+                    project_id=project_id,
+                    ref=str(trace_ref),
+                    domain_code=item.get("domain_code"),
+                    stage=item.get("stage"),
+                )
+            else:
+                # trace_blob_ref 缺失的历史行按执行 id 兜底扫描清理。
+                await trace_store.reset_execution_trace(
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    trace_ref=None,
+                    domain_code=item.get("domain_code"),
+                    stage=item.get("stage"),
+                    task_id=task_id,
+                )
+        except Exception:
+            logger.warning(
+                "删除任务时清理冷盘 Trace 失败 task=%s execution=%s ref=%s",
+                task_id,
+                execution_id,
+                trace_ref,
+                exc_info=True,
+            )
 
 
 async def _refresh_purged_case_stats(
@@ -1160,12 +1182,14 @@ async def batch_delete_tasks(
             await db.rollback()
             continue
         # 先分批清理执行明细，再删任务；派生批次仅解除关联（FK SET NULL），历史保留。
-        scopes = await _purge_task_executions(db, task_id)
+        scopes, trace_targets = await _purge_task_executions(db, task_id)
         await db.execute(
             delete(CaseRetryQueue).where(CaseRetryQueue.task_id == task_id)
         )
         await db.delete(task)
         await db.commit()
+        # SR-14：提交成功后再清理冷盘文件，事务回滚绝不丢 Trace。
+        await _cleanup_purged_traces(trace_targets)
         # 删除提交后再用独立事务分批重算统计，避免长事务与锁堆积。
         await _refresh_purged_case_stats(scopes)
         deleted_ids.append(task_id)
@@ -1205,12 +1229,14 @@ async def delete_task(
         raise ConflictError(reason)
     code = task.code
     # 先分批清理执行明细，再删任务；派生批次仅解除关联（FK SET NULL），历史保留。
-    scopes = await _purge_task_executions(db, task_id)
+    scopes, trace_targets = await _purge_task_executions(db, task_id)
     await db.execute(
         delete(CaseRetryQueue).where(CaseRetryQueue.task_id == task_id)
     )
     await db.delete(task)
     await db.commit()
+    # SR-14：提交成功后再清理冷盘文件，事务回滚绝不丢 Trace。
+    await _cleanup_purged_traces(trace_targets)
     # 删除提交后再用独立事务分批重算统计，避免长事务与锁堆积。
     await _refresh_purged_case_stats(scopes)
     await control_store.clear(task_id)

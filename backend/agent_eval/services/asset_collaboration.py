@@ -939,8 +939,19 @@ async def publish_asset_to_domain(
             source_ver is not None
             and target_ver is not None
             and source_ver.content == target_ver.content
+            and getattr(existing, "deprecated_at", None) is None
+            and bool(getattr(existing, "is_active", True))
         )
-    if existing is not None and not overwrite and not prompt_no_change:
+    has_lineage = (
+        existing is not None
+        and getattr(source, "forked_from_id", None) is not None
+        and int(existing.id) == int(source.forked_from_id)
+    )
+    if (
+        existing is not None
+        and not overwrite
+        and not (prompt_no_change and has_lineage)
+    ):
         raise ConflictError(f"业务域已存在同编码共享{spec.label}，请显式 overwrite_existing=true 后发布新版本")
     data = _copy_columns(source)
     # R2-P2-01：is_active 由目标作用域凭据状态决定，复制源后再显式剔除。

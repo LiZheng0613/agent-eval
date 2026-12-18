@@ -717,11 +717,17 @@ async def update_environment(
                 if "headers_template" in data
                 else env.headers_template
             )
-            merged_hook = (
-                data["pre_hook"]
-                if "pre_hook" in data and isinstance(data["pre_hook"], dict)
-                else (env.pre_hook if isinstance(env.pre_hook, dict) else {})
-            )
+            if "pre_hook" in data:
+                # SR-19：显式 pre_hook=None 表示清空，不得回退旧 pre_hook 敏感值误报 403。
+                merged_hook = (
+                    data["pre_hook"]
+                    if isinstance(data["pre_hook"], dict)
+                    else {}
+                )
+            else:
+                merged_hook = (
+                    env.pre_hook if isinstance(env.pre_hook, dict) else {}
+                )
             existing_hook = env.pre_hook if isinstance(env.pre_hook, dict) else {}
             reused_hook_headers = merge_placeholders(
                 merged_hook.get("headers") or {}, existing_hook.get("headers") or {}

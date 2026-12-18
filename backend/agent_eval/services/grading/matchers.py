@@ -171,11 +171,12 @@ _ANSWER_NUMBER_RE = re.compile(r"(?<![0-9A-Za-z_.])-?\d+(?:,\d{3})*(?:\.\d+)?")
 
 
 def _answer_numbers(text: str) -> list[Decimal]:
-    """提取答案中出现的全部数值（含千分位金额），用于集合 / MustNot 的数值等价比较。
+    """提取答案中出现的全部数值（含千分位金额，不排除否定语境）。
 
     字母数字编码（如订单号 ``A2024001``）中的数字不计入，避免被误当作金额 / 笔数。
-    R6-A01：复用统一 token 归一化基座，使 ``1\\u200b0`` / ``1…0`` / ``1—0`` / ``1~0``
-    与 ``10`` 等价。
+    R6-A01 / SR-08：复用统一 token 归一化基座（含 U+2212 折叠）。
+    需要遵守「不含10」等否定守卫的集合 / MustNot 场景请使用
+    :func:`iter_unnegated_numbers`。
     """
     values: list[Decimal] = []
     for match in _ANSWER_NUMBER_RE.finditer(normalize_for_token_match(text)):
@@ -220,7 +221,8 @@ def _match_set(
         if expected_number is not None:
             # 期望元素是数字：优先与答案中的数值做等价比较（10 == 10.00），再回退边界文本匹配
             if answer_numbers is None:
-                answer_numbers = _answer_numbers(answer)
+                # SR-08：「不含10」不得误过正向 set ["10"]。
+                answer_numbers = iter_unnegated_numbers(answer)
             hit = any(
                 abs(actual - expected_number) <= Decimal("1e-9") for actual in answer_numbers
             )

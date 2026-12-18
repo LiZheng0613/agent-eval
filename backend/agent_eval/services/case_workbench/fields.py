@@ -42,6 +42,21 @@ _ADVISORY_MOD = 2_147_483_647
 _FIELD_CATALOG_LOCK_KEY = 811_733
 
 
+def strict_value_equal(left: Any, right: Any) -> bool:
+    """SR-17：递归严格类型相等比较，杜绝 ``1 == True`` / ``0 == False`` 绕过校验。"""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(strict_value_equal(left[key], right[key]) for key in left)
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            strict_value_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
 def _reserved_excel_labels() -> set[str]:
     """内置 Excel 表头；自定义字段 label 不得与任意内置列重名。"""
     from agent_eval.services.io.excel import EXCEL_COLUMNS

@@ -38,6 +38,7 @@ async def telemetry_refresh_block_reason(
     trace_ref: str | None,
     domain_code: str | None = None,
     stage: str | None = None,
+    telemetry_status: str | None = None,
 ) -> str | None:
     """返回不可重拉的原因；``None`` 表示可以重拉。
 
@@ -62,8 +63,15 @@ async def telemetry_refresh_block_reason(
     if isinstance(telemetry, dict) and telemetry.get(RUNTIME_SECRETS_DISCARDED_KEY):
         # D5-02：动态密钥旁路文件已删除，重拉写盘无法再对运行期凭据脱敏。
         return RUNTIME_SECRETS_DISCARDED_REASON
-    # R2-A30：写盘失败保留 secrets 时即使 flag 未落盘也必须拒绝重拉（fail-closed）。
-    if await trace_store.execution_secrets_exist(
+    # R2-A30 / SR-09：仅当执行已处于收敛终态（ENRICHED / FAILED）且 .secrets.enc
+    # 仍残留磁盘时才拒绝重拉；PENDING / PARTIAL 仍在退避重试链路中，必须正常放行。
+    status = (
+        str(telemetry_status).upper()
+        if telemetry_status is not None
+        else None
+    )
+    terminal = status is None or status in {"ENRICHED", "FAILED"}
+    if terminal and await trace_store.execution_secrets_exist(
         project_id=int(project_id), ref=str(trace_ref), domain_code=domain_code, stage=stage
     ):
         return RUNTIME_SECRETS_PRESENT_REASON

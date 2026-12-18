@@ -2285,9 +2285,11 @@ async def transfer_candidate_to_dev(
         ).scalar_one_or_none()
         if candidate is None:
             raise NotFoundError("候选用例不存在")
-        # R1-A16：已转正候选不可再次转交，避免状态被覆盖为 TRIAGED 及后续驳回/撤回不一致。
+        # R1-A16 / SR-16：已转正 / 已拒绝候选不可再次转交，避免状态被覆盖及后续不一致。
         if candidate.status == "PROMOTED" or candidate.promoted_case_id is not None:
             raise ConflictError("候选坏例已转正为正式用例，不能再次转交开发")
+        if candidate.status == "REJECTED":
+            raise ConflictError("候选坏例已被拒绝，不能转交开发")
         source = await db.get(Project, candidate.project_id)
         if source is None or source.stage != "QA":
             raise ValidationError("仅 QA 候选池可以转交开发")
@@ -2712,12 +2714,12 @@ async def _approve_qa_to_dev(
             )
     await _sync_transferred_gold_queries(db, snapshot, target_case, target_project)
 
-    if promotion.source_candidate_id is not None:
+    if candidate_id is not None:
         if candidate is None:
             candidate = (
                 await db.execute(
                     select(CaseCandidate)
-                    .where(CaseCandidate.id == int(promotion.source_candidate_id))
+                    .where(CaseCandidate.id == int(candidate_id))
                     .with_for_update()
                 )
             ).scalar_one_or_none()

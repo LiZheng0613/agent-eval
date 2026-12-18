@@ -403,10 +403,18 @@ def _pick_scenario(
         strict_score = 0
         value_score = 0
         for fact in facts:
-            if match_fact(fact, answer, claims).passed:
+            tolerances = envelope.tolerances if envelope is not None else None
+            aliases = envelope.aliases if envelope is not None else None
+            if match_fact(
+                fact, answer, claims, tolerances, aliases=aliases
+            ).passed:
                 strict_score += 1
             if match_fact(
-                fact.model_copy(update={"require_name": False}), answer, claims
+                fact.model_copy(update={"require_name": False}),
+                answer,
+                claims,
+                tolerances,
+                aliases=aliases,
             ).passed:
                 value_score += 1
         if strict_score <= 0 and value_score <= 0:

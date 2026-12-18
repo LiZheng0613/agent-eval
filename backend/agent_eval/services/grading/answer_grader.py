@@ -133,7 +133,7 @@ async def grade_answer(
     ):
         reason = (
             "partial_required_facts_unmatched: partial.required_facts "
-            "未命中 answer_envelope.must 的任何 id/label，facts 闸门按配置错误失败"
+            "存在未命中 answer_envelope.must 任何 id/label 的项，facts 闸门按配置错误失败"
         )
         notes.append(reason)
         result.facts.append(

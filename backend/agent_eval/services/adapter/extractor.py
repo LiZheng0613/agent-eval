@@ -359,7 +359,7 @@ def _extract_large_response(
             if _has_value(value):
                 final_answer = _as_text(value)
             else:
-                if isinstance(spec, dict) and spec.get("legacy_fallback"):
+                if isinstance(spec, dict) and spec.get("legacy_fallback", True):
                     for path in FALLBACK_ANSWER_PATHS:
                         supported, candidate = _walk_simple_path(payload, path)
                         if supported and _has_value(candidate):
@@ -380,15 +380,18 @@ def _extract_large_response(
             rejected_answer = True
         elif _has_value(value):
             final_answer = _as_text(value)
-    if final_answer is None and not rejected_answer:
-        for path in FALLBACK_ANSWER_PATHS:
-            supported, value = _walk_simple_path(payload, path)
-            if supported and _has_value(value):
-                final_answer = _as_text(value)
-                break
-    if final_answer is None and not rejected_answer and _has_value(context.content):
-        # 简单路径确无命中时仍可回退聚合文本；表达式被策略拒绝时不再用原文凑数
-        final_answer = _as_text(context.content)
+    # SR-11：is_extraction_spec 分支已按 legacy_fallback / fallback_content 显式处理
+    # 兜底；禁止再穿透到无条件 FALLBACK_ANSWER_PATHS / context.content 回退。
+    if not is_extraction_spec(spec):
+        if final_answer is None and not rejected_answer:
+            for path in FALLBACK_ANSWER_PATHS:
+                supported, value = _walk_simple_path(payload, path)
+                if supported and _has_value(value):
+                    final_answer = _as_text(value)
+                    break
+        if final_answer is None and not rejected_answer and _has_value(context.content):
+            # 简单路径确无命中时仍可回退聚合文本；表达式被策略拒绝时不再用原文凑数
+            final_answer = _as_text(context.content)
     return final_answer, fields, traces
 
 

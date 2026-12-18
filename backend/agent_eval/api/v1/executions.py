@@ -907,6 +907,9 @@ async def refresh_execution_telemetry(
         trace_ref=record.trace_blob_ref,
         domain_code=current_domain_code_var.get(),
         stage=current_project_stage_var.get(),
+        telemetry_status=(
+            str(record.telemetry_status) if record.telemetry_status is not None else None
+        ),
     )
     if block_reason is not None:
         raise ConflictError(block_reason)

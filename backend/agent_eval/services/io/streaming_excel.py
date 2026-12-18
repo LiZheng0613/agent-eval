@@ -12,7 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Callable
+import os
+import pickle
+import shutil
+import sqlite3
+import tempfile
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import datetime
 from typing import Any
 
@@ -120,6 +125,60 @@ def _distribution_text(counter: dict[str, int]) -> str:
     return " · ".join(f"{key} {value}" for key, value in counter.items()) or "—"
 
 
+_ISSUE_SPILL_THRESHOLD = 1000
+
+
+class _IssueSpillStore:
+    """SR-12：问题清单候选超过阈值后外排到临时 SQLite，保持全局排序与 O(1) 内存。"""
+
+    def __init__(self) -> None:
+        self._dir = tempfile.mkdtemp(prefix="agenteval-issue-spill-")
+        self._path = os.path.join(self._dir, "issues.sqlite3")
+        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=OFF")
+        self._conn.execute("PRAGMA synchronous=OFF")
+        self._conn.execute(
+            "CREATE TABLE issues ("
+            "sort_group INTEGER NOT NULL, score INTEGER NOT NULL, exec_id TEXT NOT NULL, "
+            "seq INTEGER NOT NULL, payload BLOB NOT NULL)"
+        )
+        self._conn.execute(
+            "CREATE INDEX idx_issue_sort ON issues (sort_group, score, exec_id, seq)"
+        )
+        self._seq = 0
+
+    def add(self, sort_key: tuple[int, int, str], issue_row: list[Any]) -> None:
+        self._seq += 1
+        self._conn.execute(
+            "INSERT INTO issues (sort_group, score, exec_id, seq, payload) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                int(sort_key[0]),
+                int(sort_key[1]),
+                str(sort_key[2]),
+                self._seq,
+                pickle.dumps(issue_row, protocol=pickle.HIGHEST_PROTOCOL),
+            ),
+        )
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def iter_sorted(self) -> Iterator[list[Any]]:
+        self._conn.commit()
+        cursor = self._conn.execute(
+            "SELECT payload FROM issues "
+            "ORDER BY sort_group, score, exec_id, seq"
+        )
+        for (payload,) in cursor:
+            yield pickle.loads(payload)
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._conn.close()
+        shutil.rmtree(self._dir, ignore_errors=True)
+
+
 class _TaskStreamAccumulator:
     """任务结果流式导出期间边读边聚合概览/问题清单所需数据（R4-A11）。"""
 
@@ -149,6 +208,8 @@ class _TaskStreamAccumulator:
             "self_check_error": 0,
         }
         self.issue_candidates: list[tuple[tuple[int, int, str], list[Any]]] = []
+        self._issue_spill: _IssueSpillStore | None = None
+        self._issue_total = 0
 
     def add(self, row: dict[str, Any]) -> None:
         for key in (
@@ -204,7 +265,40 @@ class _TaskStreamAccumulator:
                 history_rates=self.history_rates,
             )
             if issue_rows:
-                self.issue_candidates.append(((meta[0], meta[1], meta[2]), issue_rows[0]))
+                sort_key = (meta[0], meta[1], meta[2])
+                issue_row = issue_rows[0]
+                self._issue_total += 1
+                if (
+                    self._issue_spill is None
+                    and len(self.issue_candidates) < _ISSUE_SPILL_THRESHOLD
+                ):
+                    self.issue_candidates.append((sort_key, issue_row))
+                else:
+                    if self._issue_spill is None:
+                        self._issue_spill = _IssueSpillStore()
+                        for existing_key, existing_row in self.issue_candidates:
+                            self._issue_spill.add(existing_key, existing_row)
+                        self.issue_candidates = []
+                    self._issue_spill.add(sort_key, issue_row)
+
+    @property
+    def issue_total(self) -> int:
+        return self._issue_total
+
+    def iter_issue_rows(self) -> Iterator[list[Any]]:
+        """按完整集合排序键流式产出问题清单行。"""
+        if self._issue_spill is not None:
+            yield from self._issue_spill.iter_sorted()
+            return
+        for _sort_key, issue_row in sorted(
+            self.issue_candidates, key=lambda item: item[0]
+        ):
+            yield issue_row
+
+    def close(self) -> None:
+        if self._issue_spill is not None:
+            self._issue_spill.close()
+            self._issue_spill = None
 
     def quality_view(self) -> dict[str, Any]:
         return {
@@ -257,78 +351,76 @@ async def write_task_results_workbook(
         history_rates=history_rates,
     )
     row_count = 0
-
-    def _flush_batch(batch: list[dict[str, Any]]) -> None:
-        nonlocal row_count
-        for row in batch:
-            row_count += 1
-            accumulator.add(row)
-
-            result_values = _result_key_rows([row])[0]
-            result_values[0] = row_count
-            _append_row(result_sheet, RESULT_KEY_COLUMNS, result_values, hyperlinks=result_links)
-            if raw_sheet is not None:
-                raw_values = _raw_rows([row])[0]
-                raw_values[0] = row_count
-                _append_row(raw_sheet, TASK_RESULT_COLUMNS, raw_values)
-
-    pending: list[dict[str, Any]] = []
-    async for row in rows:
-        pending.append(row)
-        if len(pending) >= 200:
-            batch = pending
-            pending = []
-            await asyncio.to_thread(_flush_batch, batch)
-    if pending:
-        await asyncio.to_thread(_flush_batch, pending)
-
-    # 问题清单按完整集合排序口径输出，并恢复「问题归属」下拉校验。
-    sorted_issues = sorted(
-        accumulator.issue_candidates, key=lambda item: item[0]
-    )
-
-    def _flush_issues() -> None:
-        for index, (_sort_key, issue_row) in enumerate(sorted_issues, start=1):
-            values = list(issue_row)
-            values[0] = index
-            _append_row(issue_sheet, ISSUE_COLUMNS, values, hyperlinks=issue_links)
-
-    await asyncio.to_thread(_flush_issues)
-    apply_dropdown(
-        issue_sheet,
-        ISSUE_COLUMNS,
-        len(sorted_issues),
-        "问题归属",
-        OWNERSHIP_OPTIONS,
-    )
-
-    _append_overview(
-        overview,
-        _overview_sections(
-            task,
-            metrics,
-            [],
-            environment_name=environment_name,
-            scope_label=scope_label,
-            exported_by=exported_by,
-            exported_at=exported_at,
-            include_raw=include_raw,
-            plan_context=plan_context,
-            row_count=total_rows,
-            version_info=accumulator.version_info,
-            quality=accumulator.quality_view(),
-        ),
-    )
-    _append_overview(
-        notes_sheet,
-        task_results_notes_sections(
-            base_url=base_url,
-            borderline_score=borderline_score,
-        ),
-    )
     try:
+        def _flush_batch(batch: list[dict[str, Any]]) -> None:
+            nonlocal row_count
+            for row in batch:
+                row_count += 1
+                accumulator.add(row)
+
+                result_values = _result_key_rows([row])[0]
+                result_values[0] = row_count
+                _append_row(result_sheet, RESULT_KEY_COLUMNS, result_values, hyperlinks=result_links)
+                if raw_sheet is not None:
+                    raw_values = _raw_rows([row])[0]
+                    raw_values[0] = row_count
+                    _append_row(raw_sheet, TASK_RESULT_COLUMNS, raw_values)
+
+        pending: list[dict[str, Any]] = []
+        async for row in rows:
+            pending.append(row)
+            if len(pending) >= 200:
+                batch = pending
+                pending = []
+                await asyncio.to_thread(_flush_batch, batch)
+        if pending:
+            await asyncio.to_thread(_flush_batch, pending)
+
+        # 问题清单按完整集合排序口径流式输出，并恢复「问题归属」下拉校验。
+        issue_total = accumulator.issue_total
+
+        def _flush_issues() -> None:
+            for index, issue_row in enumerate(accumulator.iter_issue_rows(), start=1):
+                values = list(issue_row)
+                values[0] = index
+                _append_row(issue_sheet, ISSUE_COLUMNS, values, hyperlinks=issue_links)
+
+        await asyncio.to_thread(_flush_issues)
+        apply_dropdown(
+            issue_sheet,
+            ISSUE_COLUMNS,
+            issue_total,
+            "问题归属",
+            OWNERSHIP_OPTIONS,
+        )
+
+        _append_overview(
+            overview,
+            _overview_sections(
+                task,
+                metrics,
+                [],
+                environment_name=environment_name,
+                scope_label=scope_label,
+                exported_by=exported_by,
+                exported_at=exported_at,
+                include_raw=include_raw,
+                plan_context=plan_context,
+                row_count=total_rows,
+                version_info=accumulator.version_info,
+                quality=accumulator.quality_view(),
+            ),
+        )
+        _append_overview(
+            notes_sheet,
+            task_results_notes_sections(
+                base_url=base_url,
+                borderline_score=borderline_score,
+            ),
+        )
         await asyncio.to_thread(workbook.save, path)
     finally:
+        accumulator.close()
         with contextlib.suppress(Exception):
             workbook.close()
 

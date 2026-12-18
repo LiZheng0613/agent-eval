@@ -17,6 +17,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from agent_eval.core.audit import write_audit
 from agent_eval.core.context import CurrentUser
@@ -542,6 +543,7 @@ async def _load_triage_entries(
     since: datetime | None = None,
     until: datetime | None = None,
     environment_id: int | None = None,
+    defer_self_check: bool = False,
 ) -> list[_TriageEntry]:
     """加载任务最新失败执行的 triage 视图（只读用户不写库，缺失行动态派生）。
 
@@ -582,6 +584,17 @@ async def _load_triage_entries(
             exec_conditions.append(
                 ExecutionRecord.environment_id == int(environment_id)
             )
+    # SR-15：triage 视图不使用的大 JSONB 列按需 defer，显著降低全任务加载内存。
+    deferred_columns = [
+        defer(ExecutionRecord.case_snapshot),
+        defer(ExecutionRecord.rule_result),
+        defer(ExecutionRecord.judge_result),
+        defer(ExecutionRecord.answer_grading),
+        defer(ExecutionRecord.fact_results),
+        defer(ExecutionRecord.diagnostics),
+    ]
+    if defer_self_check:
+        deferred_columns.append(defer(ExecutionRecord.self_check))
     rows = (
         await db.execute(
             select(ExecutionRecord, CaseTriage, TestCase)
@@ -589,6 +602,7 @@ async def _load_triage_entries(
             .join(TestCase, TestCase.id == ExecutionRecord.case_id)
             .where(*exec_conditions)
             .order_by(ExecutionRecord.id)
+            .options(*deferred_columns)
         )
     ).all()
     needs_virtual = any(triage is None for _exec, triage, _case in rows)
@@ -757,6 +771,7 @@ async def triage_summary(
         since=since,
         until=until,
         environment_id=environment_id,
+        defer_self_check=True,
     )
     timestamp = now()
     counts = TriageStageCounts()
@@ -914,7 +929,9 @@ async def triage_assignees(
     db: AsyncSession, task: BatchTask, *, allow_write: bool = True
 ) -> list[TriageAssigneeOut]:
     project_id = int(task.project_id)
-    entries = await _load_triage_entries(db, task, allow_write=allow_write)
+    entries = await _load_triage_entries(
+        db, task, allow_write=allow_write, defer_self_check=True
+    )
     members = await _active_members(db, project_id)
     timestamp = now()
     stats: dict[str, dict] = defaultdict(
@@ -1005,56 +1022,76 @@ async def triage_assignees(
 async def triage_events(
     db: AsyncSession, task: BatchTask, execution_id: int, *, allow_write: bool = True
 ) -> list[TriageEventOut]:
-    entries = await _load_triage_entries(db, task, allow_write=allow_write)
-    entry = next(
-        (item for item in entries if int(item.triage.execution_id) == int(execution_id)),
-        None,
-    )
-    if entry is None:
-        # 兼容历史已物化的非最新失败记录时间线（保持既有只读语义）。
-        legacy = (
-            await db.execute(
-                select(CaseTriage).where(
-                    CaseTriage.task_id == task.id,
-                    CaseTriage.execution_id == execution_id,
-                )
+    task_id = int(task.id)
+    if allow_write:
+        # 与既有写路径口径一致：单条详情请求仅补齐该执行对应 triage 行（若在最新失败集合内）。
+        await _ensure_triage_rows(
+            db, task, allow_write=True, execution_ids={int(execution_id)}
+        )
+    row = (
+        await db.execute(
+            select(ExecutionRecord, CaseTriage, TestCase)
+            .outerjoin(CaseTriage, CaseTriage.execution_id == ExecutionRecord.id)
+            .join(TestCase, TestCase.id == ExecutionRecord.case_id)
+            .where(
+                ExecutionRecord.id == int(execution_id),
+                ExecutionRecord.task_id == task_id,
             )
-        ).scalar_one_or_none()
-        if legacy is None:
-            raise NotFoundError("处理记录不存在")
-        legacy_rows = (
+        )
+    ).first()
+    if row is not None:
+        execution, triage, case_row = row
+        if triage is None:
+            members = await _active_members(db, task.project_id)
+            virtual = _build_virtual_triage(
+                task,
+                execution,
+                case_row.owner,
+                members,
+                _stable_triage_timestamp(execution),
+            )
+            return [
+                TriageEventOut(
+                    # R2-A39：稳定负值虚拟事件 id，不与真实自增序列冲突；时间取与物化
+                    # CREATE 事件相同的稳定派生时间，兼容无真实事件行的只读时间线。
+                    id=-int(execution.id),
+                    from_stage=None,
+                    to_stage=virtual.stage,
+                    action="CREATE",
+                    actor="system",
+                    note=virtual.initial_note,
+                    created_at=virtual.updated_at,
+                )
+            ]
+        rows = (
             await db.execute(
                 select(CaseTriageEvent)
-                .where(CaseTriageEvent.triage_id == legacy.id)
+                .where(CaseTriageEvent.triage_id == triage.id)
                 .order_by(CaseTriageEvent.created_at.asc(), CaseTriageEvent.id.asc())
                 .limit(200)
             )
         ).scalars().all()
-        return [TriageEventOut.model_validate(row) for row in legacy_rows]
-    if entry.is_virtual:
-        execution = entry.execution
-        return [
-            TriageEventOut(
-                # R2-A39：稳定负值虚拟事件 id，不与真实自增序列冲突；时间取与物化
-                # CREATE 事件相同的稳定派生时间，兼容无真实事件行的只读时间线。
-                id=-int(execution.id),
-                from_stage=None,
-                to_stage=entry.triage.stage,
-                action="CREATE",
-                actor="system",
-                note=entry.triage.initial_note,
-                created_at=entry.triage.updated_at,
+        return [TriageEventOut.model_validate(item) for item in rows]
+    # 兼容历史已物化的非最新失败记录时间线（保持既有只读语义）。
+    legacy = (
+        await db.execute(
+            select(CaseTriage).where(
+                CaseTriage.task_id == task.id,
+                CaseTriage.execution_id == execution_id,
             )
-        ]
-    rows = (
+        )
+    ).scalar_one_or_none()
+    if legacy is None:
+        raise NotFoundError("处理记录不存在")
+    legacy_rows = (
         await db.execute(
             select(CaseTriageEvent)
-            .where(CaseTriageEvent.triage_id == entry.triage.id)
+            .where(CaseTriageEvent.triage_id == legacy.id)
             .order_by(CaseTriageEvent.created_at.asc(), CaseTriageEvent.id.asc())
             .limit(200)
         )
     ).scalars().all()
-    return [TriageEventOut.model_validate(row) for row in rows]
+    return [TriageEventOut.model_validate(item) for item in legacy_rows]
 
 
 async def _add_event(
@@ -1338,7 +1375,9 @@ async def bulk_triage(
                         CaseTriage.stage.in_(OPEN_STAGES),
                         CaseTriage.assignee.is_not(None),
                         ExecutionRecord.status.in_(TRIAGE_STATUSES),
-                        CaseTriage.execution_id.in_(_latest_scope_triage_subquery(task_id)),
+                        # SR-15：BALANCE 仅按每用例最新终态（FINISHED_STATUSES）统计在办负载，
+                        # 避免已修复 PASS 的历史项扭曲均衡。
+                        CaseTriage.execution_id.in_(_latest_exec_subquery(task_id)),
                     )
                     .group_by(CaseTriage.assignee)
                 )
@@ -1467,6 +1506,7 @@ async def triage_clusters(
         since=since,
         until=until,
         environment_id=environment_id,
+        defer_self_check=True,
     )
     timestamp = now()
     groups: dict[tuple[str, str | None], dict] = {}

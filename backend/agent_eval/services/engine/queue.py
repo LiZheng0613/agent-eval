@@ -295,9 +295,9 @@ async def request_task_start(
         ):
             return False
         state = await control_store.get_state(task_id)
-        # R3-A13：控制面 ABORTING（以及 DB control_state=ABORTING）表示终止正在进行，
-        # 恢复 / 失败重跑必须拒绝（API 返回 409），不能与终止收口并发互相覆盖。
-        if (
+        # R3-A13 / SR-13：恢复 / 失败重跑必须拒绝 ABORTING（API 返回 409），
+        # 普通 PENDING 启动与 scheduler.start 对齐，允许带 ABORTING 进入 worker 统一收口。
+        if (retry_failed or resume) and (
             state == ControlState.ABORTING.value
             or str(task.control_state or "") == ControlState.ABORTING.value
         ):
