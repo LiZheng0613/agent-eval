@@ -1427,6 +1427,14 @@ class ApprovalService:
                 .with_for_update()
             )
 
+    async def _prelock_candidate_for_approval(
+        self, session: AsyncSession, row: ApprovalRequest
+    ) -> int | None:
+        """NEW-01：涉及候选的 CASE 审批先按全局锁序预锁候选行，再锁审批行。"""
+        from agent_eval.services.case_flow import service as case_flow_service
+
+        return await case_flow_service.prelock_candidate_for_approval(session, row)
+
     async def approve(
         self,
         approval_id: int,
@@ -1438,12 +1446,14 @@ class ApprovalService:
         action = action or ReviewAction()
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             row = await self._load(session, approval_id)
-            # CASE_* 的执行器复用既有领域服务（自带行锁与独立事务），此处不能提前锁行，
-            # 否则同一条审批记录会在两个连接上互相等待。
             if row.category != ApprovalCategory.CASE.value:
                 # R1-04：先按全局顺序预锁目标用户 / 作用域父行，再锁审批行。
                 await self._prelock_approval_membership_targets(session, row)
                 row = await self._load(session, approval_id, for_update=True)
+            else:
+                # NEW-01：CASE 审批复用当前会话，先预锁关联候选行，再由
+                # approve_promotion 锁审批行，保持 候选行 → 审批行 锁序。
+                await self._prelock_candidate_for_approval(session, row)
             # R1-A05：先做主体可见性 / 令牌项目锁校验，再校验状态与审批资格，
             # 防止跨项目通过 409/422 探测审批单状态或类型。
             await self._assert_visible(session, row, user)
@@ -1783,6 +1793,8 @@ class ApprovalService:
             if str(row.kind) == ApprovalKind.USER_REGISTRATION.value:
                 # R1-04：拒绝注册审批会修改 SysUser，必须先预锁目标用户再锁审批行。
                 await self._prelock_approval_membership_targets(session, row)
+            # NEW-01：关联候选的 CASE 审批先锁候选行，再锁审批行。
+            await self._prelock_candidate_for_approval(session, row)
             row = await self._load(session, approval_id, for_update=True)
             # R1-A05 / R2-D04：先校验主体可见性 / 令牌项目锁，再校验内容、状态与处置资格。
             await self._assert_visible(session, row, user)
@@ -1831,6 +1843,9 @@ class ApprovalService:
         db: AsyncSession | None = None,
     ) -> dict[str, Any]:
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
+            row = await self._load(session, approval_id)
+            # NEW-01：关联候选的 CASE 审批先锁候选行，再锁审批行。
+            await self._prelock_candidate_for_approval(session, row)
             row = await self._load(session, approval_id, for_update=True)
             # R1-A05 / R2-D04：可见性 / 项目锁校验优先于内容、状态与类型校验。
             await self._assert_visible(session, row, user)
@@ -1881,6 +1896,9 @@ class ApprovalService:
         db: AsyncSession | None = None,
     ) -> dict[str, Any]:
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
+            row = await self._load(session, approval_id)
+            # NEW-01：关联候选的 CASE 审批先锁候选行，再锁审批行。
+            await self._prelock_candidate_for_approval(session, row)
             row = await self._load(session, approval_id, for_update=True)
             # R1-A05：先做令牌项目范围与申请人资格校验，再校验状态。
             self._assert_token_project_scope(row, user)

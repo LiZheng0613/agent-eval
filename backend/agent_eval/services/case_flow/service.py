@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import difflib
 import uuid
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
 
@@ -181,6 +182,47 @@ async def lock_candidate_row_for_update(
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
+
+
+def candidate_id_for_approval(row: Any) -> int | None:
+    """NEW-01：从 CASE 流转/候选转正审批单定位关联的候选 ID。"""
+    kind = str(getattr(row, "kind", "") or "")
+    if kind not in _CASE_FLOW_KINDS:
+        return None
+    value = getattr(row, "source_candidate_id", None)
+    if value is None:
+        detail = getattr(row, "detail_json", None)
+        if isinstance(detail, dict):
+            value = detail.get("source_candidate_id")
+    if value is None and str(getattr(row, "resource_type", "") or "") == "case_candidate":
+        value = getattr(row, "resource_id", None)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+async def prelock_candidate_for_approval(
+    db: AsyncSession, approval: Any
+) -> int | None:
+    """NEW-01：锁定审批单关联的候选行，保证全局锁序恒为 候选行 → 审批行。"""
+    candidate_id = candidate_id_for_approval(approval)
+    if candidate_id is None:
+        return None
+    await lock_candidate_row_for_update(db, candidate_id)
+    return candidate_id
+
+
+@asynccontextmanager
+async def _case_flow_session(session: AsyncSession | None):
+    """NEW-01：允许调用方复用同一事务会话，避免跨会话持锁造成自锁。"""
+    if session is not None:
+        yield session
+        return
+    async with open_bypass_session() as opened:
+        yield opened
 
 
 async def lock_candidate_inflight_approvals(
@@ -2500,6 +2542,34 @@ async def _validate_attached_trace(
 async def _load_promotion_for_update(
     db: AsyncSession, promotion_id: int
 ) -> ApprovalRequest:
+    # NEW-01：锁审批行前先按关联候选预锁候选行，与 PATCH /candidates/{id}、
+    # resubmit 保持严格一致的 候选行 → 审批行 锁序，避免反向死锁。
+    pre_row = (
+        await db.execute(
+            select(
+                ApprovalRequest.id,
+                ApprovalRequest.kind,
+                ApprovalRequest.resource_type,
+                ApprovalRequest.resource_id,
+                ApprovalRequest.detail_json,
+            ).where(
+                ApprovalRequest.id == promotion_id,
+                ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+            )
+        )
+    ).first()
+    if pre_row is not None:
+        detail = pre_row[4] if isinstance(pre_row[4], dict) else {}
+        candidate_value = detail.get("source_candidate_id")
+        if candidate_value is None and str(pre_row[2] or "") == "case_candidate":
+            candidate_value = pre_row[3]
+        if candidate_value is not None:
+            try:
+                candidate_id = int(candidate_value)
+            except (TypeError, ValueError):
+                candidate_id = None
+            if candidate_id is not None:
+                await lock_candidate_row_for_update(db, candidate_id)
     promotion = (
         await db.execute(
             select(ApprovalRequest)
@@ -2984,6 +3054,7 @@ async def approve_promotion(
     comment: str | None = None,
     preserve_golden: bool = False,
     break_glass: bool = False,
+    session: AsyncSession | None = None,
 ) -> PromotionOut:
     """审批合入流转单。
 
@@ -2991,7 +3062,7 @@ async def approve_promotion(
     且审批人必须持 ``case:tier_golden``；无权传 ``True`` 返回 403；默认回落 ``QA_BASELINE`` 并写审计提示。
     ``UPDATE`` 合入强制保留目标阶段既有 ``environment_id``（DEV 私有环境永不带入 QA，反之亦然）。
     """
-    async with open_bypass_session() as db:
+    async with _case_flow_session(session) as db:
         promotion = await _load_promotion_for_update(db, promotion_id)
         if int(project_id) != promotion.target_project_id:
             raise ForbiddenError("只能在流转目标项目内评审该流转单")

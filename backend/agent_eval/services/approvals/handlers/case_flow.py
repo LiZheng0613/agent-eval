@@ -97,6 +97,7 @@ class CaseFlowHandler(ApprovalHandler):
             comment=action.comment,
             preserve_golden=bool(action.preserve_golden),
             break_glass=bool(action.break_glass),
+            session=db,
         )
         return int(outcome.target_case_id) if outcome.target_case_id else None
 
