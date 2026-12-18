@@ -1036,15 +1036,16 @@ class BatchScheduler:
                         await db.rollback()
                         return
                     if str(task.status) in TASK_TERMINAL_STATUSES:
-                        await db.commit()
+                        target = control_state_for_status(str(task.status))
                         await control_store.transition(
                             task_id,
-                            control_state_for_status(str(task.status)),
+                            target,
                             expected=alignment_states,
                         )
+                        await db.commit()
                         logger.info(
                             "任务已终态，控制面对齐为 %s 而非 ABORTING task=%s status=%s",
-                            control_state_for_status(str(task.status)),
+                            target,
                             task_id,
                             task.status,
                         )
@@ -1087,10 +1088,10 @@ class BatchScheduler:
                     status = str(task.status)
                     if status in TASK_TERMINAL_STATUSES:
                         target = control_state_for_status(status)
-                        await db.commit()
                         await control_store.transition(
                             task_id, target, expected=alignment_states
                         )
+                        await db.commit()
                         logger.info(
                             "远端任务已终态，控制面对齐为 %s 而非 ABORTING task=%s status=%s",
                             target,
@@ -1132,13 +1133,13 @@ class BatchScheduler:
                         TaskStatus.PENDING.value,
                         TaskStatus.RUNNING.value,
                     }:
-                        # 已完成/失败的批次不能被终止回写；把控制面对账到真实终态。
-                        await db.commit()
+                        # 已完成/失败的批次不能被终止回写；持行锁期间把控制面对账到真实终态。
                         await control_store.transition(
                             task_id,
                             control_state_for_status(str(task.status)),
                             expected=alignment_states,
                         )
+                        await db.commit()
                         return
                     if (
                         task.schedule_type == TaskScheduleType.IMMEDIATE.value

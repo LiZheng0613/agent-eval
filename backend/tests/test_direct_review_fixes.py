@@ -294,3 +294,165 @@ async def test_complete_pending_asset_approvals_runs_and_flushes_inside_bypass_r
     assert bypass_seen == [True]
     assert flushed_in_bypass == [True]
     assert bool(rls_bypass_var.get()) is False
+
+
+# ---------------------------------------------------------------------------
+# Final Direct Code Review Regression Tests (post-d066cce)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_final_review_grade_answer_and_canonical_dates_reject_malformed_boundaries() -> None:
+    """rule_evaluator._DATE_PATTERN 与 matchers._canonical_dates 共同拦截畸形日期边界。"""
+    from agent_eval.schemas.case import FactAtom
+    from agent_eval.services.engine.rule_evaluator import extract_claim_atoms
+    from agent_eval.services.grading.answer_grader import grade_answer
+    from agent_eval.services.grading.claims import rule_claims
+    from agent_eval.services.grading.matchers import _canonical_dates, match_banned, match_fact
+
+    # rule_evaluator 不得从超长前后数字段提取假日期
+    assert extract_claim_atoms("日期 2025-03-051") == []
+    assert extract_claim_atoms("日期 12025-03-05") == []
+    assert rule_claims("日期 2025-03-051") == []
+    assert rule_claims("日期 12025-03-05") == []
+
+    # 端到端 grade_answer 不得被 rule_claims 绕过
+    snap = {"answer_envelope": {"must": [{"id": "d1", "kind": "date", "value": "2025-03-05"}]}}
+    res1 = await grade_answer(snapshot=snap, turn_records=[{"final_answer": "日期 2025-03-051"}])
+    res2 = await grade_answer(snapshot=snap, turn_records=[{"final_answer": "日期 12025-03-05"}])
+    assert res1.passed is False
+    assert res2.passed is False
+
+    # 中文畸形日期 2025年3月051日 不得抽出假年月 2025-03，但合法中文日期与金额短语保留
+    assert _canonical_dates("2025年3月051日") == set()
+    assert match_fact(FactAtom(id="2", kind="date", value="2025-03"), "2025年3月051日", []).passed is False
+    assert match_banned(FactAtom(id="2", kind="date", value="2025-03"), "2025年3月051日") is None
+    assert _canonical_dates("2025年3月5日") == {"2025-03-05", "2025-03"}
+    assert _canonical_dates("2025年3月100元") == {"2025-03"}
+    assert _canonical_dates("2025年3月500笔") == {"2025-03"}
+
+
+@pytest.mark.asyncio
+async def test_final_review_load_promotion_for_update_uses_populate_existing() -> None:
+    """_load_promotion_for_update 复用调用方 session 时必须 populate_existing 刷新行状态。"""
+    from agent_eval.services.case_flow.service import _load_promotion_for_update
+
+    seen_options: list[dict[str, object]] = []
+
+    class _FakeScalarResult:
+        def first(self):
+            return None
+
+        def scalar_one_or_none(self):
+            return SimpleNamespace(id=10, status="REJECTED")
+
+    class _FakeDb:
+        async def execute(self, stmt):
+            opts = dict(stmt.get_execution_options())
+            seen_options.append(opts)
+            return _FakeScalarResult()
+
+    promo = await _load_promotion_for_update(_FakeDb(), 10)  # type: ignore[arg-type]
+    assert promo.status == "REJECTED"
+    assert any(opts.get("populate_existing") is True for opts in seen_options)
+
+
+@pytest.mark.asyncio
+async def test_final_review_lock_user_rows_refreshes_and_reject_checks_post_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_lock_user_rows_for_update 刷新 SysUser 实例，reject_registration 在锁后复核 PENDING。"""
+    from agent_eval.core.exceptions import ConflictError
+    from agent_eval.models.enums import UserStatus
+    from agent_eval.services.auth import service as auth_service
+
+    seen_stmt: list[object] = []
+
+    class _FakeDb:
+        async def execute(self, stmt):
+            seen_stmt.append(stmt)
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    await auth_service._lock_user_rows_for_update(_FakeDb(), [7], include_active_admins=True)  # type: ignore[arg-type]
+    assert len(seen_stmt) == 1
+    stmt = seen_stmt[0]
+    assert dict(stmt.get_execution_options()).get("populate_existing") is True  # type: ignore[attr-defined]
+    # 必须是整行 ORM SysUser 锁而非仅标量 SysUser.id
+    compiled_sql = str(stmt.compile())  # type: ignore[attr-defined]
+    assert "token_version" in compiled_sql
+
+    # reject_registration：锁前读到 PENDING，加锁刷新变为 ACTIVE 后必须抛 ConflictError
+    user_obj = SimpleNamespace(
+        id=7,
+        username="u7",
+        display_name="U7",
+        status=UserStatus.PENDING.value,
+        token_version=1,
+    )
+
+    async def _fake_get_user(_db, _uid):
+        return user_obj
+
+    async def _fake_lock(_db, _uids, **_kw):
+        user_obj.status = UserStatus.ACTIVE.value
+        user_obj.token_version = 2
+
+    monkeypatch.setattr(auth_service, "get_user", _fake_get_user)
+    monkeypatch.setattr(auth_service, "_lock_user_rows_for_update", _fake_lock)
+
+    with pytest.raises(ConflictError, match="仅待审批账号可以拒绝"):
+        await auth_service.reject_registration(
+            _FakeDb(),  # type: ignore[arg-type]
+            user_id=7,
+            actor=CurrentUser(
+                id=1,
+                username="admin",
+                display_name="Admin",
+                roles=frozenset({"SYSTEM_ADMIN"}),
+                permissions=frozenset(),
+                is_admin=True,
+            ),
+        )
+    assert user_obj.status == UserStatus.ACTIVE.value
+
+
+@pytest.mark.asyncio
+async def test_final_review_abort_terminal_alignment_runs_before_db_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """scheduler.abort 终态控制面对齐必须在 db.commit() 释放行锁前执行。"""
+    import contextlib
+
+    from agent_eval.core.control_store import control_store
+    from agent_eval.services.engine import scheduler as sched_mod
+
+    events: list[str] = []
+    fake_task = SimpleNamespace(id=77, status="COMPLETED", control_state="FINISHED")
+
+    class _FakeDb:
+        async def scalar(self, _stmt):
+            return fake_task
+
+        async def commit(self) -> None:
+            events.append("db.commit")
+
+        async def rollback(self) -> None:
+            events.append("db.rollback")
+
+    @contextlib.asynccontextmanager
+    async def _fake_session_local():
+        yield _FakeDb()
+
+    async def _fake_transition(_tid, target, *, expected):
+        events.append(f"redis.transition:{target}")
+        return True
+
+    monkeypatch.setattr(sched_mod, "SessionLocal", _fake_session_local)
+    monkeypatch.setattr(control_store, "transition", _fake_transition)
+    monkeypatch.setattr(sched_mod.settings, "inline_worker_enabled", True)
+
+    sched = sched_mod.BatchScheduler()
+    sched._workers[77] = SimpleNamespace(done=lambda: False)  # type: ignore[assignment]
+    await sched.abort(77)
+
+    assert events == ["redis.transition:FINISHED", "db.commit"]

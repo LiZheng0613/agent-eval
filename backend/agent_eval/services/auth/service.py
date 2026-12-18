@@ -684,10 +684,10 @@ async def approve_registration(db: AsyncSession, *, user_id: int, actor: Current
 async def reject_registration(db: AsyncSession, *, user_id: int, actor: CurrentUser, ip=None, user_agent=None, path=None) -> SysUser:
     """拒绝 PENDING 自助注册账号：置为 DISABLED 并递增 token_version。"""
     user = await get_user(db, user_id)
+    # A1-06：先锁并刷新用户行，再校验 PENDING 状态，避免覆盖并发已通过的 ACTIVE 账号。
+    await _lock_user_rows_for_update(db, [int(user.id)])
     if user.status != UserStatus.PENDING.value:
         raise ConflictError("仅待审批账号可以拒绝")
-    # A1-06：先锁用户行，再进入 Token → Invite 吊销流程。
-    await _lock_user_rows_for_update(db, [int(user.id)])
     user.status = UserStatus.DISABLED.value
     user.token_version += 1
     from agent_eval.services.workspaces.onboarding import revoke_all_user_credentials
@@ -1285,10 +1285,11 @@ async def _lock_user_rows_for_update(
     if not conditions:
         return
     await db.execute(
-        select(SysUser.id)
+        select(SysUser)
         .where(or_(*conditions))
         .order_by(SysUser.id.asc())
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
 
 
@@ -1422,15 +1423,19 @@ async def update_user(
 ) -> SysUser:
     user = await get_user(db, user_id)
     await _ensure_can_manage_target_user(db, actor, user.id)
-    target_is_admin = await _is_system_admin(db, user.id)
+    pre_target_is_admin = await _is_system_admin(db, user.id)
     status_requires_guard = status is not None and status != UserStatus.ACTIVE.value
-    # A1-06：统一按 SysUser.id 升序预锁目标用户；如需最后管理员保护，
-    # 同一有序查询一并锁定全部活跃管理员行，避免 User ↔ Admin 反向加锁。
+    # A1-06：仅当目标账号已为系统管理员且需停用/锁定时，才在同一有序查询内锁定活跃管理员集合，
+    # 避免对普通用户加锁时顺带锁住管理员行（与审批 FK FOR KEY SHARE 死锁）；
+    # 锁后复核实时管理员身份，若并发刚晋升为管理员则 fail-closed 返回 409 要求重试。
     await _lock_user_rows_for_update(
         db,
         [int(user.id)],
-        include_active_admins=bool(status_requires_guard and target_is_admin),
+        include_active_admins=bool(status_requires_guard and pre_target_is_admin),
     )
+    target_is_admin = await _is_system_admin(db, user.id)
+    if status_requires_guard and target_is_admin and not pre_target_is_admin:
+        raise ConflictError("账号管理员角色已变更，请刷新后重试")
     before = {
         "display_name": user.display_name,
         "email": user.email,
@@ -1543,14 +1548,18 @@ async def set_user_roles(
     await _ensure_can_manage_target_user(db, actor, user.id)
     roles = await _validate_role_ids(db, role_ids)
     await _ensure_can_assign_roles(db, actor, roles)
-    was_admin = await _is_system_admin(db, user.id)
+    pre_was_admin = await _is_system_admin(db, user.id)
     will_admin = any(role.code == SYSTEM_ADMIN_CODE for role in roles)
-    # A1-06：先锁目标用户（必要时同一有序查询锁定全部活跃管理员）。
+    # A1-06：仅当目标账号已为系统管理员且将被降权时锁定全部活跃管理员集合；
+    # 锁后复核实时管理员身份，若并发刚晋升为管理员则 fail-closed 返回 409 要求重试。
     await _lock_user_rows_for_update(
         db,
         [int(user.id)],
-        include_active_admins=bool(was_admin and not will_admin),
+        include_active_admins=bool(pre_was_admin and not will_admin),
     )
+    was_admin = await _is_system_admin(db, user.id)
+    if was_admin and not will_admin and not pre_was_admin:
+        raise ConflictError("账号管理员角色已变更，请刷新后重试")
     if was_admin and not will_admin and await _count_active_admins(db, user.id) == 0:
         raise ConflictError("至少保留一个启用状态的系统管理员")
 

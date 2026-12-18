@@ -21,7 +21,9 @@ _UNIT_AMOUNT = re.compile(
     r"\s*(万元|万|元)"
 )
 _COUNT_PATTERN = re.compile(r"(\d+)\s*(笔|条|单|次|个|张|份|项|期)")
-_DATE_PATTERN = re.compile(r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*日?")
+_DATE_PATTERN = re.compile(
+    r"(?<!\d)(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})(?!\d)\s*日?"
+)
 
 
 @dataclass

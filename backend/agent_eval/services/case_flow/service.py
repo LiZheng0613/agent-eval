@@ -2578,6 +2578,7 @@ async def _load_promotion_for_update(
                 ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if promotion is None:

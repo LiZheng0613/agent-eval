@@ -2352,16 +2352,40 @@ async def finalize_task(task_id: int) -> str | None:
             ):
                 # D1-03 兜底：任务已收口但仍残留排队重试请求（历史窗口 / 进程异常），
                 # 收敛回 RUNNING 等待 Worker 提升，避免请求永久滞留且重新提交被唯一索引拒绝。
+                # 持行锁期间条件同步 Redis，避免释放行锁后覆盖并发 abort 终态。
                 task.status = TaskStatus.RUNNING.value
                 task.control_state = ControlState.RUNNING.value
                 task.finished_at = None
                 task.error_message = None
-                await db.commit()
-                await control_store.transition(
+                previous_state = await control_store.get_state(task_id)
+                transitioned = await control_store.transition(
                     task_id,
                     ControlState.RUNNING.value,
                     expected={None, "RUNNING", "FINISHED", "FAILED", "ABORTED"},
                 )
+                try:
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+                    if transitioned and previous_state != ControlState.RUNNING.value:
+                        try:
+                            if previous_state is None:
+                                await control_store.clear_if_state(
+                                    task_id, expected=ControlState.RUNNING.value
+                                )
+                            else:
+                                await control_store.transition(
+                                    task_id,
+                                    previous_state,
+                                    expected={ControlState.RUNNING.value},
+                                )
+                        except Exception:
+                            logger.warning(
+                                "重开 RUNNING DB 提交失败后恢复控制面失败 task=%s",
+                                task_id,
+                                exc_info=True,
+                            )
+                    raise
                 logger.warning("任务收口后仍有排队重试请求，已收敛回 RUNNING task=%s", task_id)
                 return TaskStatus.RUNNING.value
             if str(task.status) == TaskStatus.ABORTED.value:
@@ -2465,16 +2489,10 @@ async def finalize_task(task_id: int) -> str | None:
         task.finished_at = now()
         metrics = await compute_task_metrics(db, task)
         apply_metrics_to_task(task, metrics)
-        # A3-06：先在任务行锁内提交 DB 终态，再条件迁移 Redis 控制面；
-        # 绝不覆盖并发写入的 ABORTING（由 abort 在拿到行锁后按 DB 终态对齐）。
+        # A3-06 / R1-09：在持有 BatchTask FOR UPDATE 行锁期间条件迁移 Redis 控制面，
+        # 避免释放行锁后再写 Redis 覆盖并发 request_task_start(resume / retry_failed)。
+        # 非 ABORTED 终态排除 ABORTING 与 ABORTED，保留并发终止意图。
         final_control_state = str(task.control_state)
-        try:
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            # R1-09：DB-first 顺序下 commit 失败时本次尚未写入 Redis 终态，禁止做
-            # 任何反向补偿（否则会把并发完成的 ABORTED 回退为旧 RUNNING）；直接回滚抛出。
-            raise
         if final_control_state == ControlState.ABORTED.value:
             allowed_states: set[str | None] = {
                 None,
@@ -2485,8 +2503,8 @@ async def finalize_task(task_id: int) -> str | None:
                 "FAILED",
             }
         else:
-            # 非 ABORTED 终态：条件迁移排除 ABORTING，保留并发终止意图。
-            allowed_states = {None, "RUNNING", "FINISHED", "FAILED", "ABORTED"}
+            allowed_states = {None, "RUNNING", "FINISHED", "FAILED"}
+        previous_state = await control_store.get_state(task_id)
         transitioned = await control_store.transition(
             task_id,
             final_control_state,
@@ -2499,6 +2517,37 @@ async def finalize_task(task_id: int) -> str | None:
                 final_control_state,
                 await control_store.get_state(task_id),
             )
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            if transitioned and previous_state != final_control_state:
+                try:
+                    if final_control_state == ControlState.ABORTED.value:
+                        # R1-09：ABORTED 提交失败绝不回退为旧 RUNNING；若原态为 ABORTING 则恢复 ABORTING。
+                        if previous_state == ControlState.ABORTING.value:
+                            await control_store.transition(
+                                task_id,
+                                ControlState.ABORTING.value,
+                                expected={ControlState.ABORTED.value},
+                            )
+                    elif previous_state is None:
+                        await control_store.clear_if_state(
+                            task_id, expected=final_control_state
+                        )
+                    else:
+                        await control_store.transition(
+                            task_id,
+                            previous_state,
+                            expected={final_control_state},
+                        )
+                except Exception:
+                    logger.warning(
+                        "终态 DB 提交失败后恢复控制面失败 task=%s",
+                        task_id,
+                        exc_info=True,
+                    )
+            raise
         from agent_eval.services.engine.scheduler import (
             emit_task_terminal_notification,
         )

@@ -260,7 +260,8 @@ _DATE_YMD_RE = re.compile(
     r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)\s*日?"
 )
 _DATE_YM_RE = re.compile(r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})(?!\d)\s*月?")
-_DATE_YMD_LIKE_TAIL_RE = re.compile(r"^\s*(?:[-/.]|月)\s*(\d+)")
+_DATE_YMD_LIKE_TAIL_RE = re.compile(r"^\s*[-/.]\s*(\d+)")
+_DATE_ZH_DAY_TAIL_RE = re.compile(r"^\s*\d+\s*日")
 
 
 def _canonical_dates(text: str) -> set[str]:
@@ -278,6 +279,10 @@ def _canonical_dates(text: str) -> set[str]:
     for match in _DATE_YM_RE.finditer(normalized):
         y, m = match.group(1), match.group(2)
         tail = normalized[match.end():]
+        if match.group(0).rstrip().endswith("月") and _DATE_ZH_DAY_TAIL_RE.match(tail) is not None:
+            # 合法中文完整日期（如 2025年3月5日）已在 full_dates 中保留年月前缀；
+            # 畸形超长日（如 2025年3月051日）不得切片出假账期，而 “2025年3月100元” 无“日”仍放行。
+            continue
         tail_match = _DATE_YMD_LIKE_TAIL_RE.match(tail)
         if tail_match is not None:
             # 后接数字段：仅当该段本身是合法日期起点（区间如 2025-03-2025-04）才保留，
