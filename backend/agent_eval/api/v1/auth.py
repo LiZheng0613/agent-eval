@@ -365,14 +365,13 @@ async def export_preflight(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="没有执行该操作的权限",
             )
+        # A1-07：与真实导出接口完全一致，软删除用例仍允许导出历史执行记录，
+        # 不追加 deleted_at IS NULL 存在性过滤（仍受当前项目 RLS 与权限约束）。
         exists = await db.scalar(
-            select(TestCase.id).where(
-                TestCase.id == int(target_id),
-                TestCase.deleted_at.is_(None),
-            )
+            select(TestCase.id).where(TestCase.id == int(target_id))
         )
         if exists is None:
-            raise NotFoundError("测试用例不存在或已删除")
+            raise NotFoundError("测试用例不存在")
     return {"ok": True, "target": target, "target_id": int(target_id)}
 
 
@@ -394,10 +393,18 @@ async def download_ticket(
             detail="签发下载凭证必须指定项目上下文（X-Project-Id）",
         )
     if bool(getattr(user, "is_pat", False)):
-        scope_type = (
-            user.token_scope_type
-            or ("GLOBAL" if user.is_global_admin_token else "PROJECT" if user.project_id is not None else "USER")
-        )
+        # A1-03：严格以 token_scope_type 为主；仅历史缺少类型的 PAT 按字段回退推断，
+        # 避免把请求头绑定后的 USER 令牌误判为 PROJECT 单项目锁定。
+        scope_type = str(getattr(user, "token_scope_type", "") or "").strip().upper()
+        if scope_type not in {"GLOBAL", "USER", "PROJECT"}:
+            if user.is_global_admin_token:
+                scope_type = "GLOBAL"
+            elif user.allowed_project_ids is not None:
+                scope_type = "USER"
+            elif user.project_id is not None:
+                scope_type = "PROJECT"
+            else:
+                scope_type = "USER"
         ticket, expires_in = create_download_ticket(
             row.id,
             row.username,

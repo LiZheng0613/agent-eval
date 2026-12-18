@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -59,6 +60,8 @@ from agent_eval.services.workspaces.onboarding import (
     is_active_system_admin,
     list_domain_members,
     list_invites,
+    lock_project_row_for_update,
+    lock_user_rows_for_update,
     redeem_invite_code,
     remove_domain_member,
     revoke_invite,
@@ -229,14 +232,42 @@ async def _project_role(db: AsyncSession, project_id: int, user_id: int) -> str 
     )
 
 
+def _is_user_scoped_pat(user: CurrentUser) -> bool:
+    """A1-03：严格按 token_scope_type 判断 USER PAT（忽略请求头绑定的 project_id）。"""
+    scope_type = str(getattr(user, "token_scope_type", "") or "").strip().upper()
+    if scope_type:
+        return scope_type == "USER"
+    if getattr(user, "is_global_admin_token", False):
+        return False
+    return getattr(user, "allowed_project_ids", None) is not None
+
+
+def _workspace_access_user(user: CurrentUser) -> CurrentUser:
+    """A1-03：USER PAT 的 /workspaces/my 不受请求头绑定项目收窄。
+
+    ``resolve_workspace_access`` 仍以 ``user.project_id is not None`` 作为项目锁；
+    在受管范围内传入 ``project_id=None`` 副本，使 USER 令牌按
+    ``allowed_project_ids`` 白名单返回全部可见项目（不改写其它路由的项目上下文）。
+    """
+    if user.is_pat and _is_user_scoped_pat(user) and user.project_id is not None:
+        return replace(user, project_id=None)
+    return user
+
+
 def _assert_pat_project_lock(user: CurrentUser, project: Project) -> None:
-    """AUDIT-008：PROJECT 令牌的单项目锁定必须对路径参数 ``/projects/{id}/...`` 同样生效。
+    """AUDIT-008 / A1-03：PROJECT 令牌单项目锁定对路径参数同样生效。
 
     ``_bind_request_project`` 只校验 ``X-Project-Id`` 指向的项目；按路径参数另起炉灶的
     接口（成员列表 / 候选成员 / 调整配置等）若不复查锁定，持锁定团队 A 令牌的用户
-    仍可读取其同时所属团队 B 的成员信息。
+    仍可读取其同时所属团队 B 的成员信息。USER 令牌按 ``allowed_project_ids`` 白名单
+    由 ``compute_project_permissions`` 校验，不视为单项目锁定的 PROJECT 令牌。
     """
-    if user.is_pat and user.project_id is not None and int(project.id) != int(user.project_id):
+    scope_type = str(getattr(user, "token_scope_type", "") or "").strip().upper()
+    legacy_project_lock = not scope_type and getattr(user, "allowed_project_ids", None) is None
+    is_project_locked = user.is_pat and not user.is_global_admin_token and (
+        scope_type == "PROJECT" or legacy_project_lock
+    )
+    if is_project_locked and user.project_id is not None and int(project.id) != int(user.project_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="项目级令牌已锁定到指定项目，不能访问其他项目",
@@ -298,7 +329,9 @@ async def my_workspaces(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="仅平台管理员可查看已停用业务域与项目",
         )
-    access = await resolve_workspace_access(db, user, include_inactive=include_inactive)
+    access = await resolve_workspace_access(
+        db, _workspace_access_user(user), include_inactive=include_inactive
+    )
     domains: dict[int, dict] = {}
     for row in access.rows:
         project, domain = row.project, row.domain
@@ -491,7 +524,7 @@ async def list_projects(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> list[dict]:
-    access = await resolve_workspace_access(db, user)
+    access = await resolve_workspace_access(db, _workspace_access_user(user))
     return [
         _project_out(row.project, row.role_code, role_name=row.role_name, role_source=row.role_source)
         for row in access.rows
@@ -945,6 +978,9 @@ async def add_member(
     role = await _resolve_project_role(db, role_code=payload.role_code, role_id=payload.role_id)
     perms, _ = await compute_project_permissions(db, user, await db.get(Project, project_id))
     await _assert_grantable_project_role(db, user, role, perms)
+    # A1-06：全局加锁顺序 SysUser → Project → ... → Approval。
+    await lock_user_rows_for_update(db, int(payload.user_id))
+    await lock_project_row_for_update(db, int(project_id))
     exists = (
         await db.execute(
             select(ProjectMember.id).where(
@@ -1009,6 +1045,9 @@ async def update_member(
     role = await _resolve_project_role(db, role_code=payload.role_code, role_id=payload.role_id)
     perms, _ = await compute_project_permissions(db, user, project)
     await _assert_grantable_project_role(db, user, role, perms)
+    # A1-06：全局加锁顺序 SysUser → Project → Token → Invite → Approval。
+    await lock_user_rows_for_update(db, int(member.user_id))
+    await lock_project_row_for_update(db, int(project_id))
     current_role = await db.get(SysRole, member.role_id)
     if (
         current_role is not None
@@ -1086,6 +1125,9 @@ async def delete_member(
         raise NotFoundError("项目成员不存在")
     await _assert_not_platform_admin_account(db, await db.get(SysUser, member.user_id), action="移出团队")
     await _assert_can_manage_project_member(db, user, project, int(member.user_id))
+    # A1-06：全局加锁顺序 SysUser → Project → Token → Invite → Approval。
+    await lock_user_rows_for_update(db, int(member.user_id))
+    await lock_project_row_for_update(db, int(project_id))
     current_role = await db.get(SysRole, member.role_id)
     if (
         current_role is not None
@@ -1094,7 +1136,15 @@ async def delete_member(
         and await _count_owners(db, project_id, for_update=True) <= 1
     ):
         raise ConflictError("项目至少保留一位负责人，不能移除最后一位负责人")
-    # 人走失效：同事务吊销该成员在本项目的全部未吊销 PAT，并递增 token_version。
+    await db.delete(member)
+    await db.flush()
+    # 人走失效：写用户 token_version（用户行已锁定），先按 Token 顺序收敛 PAT。
+    await db.execute(
+        SysUser.__table__.update()
+        .where(SysUser.id == member.user_id)
+        .values(token_version=SysUser.token_version + 1)
+    )
+    await sync_tokens_after_membership_change(db, member.user_id, reason="project_member_removed")
     await db.execute(
         update(SysApiToken)
         .where(
@@ -1104,20 +1154,12 @@ async def delete_member(
         )
         .values(revoked_at=now())
     )
-    await db.delete(member)
-    await db.flush()
     # AUDIT-044：成员被移出项目后，其在该项目历史签发的邀请码立即失效。
     await revoke_invites_created_by(
         db,
         user_id=int(member.user_id),
         project_id=project_id,
         reason="project_member_removed",
-    )
-    await sync_tokens_after_membership_change(db, member.user_id, reason="project_member_removed")
-    await db.execute(
-        SysUser.__table__.update()
-        .where(SysUser.id == member.user_id)
-        .values(token_version=SysUser.token_version + 1)
     )
     write_audit(
         db,
@@ -1342,7 +1384,9 @@ async def directory(
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
     """仅公开元信息（名称 / 编码 / 描述 / 阶段 / 人数 / 负责人展示名），附当前用户加入与待审状态。"""
-    access = await resolve_workspace_access(db, user, include_inactive=is_platform_admin(user))
+    access = await resolve_workspace_access(
+        db, _workspace_access_user(user), include_inactive=is_platform_admin(user)
+    )
     joined_project_ids = {int(row.project.id) for row in access.rows}
     joined_domain_ids = {int(row.domain.id) for row in access.rows}
     pending_rows = (
@@ -1494,7 +1538,9 @@ async def _compute_domains_overview(
     from agent_eval.models.task import BatchTask
     from agent_eval.models.test_case import TestCase
 
-    access = await resolve_workspace_access(db, user, include_inactive=is_platform_admin(user))
+    access = await resolve_workspace_access(
+        db, _workspace_access_user(user), include_inactive=is_platform_admin(user)
+    )
     allowed = access.allowed_project_ids
     if not allowed:
         return {"domains": [], "totals": {"projects": 0, "cases": 0, "running_tasks": 0, "pending_promotions": 0, "pending_requests": 0}}

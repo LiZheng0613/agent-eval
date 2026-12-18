@@ -129,7 +129,11 @@ def is_secret_key(key: str) -> bool:
         return False
     if "pin" in re.split(r"[^a-z0-9]+", lowered):
         return True
-    return any(marker in lowered for marker in _SECRET_KEY_MARKERS)
+    if any(marker in lowered for marker in _SECRET_KEY_MARKERS):
+        return True
+    # A1-02：融合统一脱敏器敏感键口径（signature / ticket / sessionKey /
+    # accessKey / X-Signature 等），同时保持上面显式白名单放行。
+    return is_sensitive_object_key(key)
 
 
 _SENSITIVE_DIFF_ROOTS: frozenset[str] = frozenset(

@@ -18,20 +18,47 @@ from agent_eval.core.context import CurrentUser
 from agent_eval.models.notification import NotificationEvent
 
 
+def _normalized_scope_type(user: CurrentUser) -> str:
+    """规范化令牌作用域类型（缺失时按历史字段推断）。"""
+    scope_type = str(getattr(user, "token_scope_type", "") or "").strip().upper()
+    if scope_type in {"GLOBAL", "USER", "PROJECT"}:
+        return scope_type
+    if getattr(user, "is_global_admin_token", False):
+        return "GLOBAL"
+    if getattr(user, "allowed_project_ids", None) is not None:
+        return "USER"
+    if user.project_id is not None:
+        return "PROJECT"
+    return ""
+
+
 def pat_notification_project_ids(user: CurrentUser) -> frozenset[int] | None:
     """返回当前身份在通知查询/WS 推送中允许访问的项目集合。
 
     ``None`` 表示不限制；空集合表示 fail-closed（任何项目事件都不可见）。
+
+    A1-03：严格按 ``token_scope_type`` 分流，禁止把请求头绑定后的 ``USER`` 令牌
+    （``X-Project-Id`` 会写入 ``user.project_id``）误判为单项目锁定的 ``PROJECT`` 令牌：
+    - ``GLOBAL`` → ``None``；
+    - ``USER`` → 始终使用 ``allowed_project_ids``（忽略请求头绑定的 ``project_id``）；
+    - ``PROJECT``（或历史无类型、无白名单但有 ``project_id``）→ ``{user.project_id}``。
     """
     if not getattr(user, "is_pat", False):
         return None
     if getattr(user, "is_global_admin_token", False):
         return None
-    if user.project_id is not None:
-        return frozenset({int(user.project_id)})
-    allowed = user.allowed_project_ids
-    if allowed is not None:
+    scope_type = _normalized_scope_type(user)
+    if scope_type == "GLOBAL":
+        return None
+    if scope_type == "USER":
+        allowed = user.allowed_project_ids
+        if allowed is None:
+            return None
         return frozenset(int(item) for item in allowed)
+    if scope_type == "PROJECT":
+        if user.project_id is None:
+            return frozenset()
+        return frozenset({int(user.project_id)})
     return None
 
 

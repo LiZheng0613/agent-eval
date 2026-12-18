@@ -635,11 +635,20 @@ async def _bind_request_project(
 
     project_id_header = request.headers.get("X-Project-Id")
     project_code_header = request.headers.get("X-Project-Code")
+    from agent_eval.core.project_scope import _pat_scope_type
+
+    # A1-03：仅 PROJECT（或历史单项目锁定）令牌因自身 project_id 触发项目绑定；
+    # USER/GLOBAL 令牌的 project_id 只能来自显式请求头或默认项目配置。
+    locked_project_pat = (
+        user.is_pat
+        and _pat_scope_type(user) == "PROJECT"
+        and user.project_id is not None
+    )
     if not (
         project_id_header
         or project_code_header
         or settings.default_project_code
-        or (user.is_pat and user.project_id is not None)
+        or locked_project_pat
     ):
         # USER / GLOBAL 令牌未指定目标项目：不做项目绑定（平台接口按 platform_permissions 校验）
         return user

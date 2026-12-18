@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -24,7 +24,12 @@ from agent_eval.core.event_bus import event_bus
 from agent_eval.core.logging import get_logger
 from agent_eval.core.net_guard import assert_url_allowed, safe_client_kwargs
 from agent_eval.core.permissions import PermissionCode
-from agent_eval.core.secret_masker import is_sensitive_key
+from agent_eval.core.secret_masker import (
+    has_url_credentials,
+    is_sensitive_key,
+    is_sensitive_object_key,
+    mask_url_credentials,
+)
 from agent_eval.core.security import get_current_user
 from agent_eval.db.session import get_db
 from agent_eval.models.notification import (
@@ -148,14 +153,17 @@ def _has_sensitive_param_text(text: str) -> bool:
 
 
 def _url_has_sensitive_query(url: str) -> bool:
-    """query / fragment / 分号分隔参数中的敏感凭据都不得明文落库（N-07）。"""
-    try:
-        parts = urlsplit(str(url or ""))
-    except ValueError:
-        return False
-    return _has_sensitive_param_text(parts.query) or _has_sensitive_param_text(
-        parts.fragment
-    )
+    """URL 任意位置携带凭据即不得明文落库（N-07 / A1-01）。
+
+    统一复对齐 ``secret_masker.has_url_credentials``：覆盖 path matrix（``;`` / 编码
+    分隔符）、query / fragment 的编码分隔符与编码键名、路径 ``=`` / ``%3D`` 赋值以及
+    userinfo 密码等全部形态。保留原函数名兼容既有测试与调用。
+    """
+    return has_url_credentials(str(url or ""))
+
+
+# A1-01：更准确命名 + 兼容别名
+_url_has_sensitive_credentials = _url_has_sensitive_query
 
 
 def _mask_param_text(text: str) -> str:
@@ -183,27 +191,10 @@ def _mask_param_text(text: str) -> str:
 
 
 def _mask_url_value(url: str) -> str:
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return url
-    netloc = parts.netloc
-    if "@" in netloc:
-        userinfo, hostport = netloc.rsplit("@", 1)
-        if ":" in userinfo:
-            user, _ = userinfo.split(":", 1)
-            netloc = f"{user}:***@{hostport}"
-        elif userinfo:
-            netloc = f"***@{hostport}"
-    return urlunsplit(
-        (
-            parts.scheme,
-            netloc,
-            parts.path,
-            _mask_param_text(parts.query),
-            _mask_param_text(parts.fragment),
-        )
-    )
+    """按统一 URL 凭据脱敏器掩码所有凭据形态，回显保持字面量 ``***``。"""
+    masked = mask_url_credentials(str(url or ""))
+    # 通知通道回显 / PATCH 掩码等值比较契约沿用字面量 ``***``（而非 %2A%2A%2A）。
+    return masked.replace("%2A%2A%2A", "***")
 
 
 def _secret_keys(config_schema: dict[str, Any] | None) -> set[str]:
@@ -211,7 +202,7 @@ def _secret_keys(config_schema: dict[str, Any] | None) -> set[str]:
     keys: set[str] = set()
     properties = dict((config_schema or {}).get("properties") or {})
     for key, schema in properties.items():
-        if bool((schema or {}).get("x-secret")) or is_sensitive_key(key):
+        if bool((schema or {}).get("x-secret")) or is_sensitive_object_key(key):
             keys.add(str(key))
     return keys
 
@@ -221,6 +212,7 @@ def _encrypt_node(value: Any) -> Any:
 
     N-08：标量值统一转字符串后加密，不再静默丢弃非字符串的敏感 Header；
     容器型敏感值无法安全降维，保留原结构交给 ``validate_config`` 拒绝。
+    A1-05：嵌套结构化配置使用 ``is_sensitive_object_key``，保留业务字段 ``key`` / ``sig``。
     """
     if isinstance(value, dict):
         stored: dict[str, Any] = {}
@@ -229,7 +221,7 @@ def _encrypt_node(value: Any) -> Any:
             if key_text.endswith("_encrypted"):
                 stored[key_text] = item
                 continue
-            if is_sensitive_key(key_text):
+            if is_sensitive_object_key(key_text):
                 if isinstance(item, str) and item and item != "***":
                     stored[f"{key_text}_encrypted"] = encrypt_value(item)
                 elif isinstance(item, (int, float, bool)):
@@ -251,7 +243,7 @@ def _mask_node(value: Any) -> Any:
             key_text = str(key)
             if key_text.endswith("_encrypted"):
                 masked[key_text[: -len("_encrypted")]] = "***"
-            elif is_sensitive_key(key_text):
+            elif is_sensitive_object_key(key_text):
                 masked[key_text] = "***"
             else:
                 masked[key_text] = _mask_node(item)
@@ -304,7 +296,7 @@ def _encrypt_config(config: dict[str, Any], secret_keys: set[str]) -> dict[str, 
             stored[key] = value
             continue
         if key == "url" and isinstance(value, str) and _url_has_sensitive_query(value):
-            # URL 内敏感 query 参数不得明文落库：整条 URL Fernet 加密，发送时还原。
+            # URL 任意位置含敏感凭据不得明文落库：整条 URL Fernet 加密，发送时还原。
             stored["url_encrypted"] = encrypt_value(value)
             continue
         if key in secret_keys:
@@ -457,9 +449,23 @@ def _delivery_out(
     )
 
 
+def _pat_scope_type(user: CurrentUser) -> str:
+    """规范化 PAT 作用域类型（与 notifications.pat_scope 严格口径一致）。"""
+    scope_type = str(getattr(user, "token_scope_type", "") or "").strip().upper()
+    if scope_type:
+        return scope_type
+    if getattr(user, "is_global_admin_token", False):
+        return "GLOBAL"
+    if getattr(user, "allowed_project_ids", None) is not None:
+        return "USER"
+    if user.project_id is not None:
+        return "PROJECT"
+    return ""
+
+
 def _pat_locked_project_id(user: CurrentUser) -> int | None:
-    """AUDIT-058：锁定单项目的 PROJECT PAT 的项目 id；其他身份返回 ``None``。"""
-    if user.is_pat and user.project_id is not None:
+    """AUDIT-058：锁定单项目的 PROJECT PAT 的项目 id；USER/GLOBAL 返回 ``None``。"""
+    if user.is_pat and _pat_scope_type(user) == "PROJECT" and user.project_id is not None:
         return int(user.project_id)
     return None
 

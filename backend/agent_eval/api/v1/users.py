@@ -43,7 +43,6 @@ from agent_eval.services.auth.service import (
 router = APIRouter(
     prefix="/users",
     tags=["用户管理"],
-    dependencies=[Depends(require_platform_permission("user:read"))],
 )
 
 
@@ -121,7 +120,12 @@ def _request_meta(request: Request) -> tuple[str | None, str | None, str]:
     return ip, request.headers.get("user-agent"), request.url.path
 
 
-@router.get("", response_model=Page[UserOut], summary="用户列表")
+@router.get(
+    "",
+    response_model=Page[UserOut],
+    summary="用户列表",
+    dependencies=[Depends(require_platform_permission("user:read"))],
+)
 async def list_users_api(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -160,7 +164,13 @@ async def list_users_api(
     )
 
 
-@router.post("", response_model=UserDetail, status_code=201, summary="创建用户")
+@router.post(
+    "",
+    response_model=UserDetail,
+    status_code=201,
+    summary="创建用户",
+    dependencies=[Depends(require_platform_permission("user:read"))],
+)
 async def create_user_api(
     payload: UserCreate,
     request: Request,
@@ -189,7 +199,12 @@ async def create_user_api(
     return _user_out(user, roles, detail=True, domains=domains, projects=projects)
 
 
-@router.get("/{user_id}", response_model=UserDetail, summary="用户详情（含领域 / 直属项目归属）")
+@router.get(
+    "/{user_id}",
+    response_model=UserDetail,
+    summary="用户详情（含领域 / 直属项目归属）",
+    dependencies=[Depends(require_platform_permission("user:read"))],
+)
 async def get_user_api(
     user_id: int,
     actor: CurrentUser = Depends(get_current_user),
@@ -210,7 +225,7 @@ async def get_user_api(
     )
 
 
-@router.patch("/{user_id}", response_model=UserDetail, summary="更新用户")
+@router.patch("/{user_id}", response_model=UserDetail, summary="更新用户", dependencies=[Depends(require_platform_permission("user:read"))])
 async def update_user_api(
     user_id: int,
     payload: UserUpdate,
@@ -237,7 +252,7 @@ async def update_user_api(
     return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
 
 
-@router.put("/{user_id}/roles", response_model=UserDetail, summary="分配平台角色")
+@router.put("/{user_id}/roles", response_model=UserDetail, summary="分配平台角色", dependencies=[Depends(require_platform_permission("user:read"))])
 async def set_roles_api(
     user_id: int,
     payload: RoleAssignment,
@@ -296,6 +311,7 @@ async def set_domain_roles_api(
     "/{user_id}/reset-password",
     response_model=ResetPasswordOut,
     summary="重置密码",
+    dependencies=[Depends(require_platform_permission("user:read"))],
 )
 async def reset_password_api(
     user_id: int,
@@ -316,7 +332,7 @@ async def reset_password_api(
     return ResetPasswordOut(temp_password=temp)
 
 
-@router.post("/{user_id}/unlock", response_model=UserDetail, summary="解锁账号")
+@router.post("/{user_id}/unlock", response_model=UserDetail, summary="解锁账号", dependencies=[Depends(require_platform_permission("user:read"))])
 async def unlock_user_api(
     user_id: int,
     request: Request,

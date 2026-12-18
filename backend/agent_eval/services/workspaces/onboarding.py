@@ -75,6 +75,39 @@ def hash_invite_code(raw_code: str) -> str:
     return hashlib.sha256(raw_code.strip().upper().encode("utf-8")).hexdigest()
 
 
+async def lock_user_rows_for_update(db: AsyncSession, *user_ids: int) -> None:
+    """A1-06：按 ``SysUser.id`` 升序统一预锁用户行，消除全局加锁顺序反转。"""
+    ids = sorted({int(uid) for uid in user_ids if uid is not None})
+    if not ids:
+        return
+    await db.execute(
+        select(SysUser.id)
+        .where(SysUser.id.in_(ids))
+        .order_by(SysUser.id.asc())
+        .with_for_update()
+    )
+
+
+async def lock_domain_row_for_update(db: AsyncSession, domain_id: int) -> None:
+    """A1-06：锁定业务域父行（全局顺序：SysUser → Domain/Project）。"""
+    await db.execute(
+        select(AgentDomain.id)
+        .where(AgentDomain.id == int(domain_id))
+        .order_by(AgentDomain.id.asc())
+        .with_for_update()
+    )
+
+
+async def lock_project_row_for_update(db: AsyncSession, project_id: int) -> None:
+    """A1-06：锁定项目父行（全局顺序：SysUser → Domain/Project）。"""
+    await db.execute(
+        select(Project.id)
+        .where(Project.id == int(project_id))
+        .order_by(Project.id.asc())
+        .with_for_update()
+    )
+
+
 async def accessible_project_ids_for_user(db: AsyncSession, user_id: int) -> set[int]:
     """用户当前可访问的全部项目 ID（直属 ∪ 域派生且派生角色非空）。"""
     direct = set(
@@ -241,10 +274,13 @@ async def sync_tokens_after_membership_change(
         eligible = await token_eligible_project_ids_for_user(db, user_id, set(accessible))
     tokens = (
         await db.execute(
-            select(SysApiToken).where(
+            select(SysApiToken)
+            .where(
                 SysApiToken.user_id == user_id,
                 SysApiToken.revoked_at.is_(None),
             )
+            .order_by(SysApiToken.id.asc())
+            .with_for_update()
         )
     ).scalars().all()
     revoked: list[int] = []
@@ -469,7 +505,10 @@ async def revoke_invites_created_by(
         )
     rows = (
         await db.execute(
-            select(ProjectInvite).where(*conditions).order_by(ProjectInvite.id).with_for_update()
+            select(ProjectInvite)
+            .where(*conditions)
+            .order_by(ProjectInvite.id.asc())
+            .with_for_update()
         )
     ).scalars().all()
     revoked = 0
@@ -530,6 +569,8 @@ async def revoke_all_user_credentials(
 
     重新启用账号不会复活已吊销凭据；调用方负责在同一事务递增 ``token_version`` 并提交。
     """
+    # A1-06：全局加锁顺序先用户行，再 Token(ORDER BY id)，最后 Invite(ORDER BY id)。
+    await lock_user_rows_for_update(db, int(user_id))
     tokens = (
         await db.execute(
             select(SysApiToken)
@@ -537,7 +578,7 @@ async def revoke_all_user_credentials(
                 SysApiToken.user_id == int(user_id),
                 SysApiToken.revoked_at.is_(None),
             )
-            .order_by(SysApiToken.id)
+            .order_by(SysApiToken.id.asc())
             .with_for_update()
         )
     ).scalars().all()
@@ -633,6 +674,8 @@ async def cascade_project_deactivated(
     """R2-D03：项目停用时同事务吊销范围 PROJECT PAT 与有效邀请码，并 STALE 在途审批。"""
     pid = int(project_id)
     async with temporary_bypass_rls(db):
+        # A1-06：先锁定作用域父行 Project，再按 Token → Invite → Approval 顺序加锁。
+        await lock_project_row_for_update(db, pid)
         tokens = (
             await db.execute(
                 select(SysApiToken)
@@ -641,7 +684,7 @@ async def cascade_project_deactivated(
                     SysApiToken.scope_type == "PROJECT",
                     SysApiToken.revoked_at.is_(None),
                 )
-                .order_by(SysApiToken.id)
+                .order_by(SysApiToken.id.asc())
                 .with_for_update()
             )
         ).scalars().all()
@@ -656,7 +699,7 @@ async def cascade_project_deactivated(
                     ProjectInvite.project_id == pid,
                     ProjectInvite.revoked_at.is_(None),
                 )
-                .order_by(ProjectInvite.id)
+                .order_by(ProjectInvite.id.asc())
                 .with_for_update()
             )
         ).scalars().all()
@@ -723,10 +766,17 @@ async def cascade_domain_deactivated(
     """R2-D03：业务域停用时同事务吊销域内 PROJECT PAT / 邀请码，并 STALE 在途审批。"""
     did = int(domain_id)
     async with temporary_bypass_rls(db):
+        # A1-06：先锁定 Domain / Project 父行，再按 Token → Invite → Approval 顺序加锁。
+        await lock_domain_row_for_update(db, did)
         project_ids = [
             int(item)
             for item in (
-                await db.execute(select(Project.id).where(Project.domain_id == did))
+                await db.execute(
+                    select(Project.id)
+                    .where(Project.domain_id == did)
+                    .order_by(Project.id.asc())
+                    .with_for_update()
+                )
             )
             .scalars()
             .all()
@@ -739,7 +789,7 @@ async def cascade_domain_deactivated(
                     SysApiToken.revoked_at.is_(None),
                     SysApiToken.project_id.in_(project_ids),
                 )
-                .order_by(SysApiToken.id)
+                .order_by(SysApiToken.id.asc())
                 .with_for_update()
             )
             tokens = (await db.execute(token_stmt)).scalars().all()
@@ -769,7 +819,7 @@ async def cascade_domain_deactivated(
                     ProjectInvite.revoked_at.is_(None),
                     or_(*invite_conditions),
                 )
-                .order_by(ProjectInvite.id)
+                .order_by(ProjectInvite.id.asc())
                 .with_for_update()
             )
         ).scalars().all()
@@ -1300,13 +1350,18 @@ async def upsert_domain_member(
     action: str = "domain.member_upsert",
     allow_update: bool = True,
 ) -> DomainMember:
+    # A1-06：全局顺序 SysUser → Domain/Project → Token → Invite → Approval。
+    await lock_user_rows_for_update(db, int(user_id))
     domain = await _active_domain(db, domain_id)
+    await lock_domain_row_for_update(db, int(domain.id))
     role = await _active_role(db, role_id, scope="DOMAIN")
     member = (
         await db.execute(
-            select(DomainMember).where(
+            select(DomainMember)
+            .where(
                 DomainMember.domain_id == domain.id, DomainMember.user_id == user_id
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if member is not None:
@@ -1341,6 +1396,10 @@ async def upsert_domain_member(
             before_role_id != int(role.id) or before_perms != after_perms
         )
         member.role_id = role.id
+    # A1-06：在 Invite / Approval 加锁前先锁定并按 id 顺序收敛 PAT（Token）。
+    await sync_tokens_after_membership_change(
+        db, user_id, reason="domain_role_changed"
+    )
     if role_downgraded:
         # AUDIT-044 / R2-D02 / R3-A04：域成员降权后，其在该域历史签发的邀请码
         # （含该域下属项目上的 PROJECT 邀请）立即失效。
@@ -1381,11 +1440,16 @@ async def upsert_domain_member(
 async def remove_domain_member(
     db: AsyncSession, *, domain_id: int, user_id: int, actor: CurrentUser
 ) -> None:
+    # A1-06：全局顺序 SysUser → Domain → Token → Invite → Approval。
+    await lock_user_rows_for_update(db, int(user_id))
+    await lock_domain_row_for_update(db, int(domain_id))
     member = (
         await db.execute(
-            select(DomainMember).where(
+            select(DomainMember)
+            .where(
                 DomainMember.domain_id == domain_id, DomainMember.user_id == user_id
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if member is None:
@@ -1401,17 +1465,19 @@ async def remove_domain_member(
         raise ConflictError("项目至少保留一位负责人，不能移除最后一位负责人")
     await db.delete(member)
     await db.flush()
+    # A1-06：先写用户 token_version（用户行已锁定），再按 Token → Invite → Approval
+    # 收敛令牌 / 邀请码 / 在途审批，消除反向加锁。
+    await db.execute(
+        SysUser.__table__.update().where(SysUser.id == user_id).values(token_version=SysUser.token_version + 1)
+    )
+    # 同事务吊销失效项目 PAT（降权 / 移除秒失效）
+    await sync_tokens_after_membership_change(db, user_id, reason="domain_member_removed")
     # AUDIT-044：成员被移出业务域后，其签发的邀请码同事务失效。
     await revoke_invites_created_by(
         db,
         user_id=user_id,
         domain_id=domain_id,
         reason="domain_member_removed",
-    )
-    # 同事务吊销失效项目 PAT（降权 / 移除秒失效）
-    await sync_tokens_after_membership_change(db, user_id, reason="domain_member_removed")
-    await db.execute(
-        SysUser.__table__.update().where(SysUser.id == user_id).values(token_version=SysUser.token_version + 1)
     )
     write_audit(
         db,

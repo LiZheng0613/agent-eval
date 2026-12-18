@@ -61,20 +61,42 @@ def _scope_allows(scopes: frozenset[str], permission: str) -> bool:
     return False
 
 
+def _pat_scope_type(user: CurrentUser) -> str:
+    """规范化 PAT 作用域类型；历史缺失时按字段推断 PROJECT / USER / GLOBAL。"""
+    scope_type = str(getattr(user, "token_scope_type", "") or "").strip().upper()
+    if scope_type in {"GLOBAL", "USER", "PROJECT"}:
+        return scope_type
+    if getattr(user, "is_global_admin_token", False):
+        return "GLOBAL"
+    if user.is_pat and getattr(user, "allowed_project_ids", None) is not None:
+        return "USER"
+    if user.is_pat and user.project_id is not None:
+        return "PROJECT"
+    return ""
+
+
 def is_token_project_allowed(user: CurrentUser, project_id: int | None) -> bool:
     """令牌项目锁与 ``allowed_project_ids`` 白名单的纯布尔判定（MCP 多项目防越权）。
 
     * 非令牌身份恒为 ``True``；
+    * ``GLOBAL`` 令牌不受单项目锁约束；
     * ``PROJECT`` 令牌：仅绑定项目放行；
     * ``USER`` 令牌：声明了白名单时仅白名单内项目放行，未声明则跟随本人全部有权项目；
     * ``project_id`` 为 ``None``（平台级对象）不构成越界，交由后续权限校验兜底。
 
-    本函数**绝不抛异常**，供列表 / 范围计算等批量场景做交集裁剪。
+    A1-03：严格按 ``token_scope_type`` 分流，不再把请求头绑定后写入 ``project_id``
+    的 ``USER`` 令牌误判为单项目锁定令牌。本函数**绝不抛异常**，供列表 / 范围计算等
+    批量场景做交集裁剪。
     """
     if not user.is_pat or project_id is None:
         return True
     pid = int(project_id)
-    if user.project_id is not None and pid != int(user.project_id):
+    if getattr(user, "is_global_admin_token", False):
+        return True
+    scope_type = _pat_scope_type(user)
+    if scope_type == "GLOBAL":
+        return True
+    if scope_type == "PROJECT" and user.project_id is not None and pid != int(user.project_id):
         return False
     allowed = user.allowed_project_ids
     return allowed is None or pid in allowed
@@ -85,7 +107,11 @@ def assert_token_project_access(user: CurrentUser, project_id: int | None) -> No
     if is_token_project_allowed(user, project_id):
         return
     assert project_id is not None
-    if user.project_id is not None and int(project_id) != int(user.project_id):
+    if (
+        _pat_scope_type(user) == "PROJECT"
+        and user.project_id is not None
+        and int(project_id) != int(user.project_id)
+    ):
         raise _forbidden("API Token 已锁定其他项目，禁止跨项目访问")
     raise _forbidden("目标项目不在该令牌的项目白名单内")
 
@@ -329,7 +355,14 @@ async def resolve_project_for_user(
         ).scalar_one_or_none()
 
     # 显式传入的项目头非法 / 不存在时不得静默回退到令牌锁定项目（R1-D01 严格校验）。
-    if project is None and user.is_pat and user.project_id is not None and not raw and not code:
+    if (
+        project is None
+        and user.is_pat
+        and _pat_scope_type(user) == "PROJECT"
+        and user.project_id is not None
+        and not raw
+        and not code
+    ):
         project = await db.get(Project, user.project_id)
     # MCP-04：任何 PAT（PROJECT / USER / GLOBAL）都不得回退 DEFAULT_PROJECT_CODE——
     # 未绑定项目的 USER / GLOBAL 令牌未显式指定项目时保持未绑定，由调用方拿到 403 /

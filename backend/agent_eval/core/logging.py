@@ -49,15 +49,19 @@ _TEXT_CONTEXT_LABELS = (
 
 _URL_PATTERN = re.compile(
     r"(?:[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+"
-    r"|(?<![\w:/])/[^\s'\"<>]*(?:[?;&#%][^\s'\"<>]+)"
+    r"|(?<![\w:/])/[^\s'\"<>]*(?:[?;&#%=][^\s'\"<>]+)"
     r"|(?<![\w:/])\?[^\s'\"<>]+"
     r"|(?<![\w:/])[^\s'\"<>]*%(?:25)*(?:3[bBfF]|26|23)[^\s'\"<>]*)"
 )
-# R5-A05：覆盖 Basic / 任意 Auth scheme 及 JSON 形式（"authorization": "Bearer ..."）。
+# R5-A05 / A3-02：整段匹配认证头名称及其完整值；`quote` 分支覆盖 JSON / 引号包裹值，
+# `plain` 分支覆盖 Digest / AWS4 / Negotiate 等多参数头值直至行尾或 JSON 结构边界。
 _AUTH_HEADER_PATTERN = re.compile(
-    r"""(?i)(["']?(?:authorization|proxy-authorization|x-api-key)["']?\s*[:=]\s*["']?)"""
-    r"(?:(?:bearer|basic|digest|token|negotiate|ntlm|[A-Za-z][A-Za-z0-9_-]*)\s+)?"
-    r"[^\s,\"'<>}]+"
+    r"""(?i)(["']?(?:authorization|proxy-authorization|x-api-key)["']?\s*[:=]\s*)"""
+    r"""(?:(?P<quote>["'])(?P<qval>(?:\\.|[^\\\r\n])*?)(?P=quote)"""
+    r"""|(?P<plain>[^\r\n}\]]*))"""
+)
+_AUTH_SCHEME_PATTERN = re.compile(
+    r"""(?i)^(?P<scheme>aws4-[a-z0-9-]+|bearer|basic|digest|token|negotiate|ntlm|[a-z][a-z0-9_-]*)\s+"""
 )
 _FILENAME_SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -70,6 +74,20 @@ def _today_str() -> str:
 def _sanitize_filename_part(value: str, *, fallback: str = "unknown") -> str:
     cleaned = _FILENAME_SAFE.sub("_", (value or "").strip()).strip("._-")
     return cleaned or fallback
+
+
+def _redact_auth_header(match: re.Match[str]) -> str:
+    """把认证头的整个值脱敏，保留前缀（及 scheme）与引号/换行结构。"""
+    prefix = match.group(1)
+    quote = match.group("quote") or ""
+    raw_value = match.group("qval") if quote else (match.group("plain") or "")
+    if not raw_value:
+        return match.group(0)
+    scheme = _AUTH_SCHEME_PATTERN.match(raw_value)
+    redacted_value = f"{scheme.group('scheme')} {MASK}" if scheme else MASK
+    if quote:
+        return f"{prefix}{quote}{redacted_value}{quote}"
+    return f"{prefix}{redacted_value}"
 
 
 def _redact_text(text: str) -> str:
@@ -88,8 +106,9 @@ def _redact_text(text: str) -> str:
     redacted = _URL_PATTERN.sub(
         lambda match: mask_url_credentials(match.group(0)), redacted
     )
-    # R4-A13：请求头凭据（Authorization / X-API-Key）在 DEBUG / access 日志中同样脱敏。
-    return _AUTH_HEADER_PATTERN.sub(r"\1" + MASK, redacted)
+    # R4-A13 / A3-02：请求头凭据（Authorization / Proxy-Authorization / X-API-Key）
+    # 在 DEBUG / access 日志中同样整值脱敏。
+    return _AUTH_HEADER_PATTERN.sub(_redact_auth_header, redacted)
 
 
 class _BaseFormatter(logging.Formatter):

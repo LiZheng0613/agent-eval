@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,6 +43,7 @@ from agent_eval.core.rbac_hierarchy import (
     domain_member_vector,
     domain_role_vector,
     is_covered_by,
+    is_domain_role_grantable,
     is_strictly_lower_than,
     role_effective_permissions,
     user_platform_vector,
@@ -274,6 +275,7 @@ async def authenticate(
             await db.execute(
                 select(SysUser)
                 .where(SysUser.username_lower == normalized)
+                .order_by(SysUser.id.asc())
                 .with_for_update()
             )
         ).scalar_one_or_none()
@@ -304,6 +306,7 @@ async def authenticate(
                 await db.execute(
                     select(SysUser)
                     .where(SysUser.username_lower == normalized)
+                    .order_by(SysUser.id.asc())
                     .with_for_update()
                 )
             ).scalar_one_or_none()
@@ -683,6 +686,8 @@ async def reject_registration(db: AsyncSession, *, user_id: int, actor: CurrentU
     user = await get_user(db, user_id)
     if user.status != UserStatus.PENDING.value:
         raise ConflictError("仅待审批账号可以拒绝")
+    # A1-06：先锁用户行，再进入 Token → Invite 吊销流程。
+    await _lock_user_rows_for_update(db, [int(user.id)])
     user.status = UserStatus.DISABLED.value
     user.token_version += 1
     from agent_eval.services.workspaces.onboarding import revoke_all_user_credentials
@@ -783,6 +788,9 @@ async def set_user_domain_roles(
     ``assignments`` 为 (domain_id, role_id) 全量列表；不在列表中的既有领域成员关系将被移除。
     R2-A07 / R2-D02：比较权限集合，仅权限缩减 / 移除递增 ``token_version``、吊销历史邀请码与
     失去资格项目的 PAT；纯新增 / 升权保持旧会话与历史邀请码有效。
+
+    A1-04 / A1-06：超管全局令牌与单成员接口一致地通过 ``is_domain_role_grantable`` 判定；
+    全过程按 SysUser → Domain → SysApiToken → ProjectInvite → ApprovalRequest 顺序加锁。
     """
     from agent_eval.services.workspaces.onboarding import (
         complete_pending_access_approvals,
@@ -793,6 +801,8 @@ async def set_user_domain_roles(
 
     user = await get_user(db, user_id)
     await _ensure_can_manage_target_user(db, actor, user.id)
+    # A1-06：全局加锁顺序先锁定目标用户行（ORDER BY id）。
+    await _lock_user_rows_for_update(db, [int(user.id)])
     before = {int(member.domain_id): (member, domain, role) for member, domain, role in await user_domain_assignments(db, user_id)}
     target: dict[int, int] = {}
     target_roles: dict[int, SysRole] = {}
@@ -804,50 +814,68 @@ async def set_user_domain_roles(
         role = await _active_domain_role(db, role_id)
         target[domain_id] = role_id
         target_roles[domain_id] = role
+    # A1-06：在 Token / Invite / Approval 之前按 id 升序锁定涉及的 Domain 父行。
+    lock_domain_ids = sorted(set(before) | set(target))
+    if lock_domain_ids:
+        await db.execute(
+            select(AgentDomain.id)
+            .where(AgentDomain.id.in_(lock_domain_ids))
+            .order_by(AgentDomain.id.asc())
+            .with_for_update()
+        )
     if not is_platform_admin(actor):
         actor_perms = frozenset(actor.permissions)
-        for domain_id, old_tuple in before.items():
-            old_role = old_tuple[2]
-            changed_or_removed = domain_id not in target or int(old_role.id) != target[domain_id]
-            if not changed_or_removed:
-                continue
-            _, target_vec = await domain_member_vector(db, user_id, domain_id)
-            actor_vec = (actor_perms, actor_perms, actor_perms)
-            if not is_strictly_lower_than(target_vec, actor_vec):
-                raise ForbiddenError("不能调整或移出权限不低于自身的项目成员")
-            if (
-                old_role.code == "DOMAIN_OWNER"
-                and (domain_id not in target or target_roles[domain_id].code != "DOMAIN_OWNER")
-                and await count_domain_owners(db, domain_id) <= 1
-            ):
-                raise ConflictError("项目至少保留一位负责人，不能降级或移除最后一位负责人")
-        for _domain_id, role in target_roles.items():
-            vec = await domain_role_vector(db, role)
-            if not is_covered_by(vec, (actor_perms, actor_perms, actor_perms)):
-                raise ForbiddenError("不能授予超出自身权限范围的项目角色")
+        if actor.is_global_admin_token:
+            # A1-04：超管全局令牌与单成员接口一致：结合 compute_domain_permissions
+            # 的 is_domain_role_grantable 允许新增 / 升权 / 降权 / 移除，仍由
+            # _ensure_can_manage_target_user 守住平台角色与未授权范围红线。
+            for domain_id, old_tuple in before.items():
+                old_role = old_tuple[2]
+                changed_or_removed = domain_id not in target or int(old_role.id) != target[domain_id]
+                if not changed_or_removed:
+                    continue
+                if not await is_domain_role_grantable(db, actor, domain_id, old_role):
+                    raise ForbiddenError("不能调整或移出权限不低于自身的项目成员")
+                if (
+                    old_role.code == "DOMAIN_OWNER"
+                    and (domain_id not in target or target_roles[domain_id].code != "DOMAIN_OWNER")
+                    and await count_domain_owners(db, domain_id) <= 1
+                ):
+                    raise ConflictError("项目至少保留一位负责人，不能降级或移除最后一位负责人")
+            for domain_id, role in target_roles.items():
+                if not await is_domain_role_grantable(db, actor, domain_id, role):
+                    raise ForbiddenError("不能授予超出自身权限范围的项目角色")
+        else:
+            for domain_id, old_tuple in before.items():
+                old_role = old_tuple[2]
+                changed_or_removed = domain_id not in target or int(old_role.id) != target[domain_id]
+                if not changed_or_removed:
+                    continue
+                _, target_vec = await domain_member_vector(db, user_id, domain_id)
+                actor_vec = (actor_perms, actor_perms, actor_perms)
+                if not is_strictly_lower_than(target_vec, actor_vec):
+                    raise ForbiddenError("不能调整或移出权限不低于自身的项目成员")
+                if (
+                    old_role.code == "DOMAIN_OWNER"
+                    and (domain_id not in target or target_roles[domain_id].code != "DOMAIN_OWNER")
+                    and await count_domain_owners(db, domain_id) <= 1
+                ):
+                    raise ConflictError("项目至少保留一位负责人，不能降级或移除最后一位负责人")
+            for _domain_id, role in target_roles.items():
+                vec = await domain_role_vector(db, role)
+                if not is_covered_by(vec, (actor_perms, actor_perms, actor_perms)):
+                    raise ForbiddenError("不能授予超出自身权限范围的项目角色")
     before_project_ids = await _accessible_project_ids(db, user_id)
     removed_any = False
     permission_reduced = False
-    completed_approvals: list[ApprovalRequest] = []
+    revoke_invite_reasons: dict[int, str] = {}
+    approval_ops: list[dict[str, Any]] = []
     for domain_id in list(before):
         if domain_id not in target:
             await db.delete(before[domain_id][0])
             # R1-A03：移除域成员时同事务吊销其在该域历史签发的邀请码，并收口在途 ACCESS 审批。
-            await revoke_invites_created_by(
-                db,
-                user_id=user_id,
-                domain_id=domain_id,
-                reason="domain_member_removed",
-            )
-            completed_approvals.extend(
-                await complete_pending_access_approvals(
-                    db,
-                    domain_id=domain_id,
-                    user_id=user_id,
-                    reviewer=actor,
-                    removed=True,
-                )
-            )
+            revoke_invite_reasons[int(domain_id)] = "domain_member_removed"
+            approval_ops.append({"domain_id": int(domain_id), "removed": True})
             removed_any = True
     result: list[tuple[DomainMember, AgentDomain, SysRole]] = []
     for domain_id, role_id in target.items():
@@ -860,12 +888,7 @@ async def set_user_domain_roles(
             new_perms = await domain_role_permission_snapshot(db, target_roles[domain_id])
             if old_perms - new_perms:
                 permission_reduced = True
-                await revoke_invites_created_by(
-                    db,
-                    user_id=user_id,
-                    domain_id=domain_id,
-                    reason="domain_role_changed",
-                )
+                revoke_invite_reasons[int(domain_id)] = "domain_role_changed"
         member = await upsert_domain_member_internal(db, domain_id=domain_id, user_id=user_id, role_id=role_id)
         domain = await db.get(AgentDomain, domain_id)
         role = await db.get(SysRole, role_id)
@@ -873,14 +896,12 @@ async def set_user_domain_roles(
         # R1-A03 / R2-A08：仅新增成员关系或角色真正变化的域收口在途 ACCESS 审批；
         # 批量保存时未变更的域（如前端回传完整数组）不得误将原域 PENDING 升级单置 STALE。
         if is_new or role_changed:
-            completed_approvals.extend(
-                await complete_pending_access_approvals(
-                    db,
-                    domain_id=domain_id,
-                    user_id=user_id,
-                    reviewer=actor,
-                    role_id=role_id,
-                )
+            approval_ops.append(
+                {
+                    "domain_id": int(domain_id),
+                    "removed": False,
+                    "role_id": int(role_id),
+                }
             )
     await db.flush()
     after_project_ids = await _accessible_project_ids(db, user_id)
@@ -889,8 +910,39 @@ async def set_user_domain_roles(
     downgraded = removed_any or permission_reduced or bool(before_project_ids - after_project_ids)
     if downgraded:
         user.token_version += 1
+        await db.flush()
+    # A1-06：严格按 Token(ORDER BY id) → Invite(ORDER BY id) → Approval(ORDER BY id) 顺序。
     # 任何成员关系变更后都重新收敛令牌（幂等）：失去资格项目的 PAT 立即吊销
     await sync_tokens_after_membership_change(db, user_id, reason="domain_roles_changed")
+    for domain_id in sorted(revoke_invite_reasons):
+        await revoke_invites_created_by(
+            db,
+            user_id=user_id,
+            domain_id=domain_id,
+            reason=revoke_invite_reasons[domain_id],
+        )
+    completed_approvals: list[ApprovalRequest] = []
+    for op in approval_ops:
+        if op.get("removed"):
+            completed_approvals.extend(
+                await complete_pending_access_approvals(
+                    db,
+                    domain_id=int(op["domain_id"]),
+                    user_id=user_id,
+                    reviewer=actor,
+                    removed=True,
+                )
+            )
+        else:
+            completed_approvals.extend(
+                await complete_pending_access_approvals(
+                    db,
+                    domain_id=int(op["domain_id"]),
+                    user_id=user_id,
+                    reviewer=actor,
+                    role_id=int(op["role_id"]),
+                )
+            )
     add_audit(
         db,
         actor=actor,
@@ -1207,8 +1259,41 @@ async def _is_system_admin(db: AsyncSession, user_id: int) -> bool:
     return count > 0
 
 
+async def _lock_user_rows_for_update(
+    db: AsyncSession,
+    user_ids: list[int],
+    *,
+    include_active_admins: bool = False,
+) -> None:
+    """A1-06：按 ``SysUser.id`` 升序统一预锁用户行（可同时锁定活跃管理员集合）。"""
+    ids = sorted({int(uid) for uid in user_ids if uid is not None})
+    conditions: list[Any] = []
+    if ids:
+        conditions.append(SysUser.id.in_(ids))
+    if include_active_admins:
+        admin_ids_subq = (
+            select(sys_user_role.c.user_id)
+            .join(SysRole, SysRole.id == sys_user_role.c.role_id)
+            .where(SysRole.code == SYSTEM_ADMIN_CODE, SysRole.status == "ACTIVE")
+        )
+        conditions.append(
+            and_(
+                SysUser.id.in_(admin_ids_subq),
+                SysUser.status == UserStatus.ACTIVE.value,
+            )
+        )
+    if not conditions:
+        return
+    await db.execute(
+        select(SysUser.id)
+        .where(or_(*conditions))
+        .order_by(SysUser.id.asc())
+        .with_for_update()
+    )
+
+
 async def _count_active_admins(db: AsyncSession, exclude_user_id: int | None = None) -> int:
-    # 锁定相关启用状态的管理员行，防止并发禁用/降权把最后一个系统管理员锁死
+    # 锁定相关启用状态的管理员行，防止并发禁用/降权把最后一个系统管理员锁死。
     admin_ids_subq = (
         select(sys_user_role.c.user_id)
         .join(SysRole, SysRole.id == sys_user_role.c.role_id)
@@ -1223,10 +1308,10 @@ async def _count_active_admins(db: AsyncSession, exclude_user_id: int | None = N
         .order_by(SysUser.id.asc())
         .with_for_update()
     )
-    if exclude_user_id is not None:
-        stmt = stmt.where(SysUser.id != exclude_user_id)
     rows = (await db.execute(stmt)).scalars().all()
-    return len(rows)
+    if exclude_user_id is None:
+        return len(rows)
+    return sum(1 for uid in rows if int(uid) != int(exclude_user_id))
 
 
 async def _complete_pending_registration_approvals(
@@ -1258,6 +1343,7 @@ async def _complete_pending_registration_approvals(
                     ApprovalRequest.resource_id == user.id,
                     ApprovalRequest.status == ApprovalStatus.PENDING.value,
                 )
+                .order_by(ApprovalRequest.id.asc())
                 .with_for_update()
             )
         ).scalars().all()
@@ -1336,6 +1422,15 @@ async def update_user(
 ) -> SysUser:
     user = await get_user(db, user_id)
     await _ensure_can_manage_target_user(db, actor, user.id)
+    target_is_admin = await _is_system_admin(db, user.id)
+    status_requires_guard = status is not None and status != UserStatus.ACTIVE.value
+    # A1-06：统一按 SysUser.id 升序预锁目标用户；如需最后管理员保护，
+    # 同一有序查询一并锁定全部活跃管理员行，避免 User ↔ Admin 反向加锁。
+    await _lock_user_rows_for_update(
+        db,
+        [int(user.id)],
+        include_active_admins=bool(status_requires_guard and target_is_admin),
+    )
     before = {
         "display_name": user.display_name,
         "email": user.email,
@@ -1357,7 +1452,7 @@ async def update_user(
     if status is not None and status != UserStatus.ACTIVE.value:
         if actor and actor.id == user.id:
             raise ConflictError("不能停用或锁定当前登录账号")
-        if await _is_system_admin(db, user.id) and await _count_active_admins(db, user.id) == 0:
+        if target_is_admin and await _count_active_admins(db, user.id) == 0:
             raise ConflictError("至少保留一个启用状态的系统管理员")
 
     if display_name is not None:
@@ -1450,6 +1545,12 @@ async def set_user_roles(
     await _ensure_can_assign_roles(db, actor, roles)
     was_admin = await _is_system_admin(db, user.id)
     will_admin = any(role.code == SYSTEM_ADMIN_CODE for role in roles)
+    # A1-06：先锁目标用户（必要时同一有序查询锁定全部活跃管理员）。
+    await _lock_user_rows_for_update(
+        db,
+        [int(user.id)],
+        include_active_admins=bool(was_admin and not will_admin),
+    )
     if was_admin and not will_admin and await _count_active_admins(db, user.id) == 0:
         raise ConflictError("至少保留一个启用状态的系统管理员")
 
@@ -1502,6 +1603,8 @@ async def reset_password(
 ) -> str:
     user = await get_user(db, user_id)
     await _ensure_can_manage_target_user(db, actor, user.id)
+    # A1-06：先锁用户行，再更新密码并吊销 Token（User → Token）。
+    await _lock_user_rows_for_update(db, [int(user.id)])
     temp = _generate_temp_password()
     user.password_hash = await hash_password_async(temp)
     user.must_change_password = True
@@ -1635,6 +1738,8 @@ async def change_password(
         raise ValidationError("新密码长度至少为 8 位")
     if new_password == old_password:
         raise ValidationError("新密码不能与原密码相同")
+    # A1-06：先锁用户行，再更新密码并吊销 Token（User → Token）。
+    await _lock_user_rows_for_update(db, [int(user.id)])
     user.password_hash = await hash_password_async(new_password)
     user.must_change_password = False
     user.token_version += 1

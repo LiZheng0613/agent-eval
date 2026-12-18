@@ -163,11 +163,16 @@ async def resolve_workspace_access(
         stmt = stmt.where(False)  # type: ignore[arg-type]
     if not include_inactive:
         stmt = stmt.where(AgentDomain.is_active.is_(True), Project.is_active.is_(True))
-    if user.is_pat and user.project_id is not None:
-        stmt = stmt.where(Project.id == user.project_id)
-    if user.is_pat and user.allowed_project_ids is not None:
-        allowed = list(user.allowed_project_ids)
-        stmt = stmt.where(Project.id.in_(allowed)) if allowed else stmt.where(False)  # type: ignore[arg-type]
+    if user.is_pat:
+        from agent_eval.core.project_scope import _pat_scope_type
+
+        # A1-03：仅 PROJECT（或历史单项目锁定）令牌按 project_id 单项目锁定；
+        # USER PAT 即使经 X-Project-Id 绑定了请求项目，也必须继续使用白名单。
+        if _pat_scope_type(user) == "PROJECT" and user.project_id is not None:
+            stmt = stmt.where(Project.id == user.project_id)
+        if user.allowed_project_ids is not None:
+            allowed = list(user.allowed_project_ids)
+            stmt = stmt.where(Project.id.in_(allowed)) if allowed else stmt.where(False)  # type: ignore[arg-type]
 
     from agent_eval.core.project_scope import _role_permissions
 

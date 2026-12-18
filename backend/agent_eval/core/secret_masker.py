@@ -169,7 +169,12 @@ def mask_mapping(
     *,
     skip_keys: Iterable[str] = (),
 ) -> dict[str, Any] | None:
-    """对一维字典中命中敏感键名、且值不是纯变量引用的明文值脱敏为 ``***``。"""
+    """对一维字典中命中敏感键名、且值不是纯变量引用的明文值脱敏为 ``***``。
+
+    R5-A08 / A1-05：结构化对象统一使用 ``is_sensitive_object_key``，避免把业务
+    字段 ``key`` / ``sig`` 误判为 URL 查询凭据；URL / path 扫描仍使用
+    ``is_sensitive_key``。
+    """
     if not isinstance(mapping, dict):
         return mapping
     skipped = {_normalize_key(item) for item in skip_keys}
@@ -177,7 +182,7 @@ def mask_mapping(
     for key, value in mapping.items():
         if _normalize_key(key) in skipped:
             masked[key] = value
-        elif is_sensitive_key(key) and not is_template_reference(value) and value not in (None, ""):
+        elif is_sensitive_object_key(key) and not is_template_reference(value) and value not in (None, ""):
             masked[key] = MASK
         else:
             masked[key] = value
@@ -281,6 +286,29 @@ def _bounded_unquote_key(value: str, *, rounds: int = 5) -> str:
     return text
 
 
+def _mask_param_assignments(pair: str) -> str:
+    """掩码单个分隔片段内任意 ``=`` / ``%3D``（含多层编码）赋值的敏感值。
+
+    与 ``environments._has_path_credentials`` 的 ``segment.split("=")`` 口径对齐：
+    片段 ``/chat%3Dkey=SECRET`` 的两个赋值分隔符之间键为 ``key``，命中敏感键后
+    从当前赋值分隔符之后整段替换为 ``%2A%2A%2A``。
+    """
+    if not pair:
+        return pair
+    matches = list(_PARAM_ASSIGN_RE.finditer(pair))
+    if not matches:
+        return pair
+    prev_end = 0
+    for match in matches:
+        key = _bounded_unquote_key(pair[prev_end : match.start()]).strip()
+        prev_end = match.end()
+        if not key or prev_end >= len(pair):
+            continue
+        if _RESIDUAL_ENCODED_RE.search(key) or is_sensitive_key(key):
+            return f"{pair[:match.end()]}{quote_plus(MASK)}"
+    return pair
+
+
 def _mask_delimited_params(section: str, *, separators: str = "&;?") -> str:
     """按字面 / 编码分隔符扫描参数并掩码敏感键值（R5-A05 / R7-A05 / R8-A07）。"""
     if not section:
@@ -291,25 +319,20 @@ def _mask_delimited_params(section: str, *, separators: str = "&;?") -> str:
     )
     parts = split_re.split(section)
     for index in range(0, len(parts), 2):
-        pair = parts[index]
-        match = _PARAM_ASSIGN_RE.search(pair)
-        if match is None:
-            continue
-        key = pair[: match.start()]
-        assign = match.group(0)
-        value = pair[match.end() :]
-        if not value:
-            continue
-        decoded_key = _bounded_unquote_key(key).strip()
-        if _RESIDUAL_ENCODED_RE.search(decoded_key) or is_sensitive_key(decoded_key):
-            parts[index] = f"{key}{assign}{quote_plus(MASK)}"
+        parts[index] = _mask_param_assignments(parts[index])
     return "".join(parts)
 
 
 def _mask_path_matrix(path: str) -> str:
-    """掩码 URL path 中 ``;`` / ``&`` 与编码 ``%3B``/``%26``/``%23``（含多层嵌套）矩阵参数里的敏感键值（R5-A05 / R6-A06 / R7-A05）。"""
-    if not path or not re.search(
-        rf"[;&]|{_ENCODED_SEPARATOR_PATTERN}", path, re.IGNORECASE
+    """掩码 URL path 中 ``;`` / ``&`` / 编码分隔符 / ``=`` / ``%3D`` 凭据赋值。
+
+    R5-A05 / R6-A06 / R7-A05 / R8-A06 / A3-03：与 ``environments._has_path_credentials``
+    对齐，路径段中 ``/chat%3Dkey=SECRET``、``/chat%3Daccess_token%3DSECRET`` 等
+    path / 多层编码赋值形态同样脱敏，良性 ``/chat%3Dpage=1`` 保持原样。
+    """
+    if not path or not (
+        re.search(rf"[;&]|{_ENCODED_SEPARATOR_PATTERN}", path, re.IGNORECASE)
+        or _PARAM_ASSIGN_RE.search(path)
     ):
         return path
     parts = re.split(
@@ -317,11 +340,58 @@ def _mask_path_matrix(path: str) -> str:
     )
     masked_parts: list[str] = []
     for index, part in enumerate(parts):
-        if index % 2 == 1 or index == 0:
+        if index % 2 == 1:
             masked_parts.append(part)
         else:
             masked_parts.append(_mask_delimited_params(part, separators="&"))
     return "".join(masked_parts)
+
+
+def _section_has_sensitive_params(section: str, *, separators: str = "&;?#") -> bool:
+    """检测 URL path / query / fragment 片段中任意敏感键赋值（保留空值键命中）。"""
+    if not section:
+        return False
+    split_re = re.compile(
+        rf"([{re.escape(separators)}]|{_ENCODED_SEPARATOR_PATTERN})",
+        re.IGNORECASE,
+    )
+    parts = split_re.split(section)
+    for index, part in enumerate(parts):
+        if index % 2 == 1:
+            continue
+        prev_end = 0
+        for match in _PARAM_ASSIGN_RE.finditer(part):
+            key = _bounded_unquote_key(part[prev_end : match.start()]).strip()
+            prev_end = match.end()
+            if not key:
+                continue
+            if _RESIDUAL_ENCODED_RE.search(key) or is_sensitive_key(key):
+                return True
+    return False
+
+
+def has_url_credentials(url: str | None) -> bool:
+    """URL / 相对路径是否携带任意凭据（userinfo、路径赋值、编码分隔符/键、query/fragment）。
+
+    与 :func:`mask_url_credentials` 同口径，但会识别空值敏感键等“即使无可掩码值
+    也属于凭据 URL”的形态（通知通道整条 URL 加密判定使用）。
+    """
+    if not url:
+        return False
+    raw = str(url)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return bool(_URL_CREDENTIAL_RE.search(raw)) or _section_has_sensitive_params(
+            raw, separators="&;?#"
+        )
+    if parsed.netloc and "@" in parsed.netloc:
+        return True
+    return (
+        _section_has_sensitive_params(parsed.path, separators=";&?#")
+        or _section_has_sensitive_params(parsed.query, separators="&;?")
+        or _section_has_sensitive_params(parsed.fragment, separators="&;?")
+    )
 
 
 def mask_url_credentials(url: str | None) -> str:
@@ -366,6 +436,7 @@ def mask_url_credentials(url: str | None) -> str:
 __all__ = (
     "MASK",
     "SENSITIVE_KEY_MARKERS",
+    "has_url_credentials",
     "is_placeholder",
     "is_sensitive_key",
     "is_sensitive_object_key",
