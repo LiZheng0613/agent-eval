@@ -387,6 +387,9 @@ router.beforeEach(async (to) => {
     'maintenance:read',
     'ops:workers:read',
     'ops:platform:read',
+    // 与 accessibleRoute.ts 的 PLATFORM_OPS_PERMISSIONS 对齐：仅持 grader:run 的平台用户
+    // 带项目成员身份落地 /p/:code/ops 时不应被项目路由守卫 403。
+    'grader:run',
   ])
   // 平台级页面仅校验平台权限（受限 PAT 不展示平台管理入口，见 auth.canPlatform）
   const isPlatformRoute =

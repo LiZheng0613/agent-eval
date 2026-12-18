@@ -71,6 +71,16 @@ const clusterContext = computed(() => {
   }
 })
 
+function clusterRouteQuery(): Record<string, string> {
+  const result: Record<string, string> = {}
+  const keys = ['cluster_tasks', 'cluster_failures', 'cluster_task_ids'] as const
+  for (const key of keys) {
+    const value = queryFirst(route.query[key])
+    if (value) result[key] = value
+  }
+  return result
+}
+
 function switchClusterTask(taskId: number): void {
   if (!taskId || taskId === props.task.id) return
   const routeName = typeof route.name === 'string' ? route.name : 'task-detail'
@@ -942,7 +952,8 @@ function filterByAssignee(username: string): void {
   page.value = 1
   resetSelection()
   view.value = 'table'
-  void syncTriageRoute()
+  // 从人员负载下钻到具体处理人时同样结束旧 BatchFailure 聚类上下文，避免横幅误导。
+  void syncTriageRoute(null, true)
   void loadItems()
 }
 
@@ -978,7 +989,8 @@ function openCluster(cluster: TriageCluster): void {
   page.value = 1
   resetSelection()
   view.value = 'table'
-  void syncTriageRoute()
+  // 切到新的 Triage 聚类时必须清除上一聚类（BatchFailure）的 cluster_* 上下文。
+  void syncTriageRoute(null, true)
   void loadItems()
 }
 
@@ -1019,6 +1031,10 @@ function captureTriageQueue(item: TriageItem): {
     rows: shape.rows.map(triageItemToExecutionQueueRow),
     focusId: item.execution.id,
   })
+  const cluster = clusterRouteQuery()
+  if (Object.keys(cluster).length) {
+    ;(snapshot as typeof snapshot & { cluster?: Record<string, string> }).cluster = cluster
+  }
   // 看板每列只加载前 20 张；若总共还有更多数据，快照不是完整页，交给 Trace 端重新按页加载。
   if (shape.view === 'table' || shape.rows.length >= total.value) {
     saveExecutionQueueSnapshot(snapshot)
@@ -1044,6 +1060,7 @@ async function openTrace(item: TriageItem): Promise<void> {
       execution: String(item.execution.id),
       from: 'processing',
       ...queueQuery,
+      ...clusterRouteQuery(),
     },
   })
 }

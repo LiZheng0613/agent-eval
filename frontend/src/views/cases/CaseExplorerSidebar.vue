@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { CaseFacetItem, CaseFacetTagItem, CaseFieldOption } from '../../types'
-import { formatFacetValue, normalizeFacetValueToken } from '../../utils/caseWorkbench'
+import { canonicalFacetToken, formatFacetValue } from '../../utils/caseWorkbench'
 
 const props = withDefaults(
   defineProps<{
@@ -20,11 +20,9 @@ const props = withDefaults(
   { loading: false, facetOptions: null, facetFieldType: null },
 )
 
-/** SR-27：仅 MULTI_SELECT 字段做 JSON 数组 token 归一，避免 TEXT 'foo' 与 '["foo"]' 冲突。 */
+/** 分面 token 统一口径：空值桶标签↔哨兵↔MULTI_SELECT JSON 数组兼容，选中与二次点击共用。 */
 function facetValueToken(value: string): string {
-  return String(props.facetFieldType || '').toUpperCase() === 'MULTI_SELECT'
-    ? normalizeFacetValueToken(value)
-    : value
+  return canonicalFacetToken(value, props.facetFieldType)
 }
 
 /** 左侧归类展示字段 label，而不是底层存储值。 */

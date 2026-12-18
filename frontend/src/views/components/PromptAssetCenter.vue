@@ -37,13 +37,17 @@ const workspace = useWorkspaceStore()
 const canPublishDomain = computed(
   () => auth.isAdmin || Boolean(workspace.currentProject?.can_manage_domain) || canDomain('domain:asset_write'),
 )
-/** SR-28：按资产作用域统一写权限门控（PLATFORM 仅超管、DOMAIN 需域维护权、STAGE 需项目 prompt:write）。 */
+/** SR-28：按资产作用域统一写权限门控（PLATFORM 仅超管；DOMAIN 同时需要域维护权与项目 prompt:write，对齐后端双门控；STAGE 需项目 prompt:write）。 */
 const canWriteTemplate = computed(() => {
   const scope = props.template?.scope_type
   if (scope === 'PLATFORM') return auth.isAdmin
-  if (scope === 'DOMAIN') return canPublishDomain.value
+  if (scope === 'DOMAIN') return canPublishDomain.value && canInProject('prompt:write')
   return canInProject('prompt:write')
 })
+/** 共享到项目（publish_domain）后端同样要求项目 prompt:write。 */
+const canShareTemplateToDomain = computed(
+  () => canPublishDomain.value && canInProject('prompt:write'),
+)
 const canRollbackTemplate = computed(
   () => canWriteTemplate.value && canInProject('prompt:rollback'),
 )
@@ -117,7 +121,7 @@ watch(
           </button>
           <span v-if="approvalPending" class="rounded-full bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">审批中</span>
           <button
-            v-if="template.scope_type === 'STAGE' && canPublishDomain && !approvalPending"
+            v-if="template.scope_type === 'STAGE' && canShareTemplateToDomain && !approvalPending"
             class="btn-ghost btn-xs"
             @click="emit('publish-domain')"
           >

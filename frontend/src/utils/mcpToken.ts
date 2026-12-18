@@ -15,6 +15,8 @@ export const DEFAULT_READONLY_SCOPES = [
   'task:read',
   'execution:read',
   'dashboard:read',
+  // A4-05：/stats/* 与 dashboard_overview 均要求 stats:read，默认只读排障令牌需包含它。
+  'stats:read',
 ] as const
 
 /** 密钥明文读取权限：永不默认勾选，需要用户主动展开并确认 */

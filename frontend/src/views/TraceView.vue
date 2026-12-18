@@ -29,6 +29,7 @@ import {
   buildExecutionQueueRouteQuery,
   buildTriageQueueRouteQuery,
   parseExecutionQueueRoute,
+  saveExecutionQueueSnapshot,
 } from '../utils/executionQueue'
 import { canRefreshTelemetry, telemetryStatusLabel } from './components/case-trace/telemetry'
 
@@ -38,6 +39,47 @@ const toast = useToastStore()
 const breadcrumb = useBreadcrumbStore()
 const workspace = useWorkspaceStore()
 const queue = useExecutionQueue()
+
+const CLUSTER_QUERY_KEYS = ['cluster_tasks', 'cluster_failures', 'cluster_task_ids'] as const
+
+function pickClusterQuery(source: Record<string, unknown> | null | undefined): Record<string, string> {
+  const result: Record<string, string> = {}
+  if (!source) return result
+  for (const key of CLUSTER_QUERY_KEYS) {
+    const value = source[key]
+    const raw = Array.isArray(value) ? value[0] : value
+    if (typeof raw === 'string' && raw) result[key] = raw
+  }
+  return result
+}
+
+function routeClusterQuery(): Record<string, string> {
+  return pickClusterQuery(route.query as Record<string, unknown>)
+}
+
+function snapshotClusterQuery(): Record<string, string> {
+  const snapshot = queue.snapshot.value as
+    | (typeof queue.snapshot.value & { cluster?: Record<string, unknown> })
+    | null
+  return pickClusterQuery(snapshot?.cluster)
+}
+
+/** 使队列快照也保留 cluster_* 上下文，供应用内返回与缓存恢复使用。 */
+function ensureSnapshotClusterContext(): void {
+  const snapshot = queue.snapshot.value as
+    | (typeof queue.snapshot.value & { cluster?: Record<string, string> })
+    | null
+  if (!snapshot) return
+  const cluster = routeClusterQuery()
+  if (!Object.keys(cluster).length) return
+  const existing = snapshotClusterQuery()
+  const same =
+    Object.keys(cluster).length === Object.keys(existing).length &&
+    Object.keys(cluster).every((key) => existing[key] === cluster[key])
+  if (same) return
+  snapshot.cluster = { ...cluster }
+  saveExecutionQueueSnapshot(snapshot)
+}
 
 const detail = ref<ExecutionDetail | null>(null)
 const loadingDetail = ref(false)
@@ -202,6 +244,7 @@ function buildTraceQueueQuery(execution: number): Record<string, string> {
     execution: String(execution),
     from: origin.value === 'processing' || source === 'triage' ? 'processing' : 'task',
     ...context,
+    ...routeClusterQuery(),
   }
   // Trace 自身的页签状态保留；聊天检索 / 轮次抽屉属于单条执行，切换时清空。
   const tab = typeof route.query.tab === 'string' ? route.query.tab : ''
@@ -316,7 +359,10 @@ async function retryQueueLocate(): Promise<void> {
     failedTotal: null,
   })
   queueAttachStarted = true
-  if (queue.attached.value) syncQueueContextUrl()
+  if (queue.attached.value) {
+    ensureSnapshotClusterContext()
+    syncQueueContextUrl()
+  }
 }
 
 async function attachExecutionQueue(): Promise<void> {
@@ -345,7 +391,10 @@ async function attachExecutionQueue(): Promise<void> {
   }
   if (detail.value) queue.updateRow(detail.value)
   void queue.ensureFailedTotal()
-  if (queue.attached.value) syncQueueContextUrl()
+  if (queue.attached.value) {
+    ensureSnapshotClusterContext()
+    syncQueueContextUrl()
+  }
   try {
     const target = await queue.ensureScopeTarget()
     if (target && target !== executionId.value) {
@@ -359,12 +408,25 @@ async function attachExecutionQueue(): Promise<void> {
 }
 
 function taskBackQuery(): Record<string, string> {
-  if (queue.attached.value) return queue.backQuery()
+  if (queue.attached.value) {
+    const back = queue.backQuery()
+    const cluster = routeClusterQuery()
+    return {
+      ...back,
+      ...(Object.keys(cluster).length ? cluster : snapshotClusterQuery()),
+    }
+  }
   const fallback: Record<string, string> = {}
   const processing = origin.value === 'processing'
   Object.entries(route.query).forEach(([key, value]) => {
     if (typeof value !== 'string') return
-    if (key === 'focus' || (processing ? key.startsWith('triage_') : key.startsWith('eq_'))) {
+    if (
+      key === 'focus' ||
+      (processing &&
+        (key.startsWith('triage_') ||
+          (CLUSTER_QUERY_KEYS as readonly string[]).includes(key))) ||
+      (!processing && key.startsWith('eq_'))
+    ) {
       fallback[key] = value
     }
   })
@@ -915,6 +977,13 @@ watch(
 )
 
 // 当前执行标记 / 状态 / 得分更新时，只原地刷新队列行，不重排冻结队列。
+watch(
+  () => queue.snapshot.value,
+  () => {
+    ensureSnapshotClusterContext()
+  },
+)
+
 watch(
   detail,
   (next) => {

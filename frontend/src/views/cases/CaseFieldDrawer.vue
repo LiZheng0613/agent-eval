@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type {
   CaseFieldDefinition,
   CaseFieldDefinitionPayload,
   CaseFieldOption,
   CaseFieldType,
 } from '../../types'
-import { useConfirm } from '../../composables/useConfirm'
+import { isConfirmOpen, useConfirm } from '../../composables/useConfirm'
 import SelectButton from '../../components/SelectButton.vue'
 
 const props = defineProps<{
@@ -25,6 +25,8 @@ const emit = defineEmits<{
 }>()
 
 const confirm = useConfirm()
+const drawerRef = ref<HTMLElement | null>(null)
+let lastFocused: HTMLElement | null = null
 const editingId = ref<number | null>(null)
 const pending = ref<{
   mode: 'create' | 'update'
@@ -173,11 +175,95 @@ async function requestDelete(field: CaseFieldDefinition): Promise<void> {
   if (!ok) return
   emit('delete-field', field.id)
 }
+
+function isVisibleElement(element: HTMLElement): boolean {
+  if (!element.isConnected) return false
+  if (element.getAttribute('aria-hidden') === 'true' || element.hidden) return false
+  const style = window.getComputedStyle(element)
+  return style.display !== 'none' && style.visibility !== 'hidden'
+}
+
+/** 字段抽屉之上还有确认框 / 其它弹窗时，Esc 与 Tab 不得越过顶层。 */
+function hasHigherModal(): boolean {
+  if (isConfirmOpen()) return true
+  const self = drawerRef.value
+  if (!self) return false
+  const candidates = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal-overlay, .confirm-overlay, [role="dialog"][aria-modal="true"]',
+    ),
+  )
+  return candidates.some((candidate) => {
+    if (candidate === self || self.contains(candidate) || candidate.contains(self)) return false
+    // 视图设置抽屉（z-40）位于字段抽屉（z-60）之下，不属于更高层弹窗。
+    if (candidate.closest('.case-drawer-backdrop')) return false
+    return isVisibleElement(candidate)
+  })
+}
+
+function focusableElements(): HTMLElement[] {
+  if (!drawerRef.value) return []
+  return Array.from(
+    drawerRef.value.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter(isVisibleElement)
+}
+
+function onDrawerKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    if (hasHigherModal()) return
+    event.preventDefault()
+    event.stopPropagation()
+    emit('close')
+    return
+  }
+  if (event.key !== 'Tab') return
+  if (hasHigherModal()) return
+  const nodes = focusableElements()
+  if (!nodes.length) {
+    event.preventDefault()
+    drawerRef.value?.focus()
+    return
+  }
+  const first = nodes[0]
+  const last = nodes[nodes.length - 1]
+  const active = document.activeElement
+  if (event.shiftKey) {
+    if (active === first || active === drawerRef.value || !drawerRef.value?.contains(active)) {
+      event.preventDefault()
+      last.focus()
+    }
+  } else if (active === last || !drawerRef.value?.contains(active)) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+onMounted(() => {
+  lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  window.addEventListener('keydown', onDrawerKeydown, true)
+  void nextTick(() => drawerRef.value?.focus())
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onDrawerKeydown, true)
+  const target = lastFocused
+  lastFocused = null
+  if (target && document.contains(target)) target.focus()
+})
 </script>
 
 <template>
   <div class="case-drawer-overlay" @click.self="emit('close')">
-    <section class="case-drawer case-field-drawer" role="dialog" aria-label="自定义字段管理">
+    <section
+      ref="drawerRef"
+      class="case-drawer case-field-drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-label="自定义字段管理"
+      tabindex="-1"
+    >
       <header class="case-drawer__head">
         <div>
           <h3>自定义字段</h3>

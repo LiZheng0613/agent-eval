@@ -36,6 +36,7 @@ import { formatDateTime } from '../../utils/format'
 import { fetchAllPages, readPageSize, savePageSize } from '../../utils/pagination'
 import {
   applyFacetSelection,
+  canonicalFacetToken,
   emptyRuntimeFilters,
   formatFacetValue,
   mergeFilters,
@@ -177,21 +178,23 @@ const presetPills = computed(() =>
 )
 const activeFacetValue = computed(() => {
   const field = effective.value.explorer.facetField
-  if (field === 'case_tier') return runtimeFilters.caseTier
-  if (field === 'status') return runtimeFilters.status
-  if (field === 'priority') return runtimeFilters.priority
-  if (field === 'exec_status') return runtimeFilters.execStatus
-  if (field === 'owner') return runtimeFilters.owner
-  if (field.startsWith('custom:')) {
+  let raw = ''
+  if (field === 'case_tier') raw = runtimeFilters.caseTier
+  else if (field === 'status') raw = runtimeFilters.status
+  else if (field === 'priority') raw = runtimeFilters.priority
+  else if (field === 'exec_status') raw = runtimeFilters.execStatus
+  else if (field === 'owner') raw = runtimeFilters.owner
+  else if (field.startsWith('custom:')) {
     const value = runtimeFilters.customFilters[field.slice(7)]
     if (Array.isArray(value)) {
-      if (value.length === 0) return ''
-      if (value.length === 1) return String(value[0])
-      return JSON.stringify(value.map(String))
+      if (value.length === 0) raw = ''
+      else if (value.length === 1) raw = String(value[0])
+      else raw = JSON.stringify(value.map(String))
+    } else if (value !== null && value !== undefined) {
+      raw = String(value)
     }
-    return value === null || value === undefined ? '' : String(value)
   }
-  return ''
+  return canonicalFacetToken(raw, facetFieldType.value)
 })
 const hasRuntimeInput = computed(
   () =>

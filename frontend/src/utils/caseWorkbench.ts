@@ -717,7 +717,7 @@ export function applyFacetSelection(
     return next
   }
   // 空值哨兵必须走 NULL/空白语义，不能退化成字面量“未设置”。
-  const sentinel = EMPTY_LABELS.has(value) ? EMPTY_FILTER_VALUE : value
+  const sentinel = canonicalFacetToken(value, fieldType)
   if (field === 'case_tier') next.caseTier = sentinel
   else if (field === 'status') next.status = sentinel
   else if (field === 'priority') next.priority = sentinel
@@ -726,7 +726,7 @@ export function applyFacetSelection(
       ? (value as CaseExecStatusFilter)
       : ''
   } else if (field === 'owner') next.owner = sentinel
-  else if (field === 'case_type') next.customFilters.case_type = value
+  else if (field === 'case_type') next.customFilters.case_type = sentinel
   else if (field.startsWith('custom:')) {
     const key = field.slice(7)
     // R2-A14 / R2-A17：分面桶已按单选项展开；仅 MULTI_SELECT 允许认识 JSON 数组文本，
@@ -805,6 +805,21 @@ export function normalizeFacetValueToken(value: string): string {
     return JSON.stringify(parts)
   }
   return value
+}
+
+/**
+ * 分面 token 统一规范化：
+ * - 后端空值桶字面量（未设置 / 未分配）与前后端哨兵 __EMPTY__ 归一到同一 canonical token；
+ * - MULTI_SELECT 字段先兼容 JSON 数组文本与单选项值。
+ * 选中态比较与二次点击取消筛选必须共用该口径，避免标签↔哨兵混用导致恒不匹配。
+ */
+export function canonicalFacetToken(value: string, fieldType?: string | null): string {
+  const raw = value ?? ''
+  const normalized =
+    String(fieldType || '').toUpperCase() === 'MULTI_SELECT'
+      ? normalizeFacetValueToken(raw)
+      : raw
+  return EMPTY_LABELS.has(normalized) ? EMPTY_FILTER_VALUE : normalized
 }
 
 /** 选项值 → 展示 label，找不到时回退原值。 */

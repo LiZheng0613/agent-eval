@@ -69,11 +69,31 @@ let lastFocused: HTMLElement | null = null
 const canShareTeam = computed(() => props.canUpdate)
 const isCreatingNew = computed(() => props.creatingNewView === true)
 
-/** 是否存在叠在本抽屉之上的弹窗（如确认框 / BaseModal），确保 Esc 只关最上层。 */
+function isVisibleOverlay(element: HTMLElement): boolean {
+  if (!element.isConnected) return false
+  if (element.getAttribute('aria-hidden') === 'true' || element.hidden) return false
+  const style = window.getComputedStyle(element)
+  return style.display !== 'none' && style.visibility !== 'hidden'
+}
+
+/**
+ * 是否存在叠在本抽屉之上的弹窗 / 抽屉 / 遮罩。
+ * 覆盖 BaseModal、ConfirmDialog、嵌套的 CaseFieldDrawer 以及任意可见 dialog/overlay，
+ * 确保 Esc 只关最上层、Tab 不被拉回下层抽屉。
+ */
 function hasHigherModal(): boolean {
   if (isConfirmOpen()) return true
-  const dialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
-  return dialogs.some((dialog) => dialog !== drawerRef.value && !drawerRef.value?.contains(dialog))
+  const self = drawerRef.value
+  if (!self) return false
+  const candidates = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal-overlay, .confirm-overlay, .case-drawer-overlay, .case-drawer-backdrop, .case-field-drawer',
+    ),
+  )
+  return candidates.some((candidate) => {
+    if (candidate === self || self.contains(candidate) || candidate.contains(self)) return false
+    return isVisibleOverlay(candidate)
+  })
 }
 
 function minimize(): void {
@@ -86,7 +106,12 @@ function focusableElements(): HTMLElement[] {
     drawerRef.value.querySelectorAll<HTMLElement>(
       'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
     ),
-  ).filter((element) => element.offsetParent !== null)
+  ).filter((element) => {
+    if (element.getAttribute('aria-hidden') === 'true' || element.hidden) return false
+    const style = window.getComputedStyle(element)
+    if (style.display === 'none' || style.visibility === 'hidden') return false
+    return element.offsetParent !== null || style.display !== 'none'
+  })
 }
 
 function onDrawerKeydown(event: KeyboardEvent): void {
