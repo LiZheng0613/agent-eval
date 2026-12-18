@@ -36,7 +36,11 @@ from agent_eval.schemas.ops import (
     CandidatePromoteRequest,
     CandidateUpdate,
 )
-from agent_eval.services.case_flow.service import candidate_inflight_approval_id
+from agent_eval.services.case_flow.service import (
+    candidate_changes_requested_approval_id,
+    candidate_inflight_approval_id,
+    candidate_pending_approval_id,
+)
 from agent_eval.services.case_workbench import fields as field_service
 from agent_eval.services.facts import ensure_review_gate
 from agent_eval.services.revision.refs import refresh_template_refs
@@ -183,8 +187,20 @@ async def update_candidate(
     operator: str = Depends(get_current_operator),
 ) -> CandidateOut:
     candidate = await _get_candidate_for_update(db, candidate_id)
-    await _assert_no_inflight_candidate_transfer(db, candidate_id)
+    # A2-04：区分在途审批状态——PENDING 仍完全锁定；仅 CHANGES_REQUESTED 时允许
+    # 修改 draft / note 以打通 request_changes → PATCH draft → resubmit 闭环，
+    # 但状态变更仍被拒绝（拒绝 / 转正 / 新转交由在途锁在各自入口阻止）。
+    pending = await candidate_pending_approval_id(db, int(candidate_id))
+    if pending is not None:
+        raise ConflictError("该候选已转交开发审批中，请等待审批或先撤回")
+    changes_requested = await candidate_changes_requested_approval_id(
+        db, int(candidate_id)
+    )
     updates = payload.model_dump(exclude_unset=True)
+    if changes_requested is not None and "status" in updates:
+        raise ConflictError(
+            "候选转交已退回修改，请仅修改草稿或备注后重新提交，暂不允许修改状态"
+        )
     if "status" in updates:
         if updates["status"] == "PROMOTED":
             raise ValidationError("转正请使用 /candidates/{id}/promote 接口")

@@ -1068,13 +1068,36 @@ async def rollback_template(
             response_snapshot = PromptOut.model_validate(
                 await _reload_template(db, template_id)
             )
-            info = current_project_var.get()
+            # A2-05：严格按资产自身作用域记录审计与失效缓存，不向请求上下文回退：
+            # STAGE 不写域级审计且只失效项目级缓存；DOMAIN 使用 locked.domain_id；
+            # PLATFORM 才触发平台级缓存失效。
+            scope = str(target.scope or "").upper()
+            if scope == "STAGE":
+                audit_project_id = (
+                    int(locked.project_id) if locked.project_id is not None else None
+                )
+                audit_domain_id = None
+                cache_project_id = audit_project_id
+                cache_domain_id = None
+                cache_platform = False
+            elif scope == "DOMAIN":
+                audit_project_id = None
+                audit_domain_id = (
+                    int(locked.domain_id) if locked.domain_id is not None else None
+                )
+                cache_project_id = None
+                cache_domain_id = audit_domain_id
+                cache_platform = False
+            else:
+                audit_project_id = None
+                audit_domain_id = None
+                cache_project_id = None
+                cache_domain_id = None
+                cache_platform = True
             write_audit(
                 db,
-                project_id=locked.project_id or (info.id if info is not None else None),
-                domain_id=locked.domain_id or (
-                    info.domain_id if info is not None else None
-                ),
+                project_id=audit_project_id,
+                domain_id=audit_domain_id,
                 user=user,
                 action="prompt:rollback",
                 resource="prompt_template",
@@ -1083,7 +1106,7 @@ async def rollback_template(
                 path=f"/api/v1/prompts/{template_id}/rollback",
                 detail={
                     "code": locked.code,
-                    "scope": target.scope,
+                    "scope": scope,
                     "target_version": target_version_no,
                     "version": next_version,
                 },
@@ -1095,11 +1118,9 @@ async def rollback_template(
             await db.rollback()
             raise ConflictError("Prompt 回滚并发冲突，请刷新后重试") from exc
     await bump_l2_cache_epochs(
-        project_id=locked.project_id or (info.id if info is not None else None),
-        domain_id=locked.domain_id or (
-            info.domain_id if info is not None else None
-        ),
-        platform=(locked.project_id is None and locked.domain_id is None),
+        project_id=cache_project_id,
+        domain_id=cache_domain_id,
+        platform=cache_platform,
     )
     return response_snapshot
 

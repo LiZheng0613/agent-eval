@@ -495,6 +495,48 @@ def _is_prompt_spec(spec: AssetSpec) -> bool:
     return spec.resource == "prompt_template"
 
 
+async def resolve_prompt_domain_publish_target(
+    db: AsyncSession,
+    source: Any,
+    domain_id: int,
+) -> tuple[Any | None, Any | None]:
+    """解析 Prompt 发布至业务域的现有目标模板，并与直办路径统一 ``forked_from_id`` 血缘。
+
+    与 ``api/v1/prompts.py`` 发布口径一致：
+    1. 先按 ``source.forked_from_id`` 解析同域 DOMAIN 父模板（忽略跨项目或跨域父模板）；
+    2. 未命中血缘时再回退按同域同 ``code`` 查找。
+
+    返回 ``(existing, lineage_parent)``：命中血缘时 ``existing`` 与 ``lineage_parent`` 为
+    同一父模板，此时发布按血缘更新版本，无需 ``overwrite_existing``；否则 ``lineage_parent``
+    为 ``None``，仍按同编码冲突规则决定是否需要显式覆盖。
+    """
+    from agent_eval.models.prompt_template import PromptTemplate
+
+    lineage_parent: Any | None = None
+    forked_from_id = getattr(source, "forked_from_id", None)
+    if forked_from_id is not None:
+        parent = await db.get(PromptTemplate, int(forked_from_id))
+        if (
+            parent is not None
+            and parent.project_id is None
+            and parent.domain_id is not None
+            and int(parent.domain_id) == int(domain_id)
+        ):
+            lineage_parent = parent
+    if lineage_parent is not None:
+        return lineage_parent, lineage_parent
+    existing = (
+        await db.execute(
+            select(PromptTemplate).where(
+                PromptTemplate.project_id.is_(None),
+                PromptTemplate.domain_id == int(domain_id),
+                PromptTemplate.code == str(getattr(source, "code", "")),
+            )
+        )
+    ).scalar_one_or_none()
+    return existing, None
+
+
 async def _latest_prompt_version_row(db: AsyncSession, template: Any) -> Any | None:
     """读取模板 ``current_version`` 对应的 PromptTemplateVersion（跨阶段副本需受控 bypass）。"""
     from agent_eval.db.session import temporary_bypass_rls
@@ -922,15 +964,21 @@ async def publish_asset_to_domain(
     if source.project_id is None:
         raise AppError(f"仅本阶段私有{spec.label}可发布至业务域共享", code="INVALID_PUBLISH_SOURCE", status_code=400)
     code = _code_of(source, spec)
-    existing = (
-        await db.execute(
-            select(spec.model).where(
-                spec.model.project_id.is_(None),  # type: ignore[attr-defined]
-                spec.model.domain_id == info.domain_id,  # type: ignore[attr-defined]
-                getattr(spec.model, spec.code_attr) == code,
-            )
+    prompt_lineage_parent: Any | None = None
+    if _is_prompt_spec(spec):
+        existing, prompt_lineage_parent = await resolve_prompt_domain_publish_target(
+            db, source, int(info.domain_id)
         )
-    ).scalar_one_or_none()
+    else:
+        existing = (
+            await db.execute(
+                select(spec.model).where(
+                    spec.model.project_id.is_(None),  # type: ignore[attr-defined]
+                    spec.model.domain_id == info.domain_id,  # type: ignore[attr-defined]
+                    getattr(spec.model, spec.code_attr) == code,
+                )
+            )
+        ).scalar_one_or_none()
     if existing is not None:
         existing = await lock_asset_row(
             db, spec, int(existing.id), allow_bypass=True, required=False
@@ -950,15 +998,12 @@ async def publish_asset_to_domain(
             and getattr(existing, "deprecated_at", None) is None
             and bool(getattr(existing, "is_active", True))
         )
-    has_lineage = (
-        existing is not None
-        and getattr(source, "forked_from_id", None) is not None
-        and int(existing.id) == int(source.forked_from_id)
-    )
+    # A2-01：与 api/v1/prompts.py 直办发布同口径——目标为同域血缘父模板时不要求
+    # overwrite_existing（改名/内容变更 fork 回写父模板版本）；非血缘同编码目标仍需显式覆盖。
     if (
         existing is not None
         and not overwrite
-        and not (prompt_no_change and has_lineage)
+        and not (_is_prompt_spec(spec) and prompt_lineage_parent is not None)
     ):
         raise ConflictError(f"业务域已存在同编码共享{spec.label}，请显式 overwrite_existing=true 后发布新版本")
     data = _copy_columns(source)
@@ -966,8 +1011,9 @@ async def publish_asset_to_domain(
     data.pop("is_active", None)
     _apply_secret_strip(data, spec)
     if existing is not None and _is_prompt_spec(spec):
-        # 已有共享 Prompt 不覆盖目标名称/描述，版本号由原子递增维护。
-        for field in ("name", "description", "current_version"):
+        # 已有共享 Prompt 不覆盖目标名称/描述/编码，版本号由原子递增维护；
+        # 改名 fork 按血缘回写父模板时也不得把父模板改名为 fork 编码。
+        for field in ("code", "name", "description", "current_version"):
             data.pop(field, None)
     # ARCH-009 SEC-03：覆盖更新保留目标既有密文（密文字节级不变）
     if existing is not None:
@@ -1079,7 +1125,7 @@ async def publish_asset_to_domain(
                 target=target,
                 source=source,
                 info=info,
-                code=code,
+                code=_code_of(target, spec),
             )
             if commit:
                 await _commit_with_deadlock_guard(

@@ -237,6 +237,12 @@ async def l2_asset_cache_invalidation_middleware(request: Request, call_next):
                 "/api/v1/asset-collaboration",
             )
         )
+        # A2-05：Prompt 回滚已在事务内按资产作用域精确失效项目/域/平台缓存，
+        # 中间件不得再无条件 bump 全部层级（否则 STAGE 回滚也会误失效域/平台缓存）。
+        and not (
+            request.method == "POST"
+            and re.fullmatch(r"/api/v1/prompts/\d+/rollback", path) is not None
+        )
     ):
         try:
             await invalidate_current_l2_cache()

@@ -992,8 +992,9 @@ async def create_case(
     operator = user.username
     await _ensure_case_code_available(db, payload.code)
     data = payload.model_dump()
-    # R1-A08：新建（含“复制为新用例”）时已软删字段的历史值允许随复制保留，
-    # 只有启用字段属于本次显式写入并参与类型/选项校验。
+    # R1-A08 / A2-06：新建（含“复制为新用例”）时，API/兜底客户端透传已软删字段的历史值时
+    # 后端容忍并保留，不因已归档 key 报 422（仅启用字段属于本次显式写入并参与类型/选项校验）；
+    # Web UI 在字段目录加载完成后主动过滤已归档字段，因此正常 Web 复制不会提交这些历史值。
     create_field_defs = await field_service.list_field_definitions(
         db, include_deleted=True, project_id=current_project_id()
     )
@@ -1863,6 +1864,7 @@ async def verify_case_fact(
         fact["verification_note"] = payload.note
 
     case.answer_envelope = envelope
+    summary = f"事实取证：{fact_id} → {payload.verification_status}"
     # 已评审通过的用例被撤销验证 / 标记冲突时，自动退回待评审，防止绕过闸门。
     if (
         str(case.review_status).upper() == "APPROVED"
@@ -1870,11 +1872,15 @@ async def verify_case_fact(
     ):
         case.review_status = "PENDING"
         case.reviewed_by = None
+        # A2-03：退回非 APPROVED 状态不得继续携带冻结数据集版本，保证
+        # “仅 APPROVED 可冻结”的不变量在所有自动退回路径上一致。
+        case.dataset_version = None
+        summary += "；评审结论自动退回待评审，冻结数据集版本已清空"
     return await _commit_case_change(
         db,
         case,
         operator,
-        f"事实取证：{fact_id} → {payload.verification_status}",
+        summary,
     )
 
 
@@ -1913,6 +1919,11 @@ async def review_case(
     case.review_status = review_status
     case.reviewed_by = operator if review_status == "APPROVED" else None
     summary = f"评审状态 → {review_status}"
+    # A2-03：从 APPROVED 改为 PENDING / REJECTED 时清空冻结数据集版本，
+    # 杜绝“非 APPROVED 却携带冻结 dataset_version”的非法状态。
+    if review_status != "APPROVED" and case.dataset_version is not None:
+        case.dataset_version = None
+        summary += "；冻结数据集版本已清空"
     if note:
         summary += f"：{note}"
     return await _commit_case_change(db, case, operator, summary)

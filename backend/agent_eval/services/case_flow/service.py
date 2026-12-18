@@ -108,9 +108,12 @@ def _flow_lineage_expr():
     return ApprovalRequest.detail_json["lineage_key"].as_string()
 
 
-#: 候选转交在途审批状态（R3-A06）：PENDING 与 CHANGES_REQUESTED 均视为在途，
-#: 禁止在审批未终态前并行转正 / 拒绝 / 修改 / 重复转交。
+#: 候选转交在途审批状态（R3-A06 / A2-04）：PENDING 与 CHANGES_REQUESTED 均视为在途，
+#: 禁止在审批未终态前并行转正 / 拒绝 / 重复转交；其中 CHANGES_REQUESTED 允许申请人
+#: 修改候选 draft / note 后重新提交，但 PENDING 仍禁止任何修改。
 _CANDIDATE_INFLIGHT_APPROVAL_STATUSES: tuple[str, ...] = ("PENDING", "CHANGES_REQUESTED")
+_CANDIDATE_PENDING_APPROVAL_STATUSES: tuple[str, ...] = ("PENDING",)
+_CANDIDATE_CHANGES_REQUESTED_APPROVAL_STATUSES: tuple[str, ...] = ("CHANGES_REQUESTED",)
 
 
 def _candidate_flow_approval_condition(candidate_id: int):
@@ -124,20 +127,46 @@ def _candidate_flow_approval_condition(candidate_id: int):
     )
 
 
-async def candidate_inflight_approval_id(
-    db: AsyncSession, candidate_id: int
+async def _candidate_approval_id_in_statuses(
+    db: AsyncSession, candidate_id: int, statuses: tuple[str, ...]
 ) -> int | None:
-    """返回候选在途转交流转审批单 ID（无则 None）。"""
     found = await db.scalar(
         select(ApprovalRequest.id)
         .where(
             ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
             _candidate_flow_approval_condition(candidate_id),
-            ApprovalRequest.status.in_(_CANDIDATE_INFLIGHT_APPROVAL_STATUSES),
+            ApprovalRequest.status.in_(statuses),
         )
         .limit(1)
     )
     return int(found) if found is not None else None
+
+
+async def candidate_inflight_approval_id(
+    db: AsyncSession, candidate_id: int
+) -> int | None:
+    """返回候选在途转交流转审批单 ID（PENDING 或 CHANGES_REQUESTED，无则 None）。"""
+    return await _candidate_approval_id_in_statuses(
+        db, candidate_id, _CANDIDATE_INFLIGHT_APPROVAL_STATUSES
+    )
+
+
+async def candidate_pending_approval_id(
+    db: AsyncSession, candidate_id: int
+) -> int | None:
+    """返回候选处于 PENDING（待审批锁）的流转审批单 ID（无则 None）。"""
+    return await _candidate_approval_id_in_statuses(
+        db, candidate_id, _CANDIDATE_PENDING_APPROVAL_STATUSES
+    )
+
+
+async def candidate_changes_requested_approval_id(
+    db: AsyncSession, candidate_id: int
+) -> int | None:
+    """返回候选处于 CHANGES_REQUESTED（允许改草稿重提）的流转审批单 ID。"""
+    return await _candidate_approval_id_in_statuses(
+        db, candidate_id, _CANDIDATE_CHANGES_REQUESTED_APPROVAL_STATUSES
+    )
 
 
 def _new_flow_approval(

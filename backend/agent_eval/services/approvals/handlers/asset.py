@@ -36,6 +36,7 @@ from agent_eval.services.asset_collaboration import (
     asset_impact,
     promote_to_platform,
     publish_asset_to_domain,
+    resolve_prompt_domain_publish_target,
 )
 
 _BINDING_DONE = False
@@ -177,16 +178,23 @@ class AssetHandler(ApprovalHandler):
             if spec.write_perm not in perms:
                 raise ForbiddenError(f"申请发布需要 {spec.write_perm} 权限")
             domain_id = int(project.domain_id)
-            existing = (
-                await db.execute(
-                    select(spec.model).where(
-                        spec.model.project_id.is_(None),  # type: ignore[attr-defined]
-                        spec.model.domain_id == domain_id,  # type: ignore[attr-defined]
-                        getattr(spec.model, spec.code_attr)
-                        == str(getattr(asset, spec.code_attr)),
-                    )
+            if spec.resource == "prompt_template":
+                # A2-01：审批预检与直办发布同口径，先解析同域 forked_from_id 血缘父模板，
+                # 未命中再回退按 code 查找，避免改名 fork 展示错误的目标资产。
+                existing, _lineage_parent = await resolve_prompt_domain_publish_target(
+                    db, asset, domain_id
                 )
-            ).scalar_one_or_none()
+            else:
+                existing = (
+                    await db.execute(
+                        select(spec.model).where(
+                            spec.model.project_id.is_(None),  # type: ignore[attr-defined]
+                            spec.model.domain_id == domain_id,  # type: ignore[attr-defined]
+                            getattr(spec.model, spec.code_attr)
+                            == str(getattr(asset, spec.code_attr)),
+                        )
+                    )
+                ).scalar_one_or_none()
             impact = await asset_impact(db, spec, resource_id)
             target_scope = "DOMAIN"
             target_domain_id = domain_id

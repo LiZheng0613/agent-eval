@@ -631,7 +631,7 @@ async def batch_fields(
                     merged_custom.pop(key, None)
                 else:
                     merged_custom[key] = value
-            item.custom_fields = await field_service.validate_custom_fields(
+            normalized_custom = await field_service.validate_custom_fields(
                 db,
                 merged_custom,
                 case_type=str(item.case_type),
@@ -639,6 +639,12 @@ async def batch_fields(
                 field_defs=field_defs,
                 incoming_keys=incoming_keys,
             )
+            # A2-02：归一化结果与现值严格相等时不重新赋值，避免 SQLAlchemy
+            # 标量赋值标脏导致无实际变化的批量提交仍产生 UPDATE / 改写 updated_at。
+            if not field_service.strict_value_equal(
+                normalized_custom, existing_custom
+            ):
+                item.custom_fields = normalized_custom
         after_snapshot = build_snapshot(item)
         if before_snapshot == after_snapshot:
             # R1-A11：无实际变化时不递增版本、不写修订、不产生任何副作用。
