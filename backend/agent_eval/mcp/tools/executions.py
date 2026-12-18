@@ -389,7 +389,8 @@ async def task_failure_summary(
         web_url=web_url(f"/tasks/{task_id}"),
         hints=[
             "先看 status_counts / error_kind_counts 定位失败类型",
-            "需要逐条明细时用 get_task_export_info 获取裁剪后的 .jsonl.gz 下载信息",
+            "需要逐条明细时用 get_task_export_info 获取下载信息"
+            "（默认 .jsonl；需要压缩请传 compress='gzip'）",
         ],
         resource_links=(
             [

@@ -41,13 +41,17 @@ async def _l2_action(
     payload: dict[str, Any] | None = None,
     confirm_token: str | None = None,
     tool_name: str = "manage_prompt",
+    skip_confirm: bool = False,
 ) -> McpToolResult:
     """L2 资产跨阶段协作动作统一路由（ARCH-001 §4.2 / ARCH-007 §6.3）。
 
     MCP-03：``publish_to_domain``（发布后同域全部项目可见）与 ``deprecate``（软废弃）
     影响面超出当前项目，必须两阶段确认，预览为资产的跨阶段影响面。
+
+    ``skip_confirm=True`` 仅用于调用方已完成“发布 + 关闭掩码”合并确认的场景
+    （A4-01），避免再次消费同一 confirm_token 造成双确认互消死循环。
     """
-    if action in {"publish_to_domain", "deprecate"}:
+    if action in {"publish_to_domain", "deprecate"} and not skip_confirm:
         aid = int(asset_id)
         pending = await ensure_confirmed(
             tool_name=tool_name,
@@ -597,6 +601,53 @@ async def manage_prompt(
             confirm_token=confirm_token,
             tool_name="manage_prompt",
         )
+    if action == "rollback":
+        tid = int(require(template_id, "rollback 需要 template_id"))
+        vid = int(require(version, "rollback 需要 version"))
+        rollback_payload = dict(payload or {})
+        note = rollback_payload.get("note")
+        rollback_params = {
+            "template_id": tid,
+            "version": vid,
+            "payload": rollback_payload,
+        }
+
+        async def _rollback_preview() -> Any:
+            return {
+                "action": "rollback",
+                "template_id": tid,
+                "target_version": vid,
+                "note": note,
+                "effect": "基于历史版本生成新的递增版本，保留完整版本历史与审计记录",
+            }
+
+        pending = await ensure_confirmed(
+            tool_name="manage_prompt",
+            action="rollback",
+            params=rollback_params,
+            confirm_token=confirm_token,
+            preview_factory=_rollback_preview,
+            summary=(
+                f"回滚 Prompt 模板 {tid} 到 v{vid}"
+                "（将生成新的递增版本，历史版本保留）"
+            ),
+            web_url=web_url("/prompts"),
+            hints=["预览包含目标模板与版本；确认后生成新版本，历史版本不会删除"],
+        )
+        if pending is not None:
+            return pending
+        body: dict[str, Any] = {"target_version": vid}
+        changelog = note if note is not None else rollback_payload.get("changelog")
+        if changelog:
+            body["changelog"] = str(changelog)[:512]
+        data = await client.request_json(
+            "POST", f"/prompts/{tid}/rollback", json_body=body
+        )
+        return McpToolResult(
+            summary=f"已将 Prompt 模板 {tid} 回滚到 v{vid}（生成新版本）",
+            data={"template": data},
+            web_url=web_url("/prompts"),
+        )
     if action == "list":
         safe_page, safe_size = page_params(page, page_size, max_page_size=50)
         params: dict[str, Any] = {
@@ -739,24 +790,66 @@ async def manage_telemetry_provider(
     confirm_token: str | None = None,
 ) -> McpToolResult:
     """TelemetryProvider 管理（默认掩码 auth_config 密钥字段）。"""
+    unmask_confirmed = False
     if unmask_required(mask_secrets, action):
-        # MCP-08：关闭脱敏必须两阶段确认
-        # R3-A15：完整动作参数纳入确认指纹，篡改 payload / 分页筛选不可复用票据。
-        pending = await unmask_confirmation(
-            tool_name="manage_telemetry_provider",
-            confirm_token=confirm_token,
-            target={"action": action, "provider_id": provider_id},
-            subject="外部 Telemetry 底座",
-            extra_params={
-                "provider_id": provider_id,
-                "payload": payload,
-                "keyword": keyword,
-                "page": page,
-                "page_size": page_size,
-            },
-        )
-        if pending is not None:
-            return pending
+        if action == "publish_to_domain":
+            # A4-01：发布动作本身已有两阶段确认；mask_secrets=False 时合并为一次
+            # 同时绑定 provider_id / payload / mask_secrets=false / unmask=true 的确认，
+            # 确认通过后跳过 _l2_action 的二次确认，避免双 token 互消死循环。
+            pid = int(require(provider_id, "publish_to_domain 需要 provider_id"))
+
+            async def _publish_unmask_preview() -> Any:
+                impact = await client.request_json(
+                    "GET", f"/telemetry-providers/{pid}/impact"
+                )
+                return {
+                    "mask_secrets": False,
+                    "target": {"action": action, "provider_id": pid},
+                    "impact": impact,
+                    "warning": "确认后返回的密钥 / 凭据为明文，将直接进入外部模型上下文",
+                }
+
+            pending = await ensure_confirmed(
+                tool_name="manage_telemetry_provider",
+                action="publish_to_domain",
+                params={
+                    "provider_id": pid,
+                    "payload": payload or {},
+                    "mask_secrets": False,
+                    "unmask": True,
+                },
+                confirm_token=confirm_token,
+                preview_factory=_publish_unmask_preview,
+                summary=(
+                    f"将外部 Telemetry 底座 #{pid} 发布为业务域共享，并关闭敏感信息掩码"
+                    "（密钥 / 凭据将以明文返回给外部模型）"
+                ),
+                hints=[
+                    "预览为该底座当前的跨阶段影响面",
+                    "如只需发布，请保持 mask_secrets=True（默认掩码）",
+                ],
+            )
+            if pending is not None:
+                return pending
+            unmask_confirmed = True
+        else:
+            # MCP-08：关闭脱敏必须两阶段确认
+            # R3-A15：完整动作参数纳入确认指纹，篡改 payload / 分页筛选不可复用票据。
+            pending = await unmask_confirmation(
+                tool_name="manage_telemetry_provider",
+                confirm_token=confirm_token,
+                target={"action": action, "provider_id": provider_id},
+                subject="外部 Telemetry 底座",
+                extra_params={
+                    "provider_id": provider_id,
+                    "payload": payload,
+                    "keyword": keyword,
+                    "page": page,
+                    "page_size": page_size,
+                },
+            )
+            if pending is not None:
+                return pending
     if action in {"impact", "fork", "publish_to_domain", "sync", "deprecate"}:
         pid = int(require(provider_id, f"{action} 需要 provider_id"))
         return await _l2_action(
@@ -767,6 +860,7 @@ async def manage_telemetry_provider(
             payload=payload,
             confirm_token=confirm_token,
             tool_name="manage_telemetry_provider",
+            skip_confirm=unmask_confirmed and action == "publish_to_domain",
         )
     if action == "list_types":
         data = await client.request_json("GET", "/telemetry-providers/provider-types")
@@ -1001,6 +1095,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
             "get_version",
             "usage",
             "sandbox",
+            "rollback",
             "impact",
             "fork",
             "publish_to_domain",
@@ -1018,7 +1113,10 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     ) -> McpToolResult:
         """完整覆盖 Prompt 全生命周期、引用影响面分析与在线沙盒试跑。
 
-        ``action="delete"`` 为两阶段确认：首次调用只返回引用影响面与 ``confirm_token``。
+        ``action="delete"`` / ``create_version`` / ``rollback`` 为两阶段确认：
+        首次调用只返回引用影响面或目标版本预览与 ``confirm_token``。
+        ``action="rollback"`` 需要 ``template_id`` 与 ``version``（``payload.note`` /
+        ``payload.changelog`` 可选），对应后端权限 ``prompt:rollback``，确认后生成新的递增版本。
         """
 
         async def _run() -> McpToolResult:
@@ -1073,6 +1171,8 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         默认 20），该限制跨环境共享，仅在真正调用遥测接口期间占用 Provider 槽位；
         探活与手工重拉在槽位拥塞时返回 429 友好提示。
         ``action="delete"`` 为两阶段确认：首次调用只返回底座快照与 ``confirm_token``。
+        ``action="publish_to_domain"`` 为两阶段确认；与 ``mask_secrets=False`` 同时
+        使用时合并为单次确认（同时绑定目标、载荷与明文回显风险），不会二次消费票据。
         """
 
         async def _run() -> McpToolResult:

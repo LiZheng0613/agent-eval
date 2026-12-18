@@ -292,6 +292,50 @@ def paginate_issues(
     )
 
 
+#: A4-02：``get_task_failures(compact=True)`` 投影字段，对齐 ``CaseExecutionItem``
+#: 真实 schema 字段并保留执行 ID / 失败诊断信息；``execution_id`` 为兼容旧 Agent
+#: 的别名（值等于 ``id``）。不得包含 ``fail_reason`` 等 schema 不存在字段。
+_TASK_FAILURE_COMPACT_FIELDS: tuple[str, ...] = (
+    "id",
+    "execution_id",
+    "task_id",
+    "case_id",
+    "case_code",
+    "case_name",
+    "status",
+    "pass_flag",
+    "total_score",
+    "error_kind",
+    "error_message",
+    "manual_issue_type",
+    "manual_root_cause",
+    "attempt_no",
+    "attempt_count",
+    "case_version",
+    "turns_used",
+    "latency_ms",
+    "ttft_ms",
+    "started_at",
+    "finished_at",
+    "self_check_status",
+    "marked_at",
+    "source",
+)
+
+
+def _compact_failure_item(item: dict[str, Any]) -> dict[str, Any]:
+    """把执行明细裁剪为紧凑字段；``execution_id`` 兼容映射到记录 ``id``。"""
+    compact = {
+        key: item.get(key)
+        for key in _TASK_FAILURE_COMPACT_FIELDS
+        if key != "execution_id"
+    }
+    compact["execution_id"] = (
+        item.get("id") if item.get("id") is not None else item.get("execution_id")
+    )
+    return compact
+
+
 async def task_failures(
     client: InternalBackendClient,
     *,
@@ -658,12 +702,15 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     data = dict(result.data)
                     failed = data.get("failed") or []
                     borderline = data.get("borderline") or []
-                    keep = ("execution_id", "case_id", "case_code", "status", "fail_reason")
                     data["failed"] = [
-                        {key: item.get(key) for key in keep} for item in failed[:10]
+                        _compact_failure_item(item)
+                        for item in failed[:10]
+                        if isinstance(item, dict)
                     ]
                     data["borderline"] = [
-                        {key: item.get(key) for key in keep} for item in borderline[:5]
+                        _compact_failure_item(item)
+                        for item in borderline[:5]
+                        if isinstance(item, dict)
                     ]
                     result.data = data
                 return result

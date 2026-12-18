@@ -325,15 +325,15 @@ _WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
     "manage_environment_variables_and_debug": "environment:write",
     # test action 需要 model:test，其余写动作需要 model:write
     "manage_model": ("model:write", "model:test"),
-    "manage_prompt": "prompt:write",
+    # A2-07：manage_prompt 补齐 rollback 动作（requires prompt:rollback），
+    # 可见性为 prompt:write 或 prompt:rollback 任一即可。
+    "manage_prompt": ("prompt:write", "prompt:rollback"),
     "manage_caliber": "caliber:write",
     # 写/差量动作需要 capability:write；probe / execute_evidence 需要 capability:execute
     "manage_capability_and_datasource": ("capability:write", "capability:execute"),
     "manage_grader": "grader:run",
     "manage_telemetry_provider": "environment:write",
     "manage_notifications": "notification:subscribe_self",
-    # AUDIT-055：只读通知工具同样按 notification:read 裁剪，与 tools/call 保持一致。
-    "list_notifications": "notification:read",
     # drain_worker/drain_old 需要 ops:workers:drain；list_workers 需要 ops:workers:read；
     # storage_summary 需要 ops:platform:read
     "manage_ops_workers": (
@@ -372,6 +372,86 @@ _WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
         "environment:write",
     ),
 }
+
+#: A4-06：只读 / 查询类工具 → 所需读作用域（逐个对齐后端路由的
+#: ``require_module_access`` / ``require_permission`` / 导出预检口径），
+#: 未满足时从 ``tools/list`` 隐藏，使工具列表与 ``tools/call`` 实际权限一致。
+#:
+#: 取值语义：
+#: * ``None``：任意有效令牌均可调用（如 ``get_my_context`` 仅读本人身份/项目）；
+#: * ``str``：需要该单个 scope（支持 ``module:*`` 通配）；
+#: * ``tuple[str, ...]``：**全部** scope 均需满足（如 dashboard 同时调用
+#:   ``/executions/*`` 与 ``/stats/*``；导出预检同时校验读权限与导出权限）；
+#: * ``tuple[tuple[str, ...], ...]``：任一组合满足即可（每组内部为 AND），用于
+#:   ``export_results`` 按 target 对应不同导出权限集合的混合入口。
+#:
+#: 读工具矩阵（18 个）：
+#: * 大盘：get_dashboard_overview(execution:read+stats:read)、compare_environments(execution:read)、
+#:   get_fact_stats(stats:read)、get_my_context(无)；
+#: * 通知：list_notifications(notification:read)；
+#: * 用例：search_cases / get_case_detail / get_case_revisions /
+#:   get_case_trend_and_compare 均经 /cases 路由 require_module_access 读权限 case:read；
+#: * 任务：list_tasks / get_task_progress / get_task_failures /
+#:   get_task_failure_summary 均经 /tasks 路由 task:read；
+#: * 执行：list_executions / get_execution_trace / get_execution_raw_excerpt
+#:   均经 /executions 路由 execution:read；
+#: * 导出：get_task_export_info 预检同时要求 task:read + task:export；
+#:   export_results 按 target 为 task:read+task:export 或
+#:   case:read+(execution:export|case:export)。
+#: 读写混合工具仍由 ``_WRITE_TOOL_REQUIREMENTS`` 的合法写动作并集裁剪；
+#: ``manage_notifications`` 在过滤器中按 notification:read / notification:subscribe_self 并集处理。
+_READ_TOOL_REQUIREMENTS: dict[
+    str,
+    str | tuple[str, ...] | tuple[tuple[str, ...], ...] | None,
+] = {
+    "get_dashboard_overview": ("execution:read", "stats:read"),
+    "compare_environments": "execution:read",
+    "get_fact_stats": "stats:read",
+    "get_my_context": None,
+    "list_notifications": "notification:read",
+    "search_cases": "case:read",
+    "get_case_detail": "case:read",
+    "get_case_revisions": "case:read",
+    "get_case_trend_and_compare": "case:read",
+    "list_tasks": "task:read",
+    "get_task_progress": "task:read",
+    "get_task_failures": "task:read",
+    "list_executions": "execution:read",
+    "get_execution_trace": "execution:read",
+    "get_execution_raw_excerpt": "execution:read",
+    "get_task_failure_summary": "task:read",
+    "get_task_export_info": ("task:read", "task:export"),
+    # target=task_results/task_rounds 需 task:read+task:export；
+    # target=case_executions 需 case:read + (execution:export 或 case:export)。
+    "export_results": (
+        ("task:read", "task:export"),
+        ("case:read", "execution:export"),
+        ("case:read", "case:export"),
+    ),
+}
+
+
+def _read_requirement_allows(
+    scopes: frozenset[str],
+    requirement: str | tuple[str, ...] | tuple[tuple[str, ...], ...] | None,
+) -> bool:
+    """A4-06：判断令牌 scopes 是否满足只读工具要求（AND / OR-of-AND）。"""
+    if requirement is None:
+        return True
+    if isinstance(requirement, str):
+        return _scope_allows(scopes, requirement)
+    if not requirement:
+        return True
+    if all(isinstance(item, str) for item in requirement):
+        return all(_scope_allows(scopes, str(item)) for item in requirement)
+    for group in requirement:
+        if isinstance(group, str):
+            if _scope_allows(scopes, group):
+                return True
+        elif all(_scope_allows(scopes, str(item)) for item in group):
+            return True
+    return False
+
 
 #: 工具入口的只读 / 写动作权限拆分（P2-01）。
 _NOTIFICATION_READ_ACTIONS = frozenset(
@@ -448,7 +528,7 @@ def filter_resources_for_token(resources: list[Any]) -> list[Any]:
 def filter_tools_for_token(tools: list[Any]) -> list[Any]:
     """按当前 PAT 作用域类型与 scopes 动态裁剪 ``tools/list``。
 
-    * ``USER`` / ``PROJECT``：隐藏平台专属工具，并按写工具所需 scope 过滤；
+    * ``USER`` / ``PROJECT``：隐藏平台专属工具，并按读写工具所需 scope 过滤；
     * ``GLOBAL``：保留平台专属工具资格，但同样按 ``mcp_scopes_var`` 裁剪
       （仅持 ``dashboard:read`` 的全局令牌看不到审计 / Worker 高权工具，P2-10）；
     * 开发兼容模式（无 scope 类型）保持全量。
@@ -472,6 +552,10 @@ def filter_tools_for_token(tools: list[Any]) -> list[Any]:
                 continue
             result.append(tool)
             continue
+        if name in _READ_TOOL_REQUIREMENTS:
+            requirement = _READ_TOOL_REQUIREMENTS[name]
+            if scopes is not None and not _read_requirement_allows(scopes, requirement):
+                continue
         required = _WRITE_TOOL_REQUIREMENTS.get(name)
         if required is not None and scopes is not None:
             accepted = (required,) if isinstance(required, str) else required

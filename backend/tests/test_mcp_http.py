@@ -542,7 +542,9 @@ async def test_user_token_requires_explicit_project_and_never_falls_back(
 ) -> None:
     """T03 / T08（MCP-02 / MCP-04）：USER 令牌未绑定连接项目时，不传项目参数必须返回
     ``MCP_PROJECT_REQUIRED``，绝不静默回退到 ``DEFAULT_PROJECT_CODE``。"""
-    world = await _mint_user_pat(["ask-bill-dev"])
+    # A4-06：tools/list 按读权限 scope 精确裁剪，验证项目绑定错误时需同时具备
+    # search_cases(case:read) 与 list_tasks(task:read) 工具可见性。
+    world = await _mint_user_pat(["ask-bill-dev"], scopes=["case:read", "task:read"])
     try:
         headers = _pat_headers(world)
         init = await rpc(mcp_client, "initialize", {

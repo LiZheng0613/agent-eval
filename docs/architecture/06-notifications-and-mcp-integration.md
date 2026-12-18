@@ -68,7 +68,7 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 - **协议端点**：`POST /mcp`（FastMCP `stateless_http=True, json_response=True`，通过 `httpx.ASGITransport` 进程内直调 `/api/v1`，零额外端口、完全复用三层 RBAC / PG `FORCE RLS` / 审计溯源）；
 - **生产强鉴权**：强制使用用户绑定令牌（`PROJECT` / `USER` `ae_pat_*` 或超管专属 `GLOBAL` `ae_adm_*`），每次请求按 **`实时三层权限 ∩ token.scopes`** 同时裁剪 `tools/list` 与 `resources/list`；`tools/call` 对隐藏/无权工具在入口 fail-closed 拒绝，口径与 `tools/list` 100% 一致；浏览器 `Origin` 须在 `CORS_ORIGINS` 白名单内；`MCP_ALLOW_DEV_BYPASS=false`（生产启动强制校验）；
 - **连接级项目绑定（防误操作其他项目）**：`PROJECT` 令牌锁定单一项目；`USER` 令牌受 `allowed_project_ids` 白名单约束。连接头携带 `X-Project-Id` / `X-Project-Code` 时整个连接锁定到该项目，工具参数再传其他项目返回 `403 MCP_PROJECT_LOCKED`；连接头未携带项目时，调用项目级工具必须显式传入白名单内的 `project_id` / `project_code`，否则返回 `400 MCP_PROJECT_REQUIRED`，**绝不回退默认项目**；项目级 MCP Resources 同样经 `project_scope` 校验，未绑定项目时返回 `MCP_PROJECT_REQUIRED` 并提示通过 `X-Project-Id` / `X-Project-Code` 绑定；`GLOBAL` 令牌同样必须显式指定项目（或由连接头绑定），不会静默落到默认项目。通知收件箱 / 订阅管理属于用户级自服务，不受该约束；审批单只能查看、处置令牌范围（项目锁 / 白名单 / 连接绑定项目）内的记录；所有工具返回值统一回显本次生效的 `project`（`id` / `code` / `name`）。
-- **两阶段确认门禁（`mcp/confirm.py`）**：删除、批量导入、立即执行或启动 / 重跑任务、发布到业务域、发布 Prompt 新版本、候选转正 / 转交、忽略 QA 上游版本（`manage_case_flow(action="ignore_upstream")`，需 `case:update` 写权限）、覆盖环境变量池、`manage_ops_workers(action="drain_old")`（必填 `keep_version` 并纳入确认指纹与请求体）、关闭密钥脱敏（`mask_secrets=false`）以及审批通过 / 驳回 / 退回等高危或不可逆动作，首次调用不带 `confirm_token` 仅返回预览（文案以 `[项目: 名称 (code)]` 开头）与 120s 一次性 `confirm_token`（Valkey 仅存 `用户 + 令牌 + tool + action + project + params` 的 SHA-256 指纹，不存明文密钥），确认后携相同参数与 `confirm_token` 再次调用才原子消费并执行。普通单条用例增改与执行标注不需要确认。
+- **两阶段确认门禁（`mcp/confirm.py`）**：删除、批量导入、立即执行或启动 / 重跑任务、发布到业务域、发布 Prompt 新版本 / 回滚（`manage_prompt(action="rollback")`，需 `prompt:rollback`）、候选转正 / 转交、忽略 QA 上游版本（`manage_case_flow(action="ignore_upstream")`，需 `case:update` 写权限）、覆盖环境变量池、`manage_ops_workers(action="drain_old")`（必填 `keep_version` 并纳入确认指纹与请求体）、关闭密钥脱敏（`mask_secrets=false`）以及审批通过 / 驳回 / 退回等高危或不可逆动作，首次调用不带 `confirm_token` 仅返回预览（文案以 `[项目: 名称 (code)]` 开头）与 120s 一次性 `confirm_token`（Valkey 仅存 `用户 + 令牌 + tool + action + project + params` 的 SHA-256 指纹，不存明文密钥），确认后携相同参数与 `confirm_token` 再次调用才原子消费并执行。普通单条用例增改与执行标注不需要确认。
 - **审计与大响应保护**：每次 `tools/call` 落一条 `mcp.tool.call` 审计（工具名、参数名、生效项目、令牌 ID、结果；**不记录参数值**），并与 Web / 直接调用 REST 的写操作审计区分调用通道；原始报文、导出记录、版本快照、事实取证与任务失败聚合均有字节或条数上限（`MCP_RAW_MAX_BYTES`），超限时标记 `truncated=true`。
 
 ### 2.2 全量 MCP 能力清单（42 Tools / 12 Resources / 6 Prompts）
@@ -97,7 +97,7 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 
 ### 2.3 客户端快速接入（OpenCode / Cursor / Claude Desktop）
 
-在 Web 界面右上角「MCP 令牌」或个人中心 `/me` 签发令牌。**推荐 `PROJECT` 单项目令牌**：锁定单个项目，生成的连接配置自带 `X-Project-Id`，Agent 无法切换到其他项目；仅在确实需要跨项目巡检时使用 `USER` 多项目令牌（必须声明项目白名单）。推荐 scopes：只读排障用 `notification:read, dashboard:read, task:read, execution:read, case:read`；审批闭环再加 `case_flow:promote_approve` / 对应写权与 `notification:subscribe_self`。
+在 Web 界面右上角「MCP 令牌」或个人中心 `/me` 签发令牌。**推荐 `PROJECT` 单项目令牌**：锁定单个项目，生成的连接配置自带 `X-Project-Id`，Agent 无法切换到其他项目；仅在确实需要跨项目巡检时使用 `USER` 多项目令牌（必须声明项目白名单）。推荐 scopes：只读排障用 `notification:read, dashboard:read, stats:read, task:read, execution:read, case:read`（`get_dashboard_overview` / `get_fact_stats` 与 dashboard Resource 需 `stats:read` + `execution:read`）；审批闭环再加 `case_flow:promote_approve` / 对应写权与 `notification:subscribe_self`。
 
 ```json
 // OpenCode (opencode.json) —— 单项目令牌：X-Project-Id 由「一键复制 mcpServers JSON」自动生成

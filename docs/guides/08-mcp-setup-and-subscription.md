@@ -46,7 +46,7 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 | :--- | :--- | :--- |
 | **只读收消息 + 消红点** | `notification:read` | 可见并调用 `get_my_context`、`list_notifications`、`manage_notifications`（只读 + `mark_read`/`mark_all_read`），同时可连 `WS /api/v1/ws/notifications` |
 | **消息收发 + 通过 MCP 改订阅规则** | `notification:read, notification:subscribe_self` | 额外允许修改本人通知总开关、更新订阅矩阵及测试外部通道 |
-| **日常质检排障 + 通知闭环** | `notification:read, dashboard:read, task:read, execution:read, case:read` | 收到失败通知后可拉取 `get_task_failures`、`get_execution_trace`、`get_case_detail` 做只读分析 |
+| **日常质检排障 + 通知闭环** | `notification:read, dashboard:read, stats:read, task:read, execution:read, case:read` | 收到失败通知后可拉取 `get_task_failures`、`get_execution_trace`、`get_case_detail` 做只读分析；`get_dashboard_overview` / `get_fact_stats` 及 `agent-eval://overview/dashboard` 还需 `stats:read`（同时需要 `execution:read`） |
 | **含统一审批闭环（`manage_approvals`）** | 在上一行基础上追加 `case_flow:pull, case_flow:promote_submit, case_flow:promote_approve` | 配合两阶段 `confirm_token` 完成人工确认后审批 |
 
 > 个人令牌（`PROJECT` / `USER`）会自动剥离平台用户/角色/运维/全局项目治理接口访问权限（触发时返回 `403 MCP_PLATFORM_FORBIDDEN`）。
@@ -284,7 +284,7 @@ get_my_context()
 | :--- | : --- |
 | 删除 | `manage_case(action="delete")`、各资产的 `delete` / `delete_source` / `delete_capability` / `delete_role`、`manage_notifications(action="delete_channel")`、`manage_ops_workers` 的排空 |
 | 批量与真实执行 | `import_or_export_cases(action="import")` 的正式导入（`dry_run=false`）、`create_task` 立即执行（`schedule_type="IMMEDIATE"` 且 `auto_start=true`）、`control_task` 的 `start` / `run_now` / `resume` / `retry_failed` / `continue_rounds` / `retry_cases` / `retry_case` / `abort` / `stop_plan`、真实数据清理 |
-| 跨项目传播 | `publish_to_domain`（环境 / Prompt / 口径 / 取数能力 / 外部底座）、Prompt `create_version`、L2 资产 `deprecate`、候选 `promote` / `reject` / `transfer_to_dev`、环境变量池 `replace_variables`、`manage_case_flow(action="ignore_upstream")`（需 `case:update`，预览目标用例与上游 Diff） |
+| 跨项目传播 | `publish_to_domain`（环境 / Prompt / 口径 / 取数能力 / 外部底座）、Prompt `create_version` / `rollback`（回滚需 `prompt:rollback`）、L2 资产 `deprecate`、候选 `promote` / `reject` / `transfer_to_dev`、环境变量池 `replace_variables`、`manage_case_flow(action="ignore_upstream")`（需 `case:update`，预览目标用例与上游 Diff） |
 | 审批与权限 | `manage_approvals` 的 `approve` / `reject` / `request_changes`、用例 `rollback`、重置账号密码 |
 | 密钥明文 | 任何工具传入 `mask_secrets=false`（关闭密钥 / 原始报文脱敏） |
 
@@ -307,7 +307,7 @@ get_my_context()
 | `401 MCP_PAT_REQUIRED` | 生产环境（或未开启 `MCP_ALLOW_DEV_BYPASS`）下请求未携带用户绑定令牌 | 在连接配置的 `headers` 中补充 `Authorization: Bearer ae_pat_...` |
 | `403 MCP_PLATFORM_FORBIDDEN` | 使用 `PROJECT` / `USER` 令牌访问平台治理面 | 个人 PAT 仅允许项目内与本人自服务调用；管理面需超管签发 `GLOBAL`（`ae_adm_`）令牌 |
 | `403 MCP_SCOPE_FORBIDDEN` | 令牌缺少当前工具或 action 所需 `scope` | 按 §1.2 检查是否缺少 `notification:read` / `notification:subscribe_self` 等 scope |
-| `403 MCP_TOOL_FORBIDDEN` | 调用了 `tools/list` 中不可见（令牌无对应写权限）的工具 | 按 §1.2 为令牌补充对应 scope，或改用 `tools/list` 返回的工具 |
+| `403 MCP_TOOL_FORBIDDEN` | 调用了 `tools/list` 中不可见（令牌无对应权限 scope）的工具 | 按 §1.2 为令牌补充对应 scope，或改用 `tools/list` 返回的工具 |
 | `CONFIRM_REQUIRED`（`status_code=428`） | 高危动作缺少有效 `confirm_token`（未确认、已过期、参数或目标项目发生变化，或由另一枚令牌签发） | 先不带 `confirm_token` 调用获取新的预览与 `confirm_token`，核对文案中的目标项目后在 120 秒内携带相同参数重新调用 |
 | `MCP_PROJECT_LOCKED` | 连接已绑定项目（`PROJECT` 令牌，或带 `X-Project-Id` 的 `USER` 令牌）却尝试通过请求头或参数切换到其他项目；或目标项目不在 `USER` 令牌白名单内 | 移除冲突的项目参数，使其与连接绑定项目 / 令牌白名单保持一致；确需操作其他项目请另行签发对应项目的令牌 |
 | `400 MCP_PROJECT_REQUIRED` | `USER` / `GLOBAL` 令牌的连接未绑定项目，调用项目级工具（或项目级 MCP Resource）时没有传入 `project_id` / `project_code` 且连接头未绑定（不会回退默认项目） | 在工具参数中传入目标项目（`USER` 须在白名单内），或在连接头配置 `X-Project-Id` / `X-Project-Code`（项目级 Resources 必须使用连接头）；可先调用 `get_my_context` 获取项目清单 |

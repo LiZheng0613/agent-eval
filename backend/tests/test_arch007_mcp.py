@@ -338,7 +338,8 @@ async def test_global_token_tools_list_filtered_by_scopes() -> None:
         names = {item.name for item in filter_tools_for_token(tools)}
         assert "manage_access_and_audit" not in names
         assert "manage_ops_workers" not in names
-        assert "search_cases" in names
+        # A4-06：tools/list 按读权限 scope 精确裁剪，search_cases 需要 case:read。
+        assert "search_cases" not in names
     finally:
         mcp_scopes_var.reset(scopes_token)
         mcp_token_scope_type_var.reset(scope_token)

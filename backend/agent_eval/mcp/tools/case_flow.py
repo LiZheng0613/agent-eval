@@ -10,7 +10,7 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from agent_eval.mcp.client import InternalBackendClient
+from agent_eval.mcp.client import BackendError, InternalBackendClient
 from agent_eval.mcp.confirm import ensure_confirmed
 from agent_eval.mcp.formatter import web_url
 from agent_eval.mcp.schemas import McpToolResult
@@ -64,13 +64,42 @@ async def manage_case_flow_impl(
         params = {"case_id": cid}
 
         async def _ignore_preview() -> dict[str, Any]:
-            case = await client.request_json("GET", f"/cases/{cid}")
             try:
-                diff = await client.request_json(
+                diff: Any = await client.request_json(
                     "GET", f"/case-flow/cases/{cid}/upstream-diff"
                 )
             except Exception:
                 diff = None
+            try:
+                case: Any = await client.request_json("GET", f"/cases/{cid}")
+            except BackendError as exc:
+                # A4-07：ignore_upstream 后端仅要求 case:update；仅持写权限的 PAT
+                # 预览 GET /cases/{cid} 会 403，降级为 case_id + 上游 Diff 摘要，
+                # 保证两阶段确认仍可完成，不隐式追加 case:read 依赖。
+                if exc.status_code != 403:
+                    raise
+                diff_info = diff if isinstance(diff, dict) else {}
+                case = {
+                    "id": cid,
+                    "code": (
+                        diff_info.get("case_code")
+                        or diff_info.get("dev_case_code")
+                        or diff_info.get("code")
+                    ),
+                    "name": (
+                        diff_info.get("case_name")
+                        or diff_info.get("dev_case_name")
+                        or diff_info.get("name")
+                    ),
+                    "degraded": True,
+                    "summary": f"用例 #{cid}（缺少 case:read，预览降级为 case_id 与上游 Diff 摘要）",
+                }
+            if not isinstance(case, dict):
+                case = {
+                    "id": cid,
+                    "degraded": True,
+                    "summary": f"用例 #{cid}（用例摘要响应格式异常，已降级为 case_id 预览）",
+                }
             return {
                 "action": "ignore_upstream",
                 "case_id": cid,
@@ -121,6 +150,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
 
         ``ignore_upstream`` 为两阶段确认：首次调用只返回目标用例与上游 Diff 预览及
         ``confirm_token``，需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才执行。
+        预览时若令牌缺少 ``case:read``（仅持 ``case:update``）会降级为用例 ID 与 Diff 摘要。
         """
 
         async def _run() -> McpToolResult:
