@@ -515,8 +515,10 @@ async function loadItems(): Promise<void> {
       const clamped = Math.max(1, Math.ceil(result.total / pageSize.value))
       if (clamped !== page.value) {
         page.value = clamped
-        void loadItems()
-        return
+        resetSelection()
+        await syncTriageRoute()
+        // P2-04：等待内层重载完成，保持 loading 直到实际页码数据返回，避免空态闪烁。
+        return await loadItems()
       }
     }
     items.value = result.items

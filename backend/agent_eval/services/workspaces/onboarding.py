@@ -956,20 +956,34 @@ async def complete_pending_access_approvals(
     conditions = [
         ApprovalRequest.status == ApprovalStatus.PENDING.value,
         ApprovalRequest.requested_by_id == int(user_id),
-        ApprovalRequest.kind.in_(
-            [
-                ApprovalKind.JOIN_PROJECT.value,
-                ApprovalKind.UPGRADE_PROJECT_ROLE.value,
-                ApprovalKind.JOIN_DOMAIN.value,
-                ApprovalKind.UPGRADE_DOMAIN_ROLE.value,
-            ]
-        ),
     ]
     if project_id is not None:
-        conditions.append(ApprovalRequest.target_project_id == int(project_id))
-    if domain_id is not None:
-        conditions.append(ApprovalRequest.target_domain_id == int(domain_id))
-    if project_id is None and domain_id is None:
+        # P1-04：PROJECT 作用域的域成员变更不得误收口同域 PROJECT 入组/升级单。
+        conditions.extend(
+            [
+                ApprovalRequest.kind.in_(
+                    [
+                        ApprovalKind.JOIN_PROJECT.value,
+                        ApprovalKind.UPGRADE_PROJECT_ROLE.value,
+                    ]
+                ),
+                ApprovalRequest.target_project_id == int(project_id),
+            ]
+        )
+    elif domain_id is not None:
+        # P1-04：DOMAIN 作用域仅匹配域级入组/升级单，不触碰同域下项目级审批。
+        conditions.extend(
+            [
+                ApprovalRequest.kind.in_(
+                    [
+                        ApprovalKind.JOIN_DOMAIN.value,
+                        ApprovalKind.UPGRADE_DOMAIN_ROLE.value,
+                    ]
+                ),
+                ApprovalRequest.target_domain_id == int(domain_id),
+            ]
+        )
+    else:
         return []
     # R2-A02：审批表受 FORCE RLS（p_approval_participant）保护，管理员无项目/域上下文时
     # 普通会话读不到目标用户（requested_by_id=他人）的审批单，会静默返回 0 行。

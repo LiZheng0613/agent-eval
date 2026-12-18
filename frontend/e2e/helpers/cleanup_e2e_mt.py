@@ -49,6 +49,126 @@ def _like_prefix(prefix: str) -> str:
     return f"{escaped}%"
 
 
+def _prefixed_entity_condition(
+    *,
+    run_id: str | None,
+    code_col: str | None,
+    name_col: str | None,
+) -> tuple[str, dict[str, Any]]:
+    """P2-08：平台账号在 demo 项目创建的 E2E 用例/任务的统一前缀条件（大小写不敏感）。"""
+    code_like = _like_prefix(f"e2e-mt-{run_id}-" if run_id else "e2e-mt-")
+    prefix_like = _like_prefix(f"e2e_mt_{run_id}_" if run_id else "e2e_mt_")
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    if code_col:
+        params["entity_code_like"] = code_like
+        clauses.append(f"LOWER({code_col}) LIKE :entity_code_like ESCAPE '\\'")
+        params["entity_prefix_like"] = prefix_like
+        clauses.append(f"LOWER({code_col}) LIKE :entity_prefix_like ESCAPE '\\'")
+        if run_id:
+            params["entity_code_exact"] = f"e2e-mt-{run_id}"
+            clauses.append(f"LOWER({code_col}) = :entity_code_exact")
+    if name_col:
+        params["entity_prefix_like"] = prefix_like
+        clauses.append(f"LOWER({name_col}) LIKE :entity_prefix_like ESCAPE '\\'")
+        if run_id:
+            params["entity_prefix_exact"] = f"e2e_mt_{run_id}"
+            clauses.append(f"LOWER({name_col}) = :entity_prefix_exact")
+    if code_col and run_id:
+        params["entity_prefix_exact"] = f"e2e_mt_{run_id}"
+        clauses.append(f"LOWER({code_col}) = :entity_prefix_exact")
+    return " OR ".join(clauses), params
+
+
+def _project_trace_roots(
+    trace_root: Path,
+    project_id: int,
+    domain_code: str | None,
+    stage: str | None,
+) -> list[Path]:
+    """P2-07：复用 TraceFileStore 的项目轨迹根解析，覆盖团队分片与旧版根目录。"""
+    from agent_eval.services.storage.trace_store import TraceFileStore
+
+    try:
+        roots = TraceFileStore()._project_roots(
+            int(project_id), domain_code=domain_code, stage=stage
+        )
+    except Exception:
+        roots = [trace_root / f"p_{int(project_id)}"]
+        if domain_code and stage:
+            roots.append(
+                trace_root
+                / str(domain_code).strip().lower()
+                / str(stage).strip().lower()
+                / f"p_{int(project_id)}"
+            )
+    safe: list[Path] = []
+    root_resolved = trace_root.resolve()
+    seen: set[Path] = set()
+    for path in roots:
+        try:
+            resolved = path.resolve()
+            resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            safe.append(resolved)
+    return safe
+
+
+def _cleanup_e2e_trace_dirs(trace_root: Path, run_id: str | None) -> int:
+    """清理磁盘上残留的 e2e-mt-* 团队分片轨迹目录（覆盖已删项目的孤儿目录）。"""
+    root = trace_root.expanduser().resolve()
+    if not root.exists():
+        return 0
+    prefix = f"e2e-mt-{run_id}-" if run_id else "e2e-mt-"
+    exact = f"e2e-mt-{run_id}" if run_id else None
+    removed = 0
+    try:
+        for domain_dir in list(root.iterdir()):
+            if not domain_dir.is_dir():
+                continue
+            name = domain_dir.name.lower()
+            if not (name.startswith(prefix) or (exact is not None and name == exact)):
+                continue
+            resolved = domain_dir.resolve()
+            try:
+                resolved.relative_to(root)
+            except ValueError:
+                continue
+            shutil.rmtree(resolved, ignore_errors=True)
+            removed += 1
+    except OSError:
+        return removed
+    return removed
+
+
+def _count_e2e_trace_project_dirs() -> int:
+    """检查残留的 e2e-mt-* 团队分片轨迹项目目录（{root}/{domain}/{stage}/p_{id}）。"""
+    root = Path(settings.trace_storage_dir).expanduser().resolve()
+    if not root.exists():
+        return 0
+    count = 0
+    try:
+        for domain_dir in root.iterdir():
+            if not domain_dir.is_dir():
+                continue
+            if not domain_dir.name.lower().startswith("e2e-mt-"):
+                continue
+            for stage_dir in domain_dir.iterdir():
+                if not stage_dir.is_dir():
+                    continue
+                count += sum(
+                    1
+                    for item in stage_dir.iterdir()
+                    if item.is_dir() and item.name.startswith("p_")
+                )
+    except OSError:
+        return count
+    return count
+
+
 def _build_in_clause(
     column: str,
     values: list[Any],
@@ -153,6 +273,10 @@ async def _cleanup(run_id: str | None) -> dict[str, object]:
         f"E2E_MT_{run_id.upper()}_" if run_id else "E2E_MT_"
     )
     upper_prompt_like = upper_role_like
+    approval_title_like = f"%{prefix_like}"
+    entity_cond, entity_params = _prefixed_entity_condition(
+        run_id=run_id, code_col="code", name_col="name"
+    )
 
     async with open_bypass_session() as db:
         scope = await _collect_scope(db, run_id)
@@ -186,6 +310,131 @@ async def _cleanup(run_id: str | None) -> dict[str, object]:
                     {"p": prefix_like},
                 ),
                 (
+                    "case_triage_event_by_task",
+                    "DELETE FROM case_triage_event WHERE triage_id IN ("
+                    "SELECT id FROM case_triage WHERE task_id IN ("
+                    f"SELECT id FROM batch_task WHERE {entity_cond}"
+                    "))",
+                    dict(entity_params),
+                ),
+                (
+                    "case_triage_by_task",
+                    "DELETE FROM case_triage WHERE task_id IN ("
+                    f"SELECT id FROM batch_task WHERE {entity_cond}"
+                    ")",
+                    dict(entity_params),
+                ),
+                (
+                    "turn_trace_by_task",
+                    "DELETE FROM turn_trace WHERE execution_id IN ("
+                    "SELECT id FROM execution_record WHERE task_id IN ("
+                    f"SELECT id FROM batch_task WHERE {entity_cond}"
+                    "))",
+                    dict(entity_params),
+                ),
+                (
+                    "judge_result_by_task",
+                    "DELETE FROM judge_result WHERE execution_id IN ("
+                    "SELECT id FROM execution_record WHERE task_id IN ("
+                    f"SELECT id FROM batch_task WHERE {entity_cond}"
+                    "))",
+                    dict(entity_params),
+                ),
+                (
+                    "fact_result_by_task",
+                    "DELETE FROM fact_result WHERE execution_id IN ("
+                    "SELECT id FROM execution_record WHERE task_id IN ("
+                    f"SELECT id FROM batch_task WHERE {entity_cond}"
+                    "))",
+                    dict(entity_params),
+                ),
+                (
+                    "gold_query_by_case",
+                    "DELETE FROM gold_query WHERE case_id IN ("
+                    f"SELECT id FROM test_case WHERE {entity_cond}"
+                    ")",
+                    dict(entity_params),
+                ),
+                (
+                    "execution_record_by_task",
+                    "DELETE FROM execution_record WHERE task_id IN ("
+                    f"SELECT id FROM batch_task WHERE {entity_cond}"
+                    ")",
+                    dict(entity_params),
+                ),
+                (
+                    "case_triage_event_by_case",
+                    "DELETE FROM case_triage_event WHERE triage_id IN ("
+                    "SELECT id FROM case_triage WHERE execution_id IN ("
+                    "SELECT id FROM execution_record WHERE case_id IN ("
+                    f"SELECT id FROM test_case WHERE {entity_cond}"
+                    ")))",
+                    dict(entity_params),
+                ),
+                (
+                    "case_triage_by_case",
+                    "DELETE FROM case_triage WHERE execution_id IN ("
+                    "SELECT id FROM execution_record WHERE case_id IN ("
+                    f"SELECT id FROM test_case WHERE {entity_cond}"
+                    "))",
+                    dict(entity_params),
+                ),
+                (
+                    "turn_trace_by_case",
+                    "DELETE FROM turn_trace WHERE execution_id IN ("
+                    "SELECT id FROM execution_record WHERE case_id IN ("
+                    f"SELECT id FROM test_case WHERE {entity_cond}"
+                    "))",
+                    dict(entity_params),
+                ),
+                (
+                    "judge_result_by_case",
+                    "DELETE FROM judge_result WHERE execution_id IN ("
+                    "SELECT id FROM execution_record WHERE case_id IN ("
+                    f"SELECT id FROM test_case WHERE {entity_cond}"
+                    "))",
+                    dict(entity_params),
+                ),
+                (
+                    "fact_result_by_case",
+                    "DELETE FROM fact_result WHERE execution_id IN ("
+                    "SELECT id FROM execution_record WHERE case_id IN ("
+                    f"SELECT id FROM test_case WHERE {entity_cond}"
+                    "))",
+                    dict(entity_params),
+                ),
+                (
+                    "case_candidate_by_case",
+                    "DELETE FROM case_candidate WHERE promoted_case_id IN ("
+                    f"SELECT id FROM test_case WHERE {entity_cond}"
+                    ")",
+                    dict(entity_params),
+                ),
+                (
+                    "test_case_revision_by_case",
+                    "DELETE FROM test_case_revision WHERE case_id IN ("
+                    f"SELECT id FROM test_case WHERE {entity_cond}"
+                    ")",
+                    dict(entity_params),
+                ),
+                (
+                    "execution_record_by_case",
+                    "DELETE FROM execution_record WHERE case_id IN ("
+                    f"SELECT id FROM test_case WHERE {entity_cond}"
+                    ")",
+                    dict(entity_params),
+                ),
+                (
+                    "batch_task",
+                    f"DELETE FROM batch_task WHERE {entity_cond}",
+                    dict(entity_params),
+                ),
+                (
+                    "test_case",
+                    f"DELETE FROM test_case WHERE {entity_cond}",
+                    dict(entity_params),
+                ),
+                (
                     "prompt_template_version",
                     "DELETE FROM prompt_template_version WHERE template_id IN ("
                     "SELECT id FROM prompt_template WHERE code LIKE :c ESCAPE '\\' AND name LIKE :p ESCAPE '\\'"
@@ -199,8 +448,38 @@ async def _cleanup(run_id: str | None) -> dict[str, object]:
                 ),
                 (
                     "approval_request",
-                    "DELETE FROM approval_request WHERE title LIKE :t ESCAPE '\\' OR requested_by_name LIKE :p ESCAPE '\\'",
-                    {"t": f"%{prefix_like}", "p": prefix_like},
+                    "DELETE FROM approval_request WHERE "
+                    "LOWER(title) LIKE :t ESCAPE '\\' "
+                    "OR LOWER(requested_by_name) LIKE :p ESCAPE '\\'",
+                    {"t": approval_title_like, "p": prefix_like},
+                ),
+                (
+                    "project_member",
+                    "DELETE FROM project_member WHERE role_id IN ("
+                    "SELECT id FROM sys_role WHERE code LIKE :r ESCAPE '\\'"
+                    ")",
+                    {"r": upper_role_like},
+                ),
+                (
+                    "domain_member",
+                    "DELETE FROM domain_member WHERE role_id IN ("
+                    "SELECT id FROM sys_role WHERE code LIKE :r ESCAPE '\\'"
+                    ")",
+                    {"r": upper_role_like},
+                ),
+                (
+                    "sys_user_role",
+                    "DELETE FROM sys_user_role WHERE role_id IN ("
+                    "SELECT id FROM sys_role WHERE code LIKE :r ESCAPE '\\'"
+                    ")",
+                    {"r": upper_role_like},
+                ),
+                (
+                    "project_invite_role",
+                    "DELETE FROM project_invite WHERE role_id IN ("
+                    "SELECT id FROM sys_role WHERE code LIKE :r ESCAPE '\\'"
+                    ")",
+                    {"r": upper_role_like},
                 ),
                 (
                     "sys_role_permission",
@@ -219,14 +498,45 @@ async def _cleanup(run_id: str | None) -> dict[str, object]:
                 if result.rowcount:
                     deleted[table] = deleted.get(table, 0) + int(result.rowcount)
             await db.commit()
+            trace_root = Path(settings.trace_storage_dir).expanduser().resolve()
+            removed_trace_dirs = _cleanup_e2e_trace_dirs(trace_root, run_id)
+            if removed_trace_dirs:
+                deleted["trace_domain_dir"] = removed_trace_dirs
             return {"run_id": run_id, "scope": scope, "deleted": deleted}
 
         # Remove trace files for temporary projects safely before DB rows.
         trace_root = Path(settings.trace_storage_dir).expanduser().resolve()
+        trace_projects: list[tuple[int, str | None, str | None]] = []
+        if projects:
+            trace_rows = (
+                await _exec(
+                    db,
+                    "SELECT p.id, p.stage, d.code FROM project p "
+                    "LEFT JOIN agent_domain d ON d.id = p.domain_id "
+                    "WHERE p.id IN :pids",
+                    {"pids": projects},
+                    ["pids"],
+                )
+            ).all()
+            trace_projects = [
+                (
+                    int(row[0]),
+                    str(row[1]) if row[1] is not None else None,
+                    str(row[2]) if row[2] is not None else None,
+                )
+                for row in trace_rows
+            ]
+        covered_trace_projects = {pid for pid, _stage, _domain in trace_projects}
         for pid in projects:
-            target = trace_root / f"p_{pid}"
-            if target.exists() and target.is_dir():
-                shutil.rmtree(target, ignore_errors=True)
+            if pid not in covered_trace_projects:
+                trace_projects.append((pid, None, None))
+        for pid, stage, domain_code in trace_projects:
+            for target in _project_trace_roots(trace_root, pid, domain_code, stage):
+                if target.exists() and target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+        removed_trace_dirs = _cleanup_e2e_trace_dirs(trace_root, run_id)
+        if removed_trace_dirs:
+            deleted["trace_domain_dir"] = removed_trace_dirs
 
         # Ownership-only user columns (never include mutation/review columns such as
         # updated_by / reviewer_id / marked_by so seeded rows touched by temp users
@@ -419,6 +729,19 @@ async def _cleanup(run_id: str | None) -> dict[str, object]:
             if table == "sys_role_permission":
                 params["rp_c"] = upper_role_like
                 where.append("role_id IN (SELECT id FROM sys_role WHERE code LIKE :rp_c ESCAPE '\\')")
+            if table == "test_case":
+                params.update(entity_params)
+                where.append(entity_cond)
+            if table == "batch_task":
+                params.update(entity_params)
+                where.append(entity_cond)
+            if table == "approval_request":
+                params["ar_t"] = approval_title_like
+                params["ar_p"] = prefix_like
+                where.append(
+                    "LOWER(title) LIKE :ar_t ESCAPE '\\' "
+                    "OR LOWER(requested_by_name) LIKE :ar_p ESCAPE '\\'"
+                )
 
             if not where:
                 continue
@@ -463,20 +786,26 @@ async def _check() -> dict[str, int]:
             ),
             "test_case": (
                 "SELECT count(*) FROM test_case "
-                "WHERE code LIKE 'E2E-MT-%' ESCAPE '\\' "
-                "OR code LIKE 'E2E\\_MT\\_%' ESCAPE '\\' "
-                "OR name LIKE 'e2e\\_mt\\_%' ESCAPE '\\'"
+                "WHERE LOWER(code) LIKE 'e2e-mt-%' ESCAPE '\\' "
+                "OR LOWER(code) LIKE 'e2e\\_mt\\_%' ESCAPE '\\' "
+                "OR LOWER(name) LIKE 'e2e\\_mt\\_%' ESCAPE '\\'"
             ),
-            "batch_task": "SELECT count(*) FROM batch_task WHERE name LIKE 'e2e\\_mt\\_%' ESCAPE '\\'",
+            "batch_task": (
+                "SELECT count(*) FROM batch_task "
+                "WHERE LOWER(code) LIKE 'e2e-mt-%' ESCAPE '\\' "
+                "OR LOWER(code) LIKE 'e2e\\_mt\\_%' ESCAPE '\\' "
+                "OR LOWER(name) LIKE 'e2e\\_mt\\_%' ESCAPE '\\'"
+            ),
             "notification_channel": "SELECT count(*) FROM notification_channel WHERE name LIKE 'e2e\\_mt\\_%' ESCAPE '\\'",
             "approval_request": (
                 "SELECT count(*) FROM approval_request "
-                "WHERE title LIKE '%e2e\\_mt\\_%' ESCAPE '\\' "
-                "OR requested_by_name LIKE 'e2e\\_mt\\_%' ESCAPE '\\'"
+                "WHERE LOWER(title) LIKE '%e2e\\_mt\\_%' ESCAPE '\\' "
+                "OR LOWER(requested_by_name) LIKE 'e2e\\_mt\\_%' ESCAPE '\\'"
             ),
         }
         for name, sql in queries.items():
             counts[name] = int((await db.execute(text(sql))).scalar_one())
+        counts["trace_project_dir"] = _count_e2e_trace_project_dirs()
         return counts
 
 

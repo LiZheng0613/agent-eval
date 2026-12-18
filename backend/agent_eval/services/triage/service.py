@@ -155,16 +155,17 @@ def _latest_exec_subquery(
 
 
 def _latest_scope_triage_subquery(task_id: int):
-    """R5-A15：每个 ``(case_id, environment_id)`` 作用域下最新失败执行。
+    """P1-03：每个 ``(case_id, environment_id)`` 作用域下最新终态执行（含 PASS/ABORTED）。
 
-    写路径（PATCH / bulk / BALANCE）不再强绑无环境的全局最新执行；环境筛选
-    下钻展示的旧失败执行只要仍是其作用域内最新失败即可被处理。
+    写路径（PATCH / bulk / BALANCE）必须与无时间窗读路径 ``_latest_exec_subquery``
+    保持同一“最新终态”口径：后续 PASS 已修复的用例，其更早的失败执行不再可写、
+    也不计入 BALANCE 负载。仅显式时间窗下钻仍走 ``_latest_exec_subquery(failure_only=True)``。
     """
     return (
         select(func.max(ExecutionRecord.id))
         .where(
             ExecutionRecord.task_id == task_id,
-            ExecutionRecord.status.in_(TRIAGE_STATUSES),
+            ExecutionRecord.status.in_(FINISHED_STATUSES),
         )
         .group_by(ExecutionRecord.case_id, ExecutionRecord.environment_id)
         .scalar_subquery()
@@ -1535,7 +1536,7 @@ async def _load_triage(
                 db,
                 task,
                 environment_id=scope_env,
-                failure_only=True,
+                failure_only=False,
                 execution_ids={int(execution_id)},
             )
             row = (await db.execute(stmt)).first()
@@ -1716,7 +1717,7 @@ async def bulk_triage(
             db,
             task,
             environment_id=scope_env,
-            failure_only=True,
+            failure_only=False,
             execution_ids=requested_ids,
         )
     rows = (
@@ -1728,7 +1729,7 @@ async def bulk_triage(
                 CaseTriage.execution_id.in_(payload.execution_ids),
                 CaseTriage.stage.in_(OPEN_STAGES),
                 ExecutionRecord.status.in_(TRIAGE_STATUSES),
-                # R5-A15：bulk 写路径与列表环境作用域可见项一致。
+                # P1-03：bulk 写路径与无时间窗读路径一致，按最新终态判定（PASS 覆盖后不可再写）。
                 CaseTriage.execution_id.in_(_latest_scope_triage_subquery(task_id)),
             )
             .order_by(CaseTriage.id)
@@ -1754,6 +1755,7 @@ async def bulk_triage(
             load = {username: 0 for username in members}
             # 统一使用 LEFT JOIN + 虚拟自动分派口径（同 triage_assignees），
             # 避免尚未物化 case_triage 的自动分派失败项在 BALANCE 中被低估为 0 负载。
+            # P1-03：作用域最新终态为 PASS/ABORTED 的陈旧失败不计入 OPEN 负载。
             expr = _build_triage_expressions(members, now())
             current = (
                 await db.execute(

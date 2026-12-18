@@ -169,6 +169,7 @@ export function disconnect(): void {
   manualClose = true
   connectionGeneration += 1
   connecting = false
+  backoffMs = 1000
   clearReconnect()
   if (socket) {
     socket.close()
@@ -213,6 +214,7 @@ export function disconnectNotificationStream(): void {
 export function resetLastDelivery(): void {
   lastDeliveryId = null
   replayTruncatedNotifiedGeneration = -1
+  backoffMs = 1000
 }
 
 export function isManualClose(): boolean {

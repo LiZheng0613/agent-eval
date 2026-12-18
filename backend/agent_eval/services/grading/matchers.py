@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -257,11 +258,19 @@ def _match_set(
 
 
 _DATE_YMD_RE = re.compile(
-    r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)\s*日?"
+    r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)\s*[日号]?"
 )
 _DATE_YM_RE = re.compile(r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})(?!\d)\s*月?")
 _DATE_YMD_LIKE_TAIL_RE = re.compile(r"^\s*[-/.]\s*(\d+)")
-_DATE_ZH_DAY_TAIL_RE = re.compile(r"^\s*\d+\s*日")
+_DATE_ZH_DAY_TAIL_RE = re.compile(r"^\s*\d+\s*[日号]")
+
+
+def _valid_date_parts(y: str, m: str, d: str) -> bool:
+    try:
+        date(int(y), int(m), int(d))
+    except ValueError:
+        return False
+    return True
 
 
 def _canonical_dates(text: str) -> set[str]:
@@ -270,6 +279,9 @@ def _canonical_dates(text: str) -> set[str]:
     found: set[str] = set()
     full_dates: set[str] = set()
     for y, m, d in _DATE_YMD_RE.findall(normalized):
+        # P2-05：过滤非法月/日（如 2025年3月51日 / 2025年2月30日），不得补加年月前缀。
+        if not _valid_date_parts(y, m, d):
+            continue
         canonical = f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
         full_dates.add(canonical)
         found.add(canonical)
@@ -278,10 +290,13 @@ def _canonical_dates(text: str) -> set[str]:
         found.add(canonical[:7])
     for match in _DATE_YM_RE.finditer(normalized):
         y, m = match.group(1), match.group(2)
+        if not (1 <= int(y) <= 9999 and 1 <= int(m) <= 12):
+            continue
         tail = normalized[match.end():]
         if match.group(0).rstrip().endswith("月") and _DATE_ZH_DAY_TAIL_RE.match(tail) is not None:
-            # 合法中文完整日期（如 2025年3月5日）已在 full_dates 中保留年月前缀；
-            # 畸形超长日（如 2025年3月051日）不得切片出假账期，而 “2025年3月100元” 无“日”仍放行。
+            # 合法中文完整日期（如 2025年3月5日 / 2025年3月5号）已在 full_dates 中保留年月前缀；
+            # 畸形超长日（如 2025年3月051日 / 051号）不得切片出假账期，
+            # 而 “2025年3月100元” 无“日/号”仍放行。
             continue
         tail_match = _DATE_YMD_LIKE_TAIL_RE.match(tail)
         if tail_match is not None:
@@ -299,6 +314,7 @@ def _full_dates(text: str) -> set[str]:
     return {
         f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
         for y, m, d in _DATE_YMD_RE.findall(normalize_date_text(text))
+        if _valid_date_parts(y, m, d)
     }
 
 

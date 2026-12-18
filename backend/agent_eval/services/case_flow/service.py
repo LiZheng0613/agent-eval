@@ -2217,6 +2217,7 @@ async def submit_promotion(
                 await db.execute(
                     select(ApprovalRequest.resource_id).where(
                         ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+                        ApprovalRequest.resource_type == "test_case",
                         ApprovalRequest.source_project_id == source.id,
                         ApprovalRequest.target_project_id == target.id,
                         ApprovalRequest.status == "PENDING",
@@ -2498,7 +2499,7 @@ async def transfer_candidate_to_dev(
                 detail={
                     "direction": "QA_TO_DEV",
                     "source_candidate_id": candidate.id,
-                    "source_case_id": promotion.source_case_id,
+                    "source_case_id": source_case.id if source_case is not None else None,
                     "attached_trace_uid": promotion.attached_trace_uid,
                     "gate_report": report,
                 },
@@ -2651,11 +2652,23 @@ async def _approve_qa_to_dev(
     await _require_domain_pair(
         db, promotion.source_project_id, promotion.target_project_id
     )
-    source_case = (
-        await db.get(TestCase, promotion.source_case_id)
-        if promotion.source_case_id is not None
-        else None
-    )
+    # P0-01：源用例只能来自真实 test_case 审批行，或候选已转正关联的 promoted_case_id；
+    # 候选未转正时 resource_id 是 CaseCandidate.id，绝不能用于 db.get(TestCase, ...)。
+    source_case_id: int | None = None
+    if str(promotion.resource_type) == "test_case" and promotion.resource_id is not None:
+        source_case_id = int(promotion.resource_id)
+    elif candidate is not None and candidate.promoted_case_id is not None:
+        source_case_id = int(candidate.promoted_case_id)
+    source_case: TestCase | None = None
+    if source_case_id is not None:
+        source_case = await db.get(TestCase, source_case_id)
+        if source_case is None or source_case.deleted_at is not None:
+            raise ConflictError("源用例已删除或不存在，无法完成转交审批")
+        if (
+            promotion.source_project_id is not None
+            and int(source_case.project_id) != int(promotion.source_project_id)
+        ):
+            raise ConflictError("源用例不属于源项目，无法完成转交审批")
     snapshot = await _remap_references(
         db, promotion.source_snapshot, promotion.target_project_id
     )
@@ -2666,7 +2679,7 @@ async def _approve_qa_to_dev(
     )
     origin_type = (
         "MINED_FROM_TRACE"
-        if promotion.source_candidate_id is not None
+        if candidate_id is not None
         else "PULLED_FROM_QA"
     )
     upstream_case_id = source_case.id if source_case is not None else None
@@ -2885,7 +2898,7 @@ async def _approve_qa_to_dev(
         "target_case_id": target_case.id,
         "target_case_code": target_case.code,
         "target_version": target_case.current_version,
-        "source_case_id": promotion.source_case_id,
+        "source_case_id": source_case.id if source_case is not None else None,
         "review_comment": comment,
     }
     _audit(

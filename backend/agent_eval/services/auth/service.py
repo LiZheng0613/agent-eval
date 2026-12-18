@@ -1284,13 +1284,16 @@ async def _lock_user_rows_for_update(
         )
     if not conditions:
         return
-    await db.execute(
+    result = await db.execute(
         select(SysUser)
         .where(or_(*conditions))
         .order_by(SysUser.id.asc())
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    # P1-01：必须消费 Result，populate_existing 才会刷新 identity map 中已加载的行。
+    if result is not None:
+        result.scalars().all()
 
 
 async def _count_active_admins(db: AsyncSession, exclude_user_id: int | None = None) -> int:

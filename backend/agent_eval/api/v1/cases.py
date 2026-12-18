@@ -216,6 +216,16 @@ _AUTO_RETURN_FIELDS = set(REVIEW_INVALIDATING_FIELDS)
 _DEFAULT_DATASET_VERSION = "v1"
 
 
+async def _persist_cleared_dataset_version(
+    db: AsyncSession, case: TestCase
+) -> None:
+    """显式清空 dataset_version，绕过 TestCase 列 Python default="v1" 的 INSERT 覆盖。"""
+    await db.execute(
+        update(TestCase).where(TestCase.id == case.id).values(dataset_version=None)
+    )
+    case.dataset_version = None
+
+
 def _enforce_case_workflow_rbac(
     user: CurrentUser,
     data: dict[str, Any],
@@ -237,11 +247,18 @@ def _enforce_case_workflow_rbac(
             str(existing.review_status or "").upper() if existing is not None else None
         )
         if existing is None or target_status != current_status:
+            needs_review_permission = target_status in {"APPROVED", "REJECTED"} or (
+                existing is not None
+                and current_status == "APPROVED"
+                and target_status != "APPROVED"
+            )
             if (
-                target_status in {"APPROVED", "REJECTED"}
+                needs_review_permission
                 and PermissionCode.CASE_REVIEW.value not in user.permissions
             ):
-                raise ForbiddenError("设置评审结论（APPROVED/REJECTED）需要 case:review 权限")
+                raise ForbiddenError(
+                    "设置评审结论（APPROVED/REJECTED）或修改已审批用例结论需要 case:review 权限"
+                )
             if (
                 target_status == "APPROVED"
                 and not is_platform_admin(user)
@@ -1030,6 +1047,8 @@ async def create_case(
     )
     db.add(case)
     await db.flush()
+    if str(case.review_status or "").upper() in {"PENDING", "REJECTED"}:
+        await _persist_cleared_dataset_version(db, case)
     await _add_revision(db, case, RevisionChangeType.CREATE, operator, "创建用例")
     await refresh_template_refs(db)
     await db.commit()
@@ -1565,6 +1584,18 @@ async def import_cases(
                 )
 
             if existing is None:
+                # P1-05：导入创建时显式空单元格的 None 视为未提供，以便套用字段默认值 / 必填语义。
+                create_custom = {
+                    key: value
+                    for key, value in custom_values.items()
+                    if value is not None
+                }
+                if custom_values:
+                    cleaned["custom_fields"] = {
+                        key: value
+                        for key, value in (cleaned.get("custom_fields") or {}).items()
+                        if value is not None
+                    }
                 # R2-A13：status/priority 默认值只在创建分支注入；更新分支保留
                 # 局部列 Excel 未提供列的原值，避免把 DISABLED/P0 重置。
                 cleaned.setdefault("status", "ACTIVE")
@@ -1575,7 +1606,11 @@ async def import_cases(
                     case_type=str(cleaned.get("case_type") or "SINGLE"),
                     apply_defaults=True,
                     field_defs=field_defs_for_validation,
-                    incoming_keys=incoming_custom_keys if custom_values else None,
+                    incoming_keys=(
+                        {key for key in create_custom if key in active_field_keys}
+                        if create_custom
+                        else None
+                    ),
                 )
                 data = CaseCreate(**cleaned).model_dump()
                 _enforce_case_workflow_rbac(user, data, explicit_fields=set(cleaned))
@@ -1607,6 +1642,8 @@ async def import_cases(
                     case.reviewed_by = operator
                 db.add(case)
                 await db.flush()
+                if str(case.review_status or "").upper() in {"PENDING", "REJECTED"}:
+                    await _persist_cleared_dataset_version(db, case)
                 await _add_revision(
                     db, case, RevisionChangeType.IMPORT, operator, "批量导入创建"
                 )
@@ -1723,9 +1760,15 @@ async def import_cases(
                     updates["dataset_version"] = None
                     merged["dataset_version"] = None
                     dataset_version_cleared = True
-                # R1-05：最终 review_status 为 PENDING / REJECTED 时一律清空冻结版本；
-                # NOT_REQUIRED 沿用 CaseBase 默认 dataset_version="v1"，不因普通编辑误清空。
-                if str(merged.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
+                # R1-05 / P2-01：最终状态为 PENDING / REJECTED，或已审批用例被改为
+                # 非 APPROVED（含 NOT_REQUIRED）时一律清空冻结版本；原本即 NOT_REQUIRED
+                # 的普通编辑保持默认 dataset_version="v1" 语义。
+                existing_review_status = str(existing.review_status or "").upper()
+                final_review_status = str(merged.get("review_status") or "").upper()
+                if final_review_status in {"PENDING", "REJECTED"} or (
+                    existing_review_status == "APPROVED"
+                    and final_review_status != "APPROVED"
+                ):
                     if (
                         not dataset_version_cleared
                         and existing.dataset_version is not None
@@ -2109,9 +2152,13 @@ async def update_case(
         merged["dataset_version"] = None
         dataset_version_cleared = True
         summary = (summary + "；" if summary else "") + "内容变更，评审结论自动退回待评审"
-    # R1-05：最终状态为 PENDING / REJECTED 时一律不得携带冻结版本；
-    # NOT_REQUIRED 保持默认 dataset_version="v1"，不因普通字段编辑误清空。
-    if str(merged.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
+    # R1-05 / P2-01：最终状态为 PENDING / REJECTED，或已审批用例被改为非 APPROVED
+    # （含 NOT_REQUIRED）时一律不得携带冻结版本；原本即 NOT_REQUIRED 的普通编辑
+    # 保持默认 dataset_version="v1"，不因普通字段编辑误清空。
+    final_review_status = str(merged.get("review_status") or "").upper()
+    if final_review_status in {"PENDING", "REJECTED"} or (
+        previous_review_status == "APPROVED" and final_review_status != "APPROVED"
+    ):
         if (
             not dataset_version_cleared
             and (
@@ -2810,7 +2857,18 @@ async def rollback_case(
     ):
         updates["review_status"] = "PENDING"
         merged["review_status"] = "PENDING"
-    for key in ("review_status", "turns"):
+    # P2-02：最终评审状态为 PENDING / REJECTED 时统一清空冻结数据集版本
+    # （包括 NOT_REQUIRED(v1) 回滚到 HIGH/待评审历史的升级路径）。
+    if str(merged.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
+        if case.dataset_version is not None and "dataset_version" not in updates:
+            summary = (
+                (summary + "；" if summary else "")
+                + "评审状态非 APPROVED，冻结数据集版本已清空"
+            )
+        case.dataset_version = None
+        updates["dataset_version"] = None
+        merged["dataset_version"] = None
+    for key in ("review_status", "turns", "dataset_version"):
         if key in updates and getattr(case, key, None) != updates[key]:
             setattr(case, key, updates[key])
     if str(case.review_status or "").upper() != "APPROVED":

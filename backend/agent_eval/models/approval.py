@@ -173,11 +173,16 @@ class ApprovalRequest(Base, TimestampMixin):
 
     @property
     def source_case_id(self) -> int | None:
+        # P0-01：候选单的 resource_id 是 CaseCandidate.id，绝不能当作 TestCase.id 使用。
+        if str(self.resource_type) == "case_candidate":
+            return None
         return int(self.resource_id) if self.resource_id is not None else None
 
     @source_case_id.setter
     def source_case_id(self, value: int | None) -> None:
         self.resource_id = int(value) if value is not None else None
+        if value is not None:
+            self.resource_type = "test_case"
 
     @property
     def source_candidate_id(self) -> int | None:

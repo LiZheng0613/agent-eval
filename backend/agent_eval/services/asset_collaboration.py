@@ -987,6 +987,21 @@ async def publish_asset_to_domain(
             raise ConflictError(f"业务域共享{spec.label}并发变更，请刷新后重试")
     prompt_no_change = False
     if existing is not None and _is_prompt_spec(spec):
+        # P2-10：同编码已有业务域 Prompt 的 template_type 不可被覆盖发布静默改写，
+        # 否则既有引用方解析到错误类型；类型不一致必须显式 Fork 新编码。
+        source_template_type = str(getattr(source, "template_type", "") or "").upper()
+        existing_template_type = str(getattr(existing, "template_type", "") or "").upper()
+        if (
+            source_template_type
+            and existing_template_type
+            and source_template_type != existing_template_type
+        ):
+            raise ConflictError(
+                "业务域已存在同编码但模板类型不同的共享 Prompt"
+                f"（目标类型 {existing_template_type}，源类型 {source_template_type}），"
+                "请 Fork 新编码后发布"
+            )
+    if existing is not None and _is_prompt_spec(spec):
         # R3-A07：Prompt 审批发布与直发统一口径——最新版本内容一致时幂等跳过，
         # 不递增版本 / 不复制 name/description / 不写冗余审计与事件。
         source_ver = await _latest_prompt_version_row(db, source)
@@ -1011,9 +1026,15 @@ async def publish_asset_to_domain(
     data.pop("is_active", None)
     _apply_secret_strip(data, spec)
     if existing is not None and _is_prompt_spec(spec):
-        # 已有共享 Prompt 不覆盖目标名称/描述/编码，版本号由原子递增维护；
+        # 已有共享 Prompt 不覆盖目标名称/描述/编码/模板类型，版本号由原子递增维护；
         # 改名 fork 按血缘回写父模板时也不得把父模板改名为 fork 编码。
-        for field in ("code", "name", "description", "current_version"):
+        for field in (
+            "code",
+            "name",
+            "description",
+            "current_version",
+            "template_type",
+        ):
             data.pop(field, None)
     # ARCH-009 SEC-03：覆盖更新保留目标既有密文（密文字节级不变）
     if existing is not None:

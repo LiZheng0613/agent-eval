@@ -282,10 +282,12 @@ def parse_excel(
                 )
             item: dict[str, Any] = {}
             for key, index in key_to_index.items():
-                if index < len(row):
-                    value = _parse_cell(key, row[index])
-                    if value is not None:
-                        item[key] = value
+                raw_value = row[index] if index < len(row) else None
+                value = _parse_cell(key, raw_value)
+                # P2-03：自定义字段列在表头中已出现，空单元格必须保留为显式 None，
+                # 以便 import_cases 区分“列未提供”与“清空该字段值”。
+                if value is not None or key.startswith(CUSTOM_FIELD_PREFIX):
+                    item[key] = value
             item["__row__"] = row_index
             records.append(item)
         return records

@@ -982,30 +982,50 @@ async def create_version(
             response_snapshot = PromptOut.model_validate(
                 await _reload_template(db, template_id)
             )
-            if target.scope == "DOMAIN":
-                info = current_project_var.get()
-                write_audit(
-                    db,
-                    project_id=info.id if info is not None else None,
-                    domain_id=target.domain_id,
-                    user=user,
-                    action="prompt:version_created",
-                    resource="prompt_template",
-                    resource_id=locked.id,
-                    method="POST",
-                    path=f"/api/v1/prompts/{template_id}/versions",
-                    detail={
-                        "code": locked.code,
-                        "scope": target.scope,
-                        "version": next_version,
-                    },
+            # P3-04 / A2-05：严格按资产自身作用域记录审计并精确失效缓存，
+            # 与回滚路径保持同一口径（STAGE/DOMAIN/PLATFORM 三分支统一写审计）。
+            scope = str(target.scope or "").upper()
+            if scope == "STAGE":
+                audit_project_id = (
+                    int(locked.project_id) if locked.project_id is not None else None
                 )
+                audit_domain_id = None
+                cache_project_id = audit_project_id
+                cache_domain_id = None
+                cache_platform = False
+            elif scope == "DOMAIN":
+                audit_project_id = None
+                audit_domain_id = (
+                    int(locked.domain_id) if locked.domain_id is not None else None
+                )
+                cache_project_id = None
+                cache_domain_id = audit_domain_id
+                cache_platform = False
+            else:
+                audit_project_id = None
+                audit_domain_id = None
+                cache_project_id = None
+                cache_domain_id = None
+                cache_platform = True
+            write_audit(
+                db,
+                project_id=audit_project_id,
+                domain_id=audit_domain_id,
+                user=user,
+                action="prompt:version_created",
+                resource="prompt_template",
+                resource_id=locked.id,
+                method="POST",
+                path=f"/api/v1/prompts/{template_id}/versions",
+                detail={
+                    "code": locked.code,
+                    "scope": scope,
+                    "version": next_version,
+                },
+            )
             await _commit_with_deadlock_guard(
                 db, message="Prompt 版本并发冲突，请刷新后重试"
             )
-            cache_project_id = locked.project_id if target.scope == "STAGE" else None
-            cache_domain_id = locked.domain_id if target.scope == "DOMAIN" else None
-            cache_platform = target.scope == "PLATFORM"
         except IntegrityError as exc:
             await db.rollback()
             raise ConflictError("Prompt 版本并发冲突，请刷新后重试") from exc

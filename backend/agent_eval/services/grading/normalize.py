@@ -37,6 +37,9 @@ _DATE_DASH_CHARS = frozenset(
 )
 #: 数字 / 日期 / 标识符中有语义的标点，不按分隔符剥离。
 _KEEP_PUNCTUATION = frozenset(".-_+%@$#")
+#: P1-02：连字符/破折号变体（仅用于“词中插入连字符”的回退匹配，不得剥离小数点等其余保留标点）。
+_DASH_STRIP_CHARS = frozenset("-\u2010\u2011\u2012\u2013\u2014\u2015")
+_NUMERIC_SIGN_CHARS = frozenset("-\u2212\uff0d\u2010\u2011\u2012\u2013\u2014\u2015")
 _NEGATIONS = ("未", "没有", "不会", "并非", "不是", "不存在", "未曾", "无任何")
 # R2-D11 / R3-A09 / R5-A11：紧邻目标词的中文否定前缀守卫（最长匹配优先，支持组合与双重否定）。
 _IMMEDIATE_NEGATION_PREFIXES = (
@@ -459,6 +462,13 @@ def _unnegated_token_hit(
     )
     for match in regex.finditer(token_text):
         raw_index = index_map[match.start()] if index_map else 0
+        if (
+            not token.startswith("-")
+            and raw_index > 0
+            and raw_text[raw_index - 1] in _NUMERIC_SIGN_CHARS
+        ):
+            # P1-02：正数 token 不得命中带负号数字（如 -10 中的 10）。
+            continue
         if not _raw_prefix_is_negated(raw_text, raw_index):
             return True
     return False
@@ -559,16 +569,27 @@ def contains_any_unnegated(
             # SR-08：否定前缀映射回原文并在分句/换行标点处截断，
             # 既支持词内空格 / 复合否定 / 双重否定，又禁止跨句误判否定。
             raw_index = index_map[index] if index_map else 0
+            if (
+                norm_term[:1].isdigit()
+                and raw_index > 0
+                and raw[raw_index - 1] in _NUMERIC_SIGN_CHARS
+            ):
+                start = index + 1
+                continue
             if not _raw_prefix_is_negated(raw, raw_index):
                 return term_text
             start = index + 1
         # 若目标词本身不含保留标点（如 "含税"），进一步剥离词间插入的破折号/连字符
-        # （如 "含－税" / "含-税"），同时保留含标点词（如 "user@corp.com" / "5%"）的精确匹配。
-        if not any(ch in _KEEP_PUNCTUATION for ch in norm_term):
+        # （如 "含－税" / "含-税"）。P1-02：只剥离连字符/破折号变体，且对含 ASCII
+        # 数字/字母的目标词禁用回退，避免 "1.0元" / "1-0元" 被拼接成 "10元" 误命中。
+        if (
+            not any(ch in _KEEP_PUNCTUATION for ch in norm_term)
+            and not any(ch.isascii() and ch.isalnum() for ch in norm_term)
+        ):
             stripped_chars: list[str] = []
             stripped_map: list[int] = []
             for ch, raw_idx in zip(normalized_text, index_map, strict=True):
-                if ch in _KEEP_PUNCTUATION:
+                if ch in _DASH_STRIP_CHARS:
                     continue
                 stripped_chars.append(ch)
                 stripped_map.append(raw_idx)

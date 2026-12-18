@@ -612,6 +612,10 @@ export class MultiTenantFixture {
     const token = options.token ?? (await this.login(credentials.username, credentials.password))
     await page.addInitScript(
       (value: { token: string; username: string; projectCode?: string }) => {
+        // P3-01：每个浏览器上下文只在首个文档注入一次种子凭据；
+        // 登出/换票后的 reload / goto('/login') 不得重新写回旧 token。
+        if (window.sessionStorage.getItem('__e2e_mt_auth_seeded')) return
+        window.sessionStorage.setItem('__e2e_mt_auth_seeded', '1')
         localStorage.setItem('agent_eval_token', value.token)
         localStorage.setItem('agent_eval_user', value.username)
         if (value.projectCode) {

@@ -608,18 +608,23 @@ class TargetApiAdapter:
         history: list[dict[str, str]] | None = None,
         turn_no: int = 1,
         runtime_core: dict[str, Any] | None = None,
+        runtime_defaults: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """按固定优先级重建变量（R1-A23 / R1-A24）。
+        """按固定优先级重建变量（R1-A23 / R1-A24 / P2-09）。
 
         优先级（低 → 高）：扩展运行时默认 < 环境变量池 < 前置提取变量
         < 用例 request_variables < 核心运行时（query/session_id/history/turn/timestamp）。
+        ``runtime_defaults`` 由入口一次性生成并在整条 pre_hooks 流水线复用，
+        确保多步鉴权与主请求共享同一 request_id / 时间戳。
         """
-        variables: dict[str, Any] = {
-            "timestamp_iso": now_iso(),
-            **build_runtime_extra_variables(
-                env=self.env, history=history or [], turn=turn_no
-            ),
-        }
+        if runtime_defaults is None:
+            runtime_defaults = {
+                "timestamp_iso": now_iso(),
+                **build_runtime_extra_variables(
+                    env=self.env, history=history or [], turn=turn_no
+                ),
+            }
+        variables: dict[str, Any] = dict(runtime_defaults)
         variables.update(self.env.variables)
         variables.update(self._hook_variables)
         variables.update(extra_variables or {})
@@ -636,6 +641,7 @@ class TargetApiAdapter:
         history: list[dict[str, str]] | None = None,
         turn_no: int = 1,
         runtime_core: dict[str, Any] | None = None,
+        runtime_defaults: dict[str, Any] | None = None,
     ) -> None:
         """执行有序前置鉴权流水线（每条执行一次，单执行内多轮粘性复用）。
 
@@ -643,6 +649,7 @@ class TargetApiAdapter:
         永久毒化同实例后续调用；提取变量写入适配器实例字段，绝不跨执行共享。
         R1-A23：每步结束按固定优先级重建变量，确保用例 extra_variables 始终高于
         前序 hook 提取变量，后续 hook 覆盖更早 hook，核心运行时变量始终最高。
+        P2-09：runtime_defaults 在入口只生成一次，多步 pre_hooks 共享 request_id/时间戳。
         """
         if self._token_loaded:
             return
@@ -653,11 +660,19 @@ class TargetApiAdapter:
             if not steps:
                 self._token_loaded = True
                 return
+            if runtime_defaults is None:
+                runtime_defaults = {
+                    "timestamp_iso": now_iso(),
+                    **build_runtime_extra_variables(
+                        env=self.env, history=history or [], turn=turn_no
+                    ),
+                }
             variables = self._compose_variables(
                 extra_variables=extra_variables,
                 history=history,
                 turn_no=turn_no,
                 runtime_core=runtime_core,
+                runtime_defaults=runtime_defaults,
             )
             for index, step in enumerate(steps, start=1):
                 if not bool(step.get("enabled", True)):
@@ -679,6 +694,7 @@ class TargetApiAdapter:
                     history=history,
                     turn_no=turn_no,
                     runtime_core=runtime_core,
+                    runtime_defaults=runtime_defaults,
                 )
             self._token_loaded = True
 
@@ -1057,14 +1073,22 @@ class TargetApiAdapter:
         history = history or []
         # R1-A24：先构造含 query/session_id/history/turn 的完整运行时变量再执行
         # pre_hooks，使前置步骤模板可安全引用核心变量；首轮 session_id 保持空串语义。
+        # P2-09：runtime_defaults 在单次 chat() 入口一次性生成，所有 pre_hooks 步骤
+        # 与主请求共享同一 request_id / timestamp_s/ms/date/datetime。
         turn_no = len(history) // 2 + 1
+        runtime_defaults: dict[str, Any] = {
+            "timestamp_iso": now_iso(),
+            **build_runtime_extra_variables(
+                env=self.env, history=history, turn=turn_no
+            ),
+        }
         runtime_core: dict[str, Any] = {
             "query": query,
             "session_id": session_id or "",
             "history": format_history(history, style="messages"),
             "history_text": format_history(history, style="text"),
             "turn": turn_no,
-            "timestamp_iso": now_iso(),
+            "timestamp_iso": runtime_defaults["timestamp_iso"],
         }
         async with self._reused_client() as client:
             await self._ensure_token(
@@ -1073,6 +1097,7 @@ class TargetApiAdapter:
                 history=history,
                 turn_no=turn_no,
                 runtime_core=runtime_core,
+                runtime_defaults=runtime_defaults,
             )
             # 变量合并优先级：核心运行时 > 用例级 > 前置钩子提取 > 环境变量池 > 扩展运行时默认
             variables = self._compose_variables(
@@ -1080,6 +1105,7 @@ class TargetApiAdapter:
                 history=history,
                 turn_no=turn_no,
                 runtime_core=runtime_core,
+                runtime_defaults=runtime_defaults,
             )
             header_missing: list[str] = []
             header_errors: list[str] = []
