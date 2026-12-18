@@ -335,6 +335,14 @@ describe('TaskProcessingView', () => {
     })
     expect(wrapper.text()).toContain('当前查看任务 #1（1 条）')
     expect(wrapper.text()).not.toContain('当前查看任务 #1（3 条）')
+
+    // 清除标签筛选芯片后，跨任务聚类横幅必须一并清除，避免展示陈旧聚类上下文
+    const clearTagBtn = wrapper.find('button[aria-label*="清除标签筛选"]')
+    expect(clearTagBtn.exists()).toBe(true)
+    await clearTagBtn.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.cluster_tasks).toBeUndefined()
+    expect(wrapper.text()).not.toContain('跨 3 个任务')
     wrapper.unmount()
   })
 })

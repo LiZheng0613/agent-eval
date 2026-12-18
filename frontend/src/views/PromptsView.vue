@@ -307,18 +307,37 @@ async function changeTemplatePage(next: number): Promise<void> {
 }
 
 let keywordSearchTimer: ReturnType<typeof setTimeout> | null = null
+let suppressNextKeywordWatch = false
 
-function runKeywordSearchNow(): void {
+function clearKeywordSearchTimer(): void {
   if (keywordSearchTimer) {
     clearTimeout(keywordSearchTimer)
     keywordSearchTimer = null
   }
+}
+
+function resetFiltersForReload(): void {
+  clearKeywordSearchTimer()
+  if (keyword.value !== '') {
+    suppressNextKeywordWatch = true
+    keyword.value = ''
+  }
+  typeFilter.value = ''
+  page.value = 1
+}
+
+function runKeywordSearchNow(): void {
+  clearKeywordSearchTimer()
   page.value = 1
   void loadTemplates()
 }
 
 function scheduleKeywordSearch(): void {
-  if (keywordSearchTimer) clearTimeout(keywordSearchTimer)
+  if (suppressNextKeywordWatch) {
+    suppressNextKeywordWatch = false
+    return
+  }
+  clearKeywordSearchTimer()
   keywordSearchTimer = setTimeout(() => {
     keywordSearchTimer = null
     page.value = 1
@@ -327,9 +346,7 @@ function scheduleKeywordSearch(): void {
 }
 
 watch(keyword, scheduleKeywordSearch)
-onBeforeUnmount(() => {
-  if (keywordSearchTimer) clearTimeout(keywordSearchTimer)
-})
+onBeforeUnmount(clearKeywordSearchTimer)
 
 async function refreshTemplates(): Promise<void> {
   page.value = Math.min(Math.max(1, page.value), totalPages.value)
@@ -390,9 +407,7 @@ async function submitFork(): Promise<void> {
     })
     toast.success('已复制到本团队独立使用')
     forkOpen.value = false
-    keyword.value = ''
-    typeFilter.value = ''
-    page.value = 1
+    resetFiltersForReload()
     detail.value = created
     selectedId.value = created.id
     await loadTemplates()
@@ -614,9 +629,7 @@ async function submitCreate(): Promise<void> {
     })
     toast.success(`模板 ${created.code} 已创建`)
     createOpen.value = false
-    keyword.value = ''
-    typeFilter.value = ''
-    page.value = 1
+    resetFiltersForReload()
     detail.value = created
     selectedId.value = created.id
     await loadTemplates()

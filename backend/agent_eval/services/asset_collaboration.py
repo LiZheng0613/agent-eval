@@ -380,6 +380,7 @@ async def _lock_pending_asset_approvals(
     审批执行路径也是“审批行 → 目标资产”，直办路径提前调用本函数即可保持同一
     顺序，避免 PostgreSQL 40P01。
     """
+    from agent_eval.db.session import temporary_bypass_rls
     from agent_eval.models.approval import ApprovalRequest
     from agent_eval.models.enums import ApprovalStatus
 
@@ -393,16 +394,19 @@ async def _lock_pending_asset_approvals(
         conditions.append(ApprovalRequest.target_domain_id == int(target_domain_id))
     if exclude_approval_id is not None:
         conditions.append(ApprovalRequest.id != int(exclude_approval_id))
-    return list(
-        (
-            await db.execute(
-                select(ApprovalRequest)
-                .where(*conditions)
-                .order_by(ApprovalRequest.id)
-                .with_for_update()
-            )
-        ).scalars().all()
-    )
+    # 跨阶段直办（如 QA 域管理员发布 DEV 资产）调用前尚未设置 app.can_write_domain，
+    # 审批表受 FORCE RLS（p_approval_participant）保护，预锁需在受控短作用域 bypass 内执行。
+    async with temporary_bypass_rls(db):
+        return list(
+            (
+                await db.execute(
+                    select(ApprovalRequest)
+                    .where(*conditions)
+                    .order_by(ApprovalRequest.id)
+                    .with_for_update()
+                )
+            ).scalars().all()
+        )
 
 
 async def complete_pending_asset_approvals(
@@ -421,40 +425,44 @@ async def complete_pending_asset_approvals(
     必须与直办写入处于同一事务：调用方负责 ``commit``。通知在事务提交后由
     :func:`notify_completed_asset_approvals` 统一发射，避免脏读。
     """
-    rows = await _lock_pending_asset_approvals(
-        db,
-        kind=kind,
-        resource_type=resource_type,
-        resource_id=resource_id,
-        target_domain_id=target_domain_id,
-        exclude_approval_id=exclude_approval_id,
-    )
+    from agent_eval.db.session import temporary_bypass_rls
     from agent_eval.models.enums import ApprovalStatus
 
-    for row in rows:
-        row.status = ApprovalStatus.APPROVED.value
-        row.reviewer_id = reviewer.id
-        row.reviewer_name = reviewer.username
-        row.review_comment = "持权者已直接执行，审批单自动完结"
-        row.reviewed_at = now()
-        row.last_error = None
-        if result_resource_id is not None:
-            row.result_resource_id = int(result_resource_id)
-        write_audit(
+    async with temporary_bypass_rls(db):
+        rows = await _lock_pending_asset_approvals(
             db,
-            project_id=row.target_project_id or row.source_project_id,
-            domain_id=row.target_domain_id or row.source_domain_id,
-            user=reviewer,
-            action="approval.approved",
-            resource="approval_request",
-            resource_id=int(row.id),
-            detail={
-                "kind": row.kind,
-                "approval_id": int(row.id),
-                "auto_completed_by_direct_action": True,
-                "result_resource_id": result_resource_id,
-            },
+            kind=kind,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            target_domain_id=target_domain_id,
+            exclude_approval_id=exclude_approval_id,
         )
+        for row in rows:
+            row.status = ApprovalStatus.APPROVED.value
+            row.reviewer_id = reviewer.id
+            row.reviewer_name = reviewer.username
+            row.review_comment = "持权者已直接执行，审批单自动完结"
+            row.reviewed_at = now()
+            row.last_error = None
+            if result_resource_id is not None:
+                row.result_resource_id = int(result_resource_id)
+            write_audit(
+                db,
+                project_id=row.target_project_id or row.source_project_id,
+                domain_id=row.target_domain_id or row.source_domain_id,
+                user=reviewer,
+                action="approval.approved",
+                resource="approval_request",
+                resource_id=int(row.id),
+                detail={
+                    "kind": row.kind,
+                    "approval_id": int(row.id),
+                    "auto_completed_by_direct_action": True,
+                    "result_resource_id": result_resource_id,
+                },
+            )
+        if rows:
+            await db.flush()
     return list(rows)
 
 

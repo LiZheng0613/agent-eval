@@ -664,6 +664,8 @@ class BatchScheduler:
                     )
                     return False
                 abort_start = False
+                db_aborting = False
+                task_missing = False
                 try:
                     async with SessionLocal() as db:
                         row = (
@@ -673,9 +675,13 @@ class BatchScheduler:
                                 .with_for_update()
                             )
                         ).scalar_one_or_none()
-                        if row is None or str(row.control_state or "") == (
+                        if row is None:
+                            task_missing = True
+                            abort_start = True
+                        elif str(row.control_state or "") == (
                             ControlState.ABORTING.value
                         ):
+                            db_aborting = True
                             abort_start = True
                         else:
                             current_store_state = await control_store.get_state(task_id)
@@ -689,8 +695,15 @@ class BatchScheduler:
                     logger.exception("同步任务控制态失败，已回滚启动 task=%s", task_id)
                     return False
                 if abort_start:
-                    # SR-13：行锁内发现并发 ABORTING / 控制面已非 RUNNING，中止启动且不覆写。
-                    await _rollback_start(restore_control=False)
+                    # SR-13：行锁内发现并发 ABORTING / 控制面已非 RUNNING，中止启动且不覆写；
+                    # 若 DB 已为 ABORTING 而 Redis 刚被本分支置为 RUNNING，条件对齐回 ABORTING。
+                    if db_aborting:
+                        await control_store.transition(
+                            task_id,
+                            ControlState.ABORTING.value,
+                            expected={ControlState.RUNNING.value},
+                        )
+                    await _rollback_start(restore_control=task_missing)
                     logger.warning(
                         "任务启动期间检测到并发终止，已中止启动 task=%s", task_id
                     )

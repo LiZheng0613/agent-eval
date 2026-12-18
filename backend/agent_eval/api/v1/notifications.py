@@ -876,11 +876,14 @@ async def update_channel(
             if old_stored_url is not None:
                 current_masked_url = _mask_config(old_config, secret_keys).get("url")
                 if incoming_config["url"] == current_masked_url:
-                    encrypted.pop("url", None)
-                    encrypted.pop("url_encrypted", None)
                     if "url_encrypted" in old_config:
+                        encrypted.pop("url", None)
                         encrypted["url_encrypted"] = old_config["url_encrypted"]
+                    elif "url_encrypted" in encrypted:
+                        # 历史明文敏感 URL 已由 _encrypt_config 升级加密，禁止回填旧明文覆盖密文。
+                        encrypted.pop("url", None)
                     else:
+                        encrypted.pop("url_encrypted", None)
                         encrypted["url"] = old_config["url"]
         channel.config_json = encrypted
     await db.commit()

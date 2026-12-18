@@ -949,7 +949,7 @@ function filterByAssignee(username: string): void {
 function clearTagFilter(): void {
   clusterTag.value = ''
   clusterTagUnset.value = false
-  applyFilters()
+  applyClusterDimensionFilters()
 }
 
 function clearErrorCodeFilter(): void {

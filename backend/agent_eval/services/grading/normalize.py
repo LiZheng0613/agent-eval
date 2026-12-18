@@ -156,20 +156,30 @@ def normalize_text(text: str | None) -> str:
     ).lower()
 
 
+#: 常见区间/省略符号在日期文本中保持边界语义，不折为日期连字符 ``-``
+#: （避免 ``2025-03~05`` / ``2025-03~2025-04`` 被捏造为 ``2025-03-05`` / ``2025-03-20``）。
+_DATE_RANGE_EXCLUDED = frozenset("~～\u2026")
+
+
 def normalize_date_text(text: str | None) -> str:
     """R6-A01 / R7-A02 / R8-A03：日期匹配归一化：剥离零宽/控制字符，各类破折号/负号统一为 ``-``。"""
     if not text:
         return ""
     chars: list[str] = []
 
-    def _append_char(char: str) -> None:
-        if _is_invisible_char(char):
-            return
-        if (
+    def _is_date_dash(char: str) -> bool:
+        if char in _DATE_RANGE_EXCLUDED:
+            return False
+        return (
             char in _DATE_DASH_CHARS
             or char in _SYMBOL_SEPARATOR_CHARS
             or unicodedata.category(char) == "Pd"
-        ):
+        )
+
+    def _append_char(char: str) -> None:
+        if _is_invisible_char(char):
+            return
+        if _is_date_dash(char):
             chars.append("-")
             return
         chars.append(char)
@@ -177,11 +187,10 @@ def normalize_date_text(text: str | None) -> str:
     for raw_char in str(text):
         # R8-A03：先在原始码点上识别符号/修饰符（U+00AF/U+02DC 整体 NFKC 会分解为
         # 「空格 + 组合符」而丢失分隔符语义），再逐字符 NFKC 折叠其余兼容字符。
-        if (
-            raw_char in _DATE_DASH_CHARS
-            or raw_char in _SYMBOL_SEPARATOR_CHARS
-            or unicodedata.category(raw_char) == "Pd"
-        ):
+        if raw_char in _DATE_RANGE_EXCLUDED:
+            chars.append(raw_char)
+            continue
+        if _is_date_dash(raw_char):
             chars.append("-")
             continue
         if _is_invisible_char(raw_char):

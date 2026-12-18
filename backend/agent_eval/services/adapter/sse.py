@@ -216,13 +216,18 @@ async def consume_sse(
         if not trimmed or trimmed == "[DONE]":
             return
         payloads: list[Any] = []
-        parsed_json = False
+        parsed_structured_json = False
         raw_recorded = False
         try:
-            payloads = [json.loads(trimmed)]
-            parsed_json = True
+            decoded = json.loads(trimmed)
+            payloads = [decoded]
+            # 只有结构化 JSON（对象/数组）才将流切入 JSON 严格模式；
+            # 纯文本流中偶然出现数字/布尔/null 等合法 JSON 标量（如 "100" 后接 "元"）
+            # 不得把后续纯文本帧误判为 malformed JSON。
+            if isinstance(decoded, (dict, list)):
+                parsed_structured_json = True
         except (json.JSONDecodeError, ValueError, RecursionError, MemoryError) as exc:
-            # SR-10：仅当帧确实呈 JSON 语法特征（本流已解析过 JSON、JSON 结构开头、
+            # SR-10：仅当帧确实呈 JSON 语法特征（本流已解析过结构化 JSON、JSON 结构开头、
             # 超大整数 / 深嵌套异常）才计 malformed；纯文本 Markdown 帧（[1] / [注意] /
             # {示例} 等）回退为普通纯文本正常拼接。
             json_syntax_error = isinstance(exc, (RecursionError, MemoryError)) or (
@@ -239,8 +244,10 @@ async def consume_sse(
                         if not piece or piece == "[DONE]":
                             continue
                         try:
-                            payloads.append(json.loads(piece))
-                            parsed_json = True
+                            piece_payload = json.loads(piece)
+                            payloads.append(piece_payload)
+                            if isinstance(piece_payload, (dict, list)):
+                                parsed_structured_json = True
                         except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
                             malformed_any = True
                     if malformed_any or not payloads:
@@ -257,7 +264,7 @@ async def consume_sse(
             else:
                 # 纯文本流保留前导/内部空格，避免 token 拼接丢失词间空白
                 payloads = [raw_joined]
-        if parsed_json:
+        if parsed_structured_json:
             saw_json = True
         if not raw_recorded:
             raw_lines_buf.append(trimmed)
