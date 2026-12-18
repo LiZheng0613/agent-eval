@@ -478,6 +478,57 @@ async def test_a21_origin_guard_blocks_prehook_and_cookie_credentials_and_allows
                 json={"base_url": "http://127.0.0.1:65532"},
             )
             assert resp.status_code == 200, resp.text
+
+            # R1-03：body_template 仅含业务字段 key 时不属于凭据，跨源修改允许；
+            # 含 app_secret 明文字面量时仍必须 403。
+            resp = await user_client.post(
+                "/environments",
+                headers=headers,
+                json={
+                    "code": f"R1A21-safe-body-key-{suffix}",
+                    "name": "A21 safe body key",
+                    "base_url": "http://127.0.0.1:8002",
+                    "visibility": "PERSONAL",
+                    "body_template": {
+                        "query": "{{query}}",
+                        "key": "order_status",
+                    },
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            safe_body_key_id = int(resp.json()["id"])
+            env_ids.append(safe_body_key_id)
+            resp = await user_client.put(
+                f"/environments/{safe_body_key_id}",
+                headers=headers,
+                json={"base_url": "http://127.0.0.1:65533"},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["base_url"] == "http://127.0.0.1:65533"
+
+            resp = await user_client.post(
+                "/environments",
+                headers=headers,
+                json={
+                    "code": f"R1A21-secret-body-{suffix}",
+                    "name": "A21 secret body",
+                    "base_url": "http://127.0.0.1:8002",
+                    "visibility": "PERSONAL",
+                    "body_template": {
+                        "query": "{{query}}",
+                        "app_secret": f"SECRET-{suffix}",
+                    },
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            secret_body_id = int(resp.json()["id"])
+            env_ids.append(secret_body_id)
+            resp = await user_client.put(
+                f"/environments/{secret_body_id}",
+                headers=headers,
+                json={"base_url": "http://127.0.0.1:65534"},
+            )
+            assert resp.status_code == 403, resp.text
     finally:
         async with open_bypass_session() as db:
             if env_ids:

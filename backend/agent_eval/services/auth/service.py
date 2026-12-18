@@ -2162,6 +2162,8 @@ async def update_role(
     if status is not None:
         role.status = status
         if status == "DISABLED":
+            # R2-01：先落库角色禁用状态，再按实时 ACTIVE 角色资格同步吊销持有者 PAT。
+            await db.flush()
             affected = await _bump_token_version_for_role_users(db, role.id)
             await _sync_tokens_for_users(db, affected, reason="role_disabled")
             # AUDIT-044：角色禁用后，指向该角色的邀请码不得继续兑换。
@@ -2239,6 +2241,7 @@ async def set_role_permissions(
             )
         )
     if downgraded:
+        await db.flush()
         affected = await _bump_token_version_for_role_users(db, role.id)
         await _sync_tokens_for_users(db, affected, reason="role_permissions_downgraded")
     add_audit(

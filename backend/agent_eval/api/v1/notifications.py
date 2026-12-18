@@ -26,8 +26,8 @@ from agent_eval.core.net_guard import assert_url_allowed, safe_client_kwargs
 from agent_eval.core.permissions import PermissionCode
 from agent_eval.core.secret_masker import (
     has_url_credentials,
+    is_sensitive_credential_key,
     is_sensitive_key,
-    is_sensitive_object_key,
     mask_url_credentials,
 )
 from agent_eval.core.security import get_current_user
@@ -202,7 +202,7 @@ def _secret_keys(config_schema: dict[str, Any] | None) -> set[str]:
     keys: set[str] = set()
     properties = dict((config_schema or {}).get("properties") or {})
     for key, schema in properties.items():
-        if bool((schema or {}).get("x-secret")) or is_sensitive_object_key(key):
+        if bool((schema or {}).get("x-secret")) or is_sensitive_credential_key(key):
             keys.add(str(key))
     return keys
 
@@ -221,7 +221,7 @@ def _encrypt_node(value: Any) -> Any:
             if key_text.endswith("_encrypted"):
                 stored[key_text] = item
                 continue
-            if is_sensitive_object_key(key_text):
+            if is_sensitive_credential_key(key_text):
                 if isinstance(item, str) and item and item != "***":
                     stored[f"{key_text}_encrypted"] = encrypt_value(item)
                 elif isinstance(item, (int, float, bool)):
@@ -243,7 +243,7 @@ def _mask_node(value: Any) -> Any:
             key_text = str(key)
             if key_text.endswith("_encrypted"):
                 masked[key_text[: -len("_encrypted")]] = "***"
-            elif is_sensitive_object_key(key_text):
+            elif is_sensitive_credential_key(key_text):
                 masked[key_text] = "***"
             else:
                 masked[key_text] = _mask_node(item)

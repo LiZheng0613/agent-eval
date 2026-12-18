@@ -252,6 +252,8 @@ async def sync_tokens_after_membership_change(
 
     返回本次吊销的令牌 ID 列表；升权场景（可访问集合扩大）不会有任何吊销。
     """
+    # R2-01：本会话 autoflush=False，资格查询前必须先 flush 待写成员/角色变更。
+    await db.flush()
     if await is_active_system_admin(db, user_id):
         # 活跃平台超管对全部活跃业务域下的活跃项目天然具备访问与令牌资格，
         # 避免成员关系调整时误吊销其无需显式成员关系即可签发的 PROJECT / USER PAT。
@@ -1362,6 +1364,7 @@ async def upsert_domain_member(
                 DomainMember.domain_id == domain.id, DomainMember.user_id == user_id
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if member is not None:
@@ -1396,6 +1399,8 @@ async def upsert_domain_member(
             before_role_id != int(role.id) or before_perms != after_perms
         )
         member.role_id = role.id
+    # R2-01：autoflush=False 下先落库成员角色，再同步收敛 PAT 资格。
+    await db.flush()
     # A1-06：在 Invite / Approval 加锁前先锁定并按 id 顺序收敛 PAT（Token）。
     await sync_tokens_after_membership_change(
         db, user_id, reason="domain_role_changed"
@@ -1450,6 +1455,7 @@ async def remove_domain_member(
                 DomainMember.domain_id == domain_id, DomainMember.user_id == user_id
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if member is None:

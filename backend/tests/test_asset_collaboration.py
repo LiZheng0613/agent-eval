@@ -26,7 +26,7 @@ from agent_eval.models.environment import Environment, EnvironmentVariable
 from agent_eval.models.model_config import ModelConfig
 from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
 from agent_eval.models.test_case import TestCase, TestCaseRevision
-from agent_eval.models.user import SysAuditLog, SysRole, SysUser
+from agent_eval.models.user import SysAuditLog, SysRole, SysUser, sys_user_role
 from agent_eval.models.workspace import Project, ProjectMember
 from agent_eval.services.capability.service import resolve_capability_source
 from agent_eval.services.revision.snapshot import build_snapshot
@@ -965,3 +965,168 @@ async def test_fix04_content_put_bumps_version_decoration_and_delete_guard(world
                 await db.execute(delete(TestCase).where(TestCase.id == ref_case_id))
                 await db.execute(delete(Capability).where(Capability.id == cap_id))
                 await db.commit()
+
+
+async def test_base01_r102_domain_templates_clone_sync_preserve_business_fields(
+    world: dict,
+) -> None:
+    """BASE-01 / R1-02：跨阶段列表只脱敏真凭据，保留 email/phone/key/sig，克隆/同步不落 ***。"""
+    sfx = uuid.uuid4().hex[:6]
+    env_ids: list[int] = []
+    user_id: int | None = None
+    try:
+        async with open_bypass_session() as db:
+            qa_env = Environment(
+                code=f"AC-BA01-{sfx}",
+                name="BASE-01 QA 共享协议",
+                base_url="http://127.0.0.1:65500",
+                visibility="SHARED",
+                project_id=world["qa_id"],
+                api_path="/api/chat",
+                headers_template={"X-Plain": "ok", "X-Api-Key": "APIKEY-BA01"},
+                body_template={
+                    "query": "{{query}}",
+                    "app_secret": "SECRET-BA01",
+                    "key": "order_status",
+                    "sig": "biz-sig",
+                    "email": "ops@example.com",
+                    "phone": "13800000000",
+                },
+                pre_hook={
+                    "enabled": True,
+                    "method": "POST",
+                    "path": "/auth",
+                    "headers": {
+                        "X-Plain": "on",
+                        "Authorization": "Bearer HDR-SECRET-BA01",
+                    },
+                    "body": {
+                        "password": "PW-BA01",
+                        "email": "ops@example.com",
+                        "phone": "13800000000",
+                        "key": "order_status",
+                        "sig": "biz-sig",
+                    },
+                },
+            )
+            db.add(qa_env)
+            await db.flush()
+            template_id = int(qa_env.id)
+            dev_target = Environment(
+                code=f"AC-BA01-DEV-{sfx}",
+                name="BASE-01 DEV 目标环境",
+                base_url="http://127.0.0.1:65502",
+                visibility="PERSONAL",
+                owner_user_id=world["ids"]["dev_maint"],
+                project_id=world["dev_id"],
+                api_path="/old",
+                body_template={"app_secret": "DEV-LOCAL-SECRET", "local": "keep"},
+            )
+            db.add(dev_target)
+            await db.flush()
+            target_id = int(dev_target.id)
+            user_id = await _make_user(
+                db,
+                f"ac_ba01_viewer_{sfx}",
+                (("ask-bill-dev", "PROJECT_VIEWER"),),
+            )
+            await db.commit()
+            env_ids.extend([template_id, target_id])
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url=BASE, timeout=60
+        ) as client:
+            viewer = {
+                **await _login(client, f"ac_ba01_viewer_{sfx}"),
+                "X-Project-Id": str(world["dev_id"]),
+            }
+            listed = await client.get("/environments/domain-templates", headers=viewer)
+            assert listed.status_code == 200, listed.text
+            row = next(item for item in listed.json() if item["id"] == template_id)
+            body = row["body_template"]
+            assert body["app_secret"] == "***"
+            assert body["key"] == "order_status" and body["sig"] == "biz-sig"
+            assert body["email"] == "ops@example.com"
+            assert body["phone"] == "13800000000"
+            hook_body = row["pre_hook"]["body"]
+            assert hook_body["password"] == "***"
+            assert hook_body["key"] == "order_status" and hook_body["sig"] == "biz-sig"
+            assert hook_body["email"] == "ops@example.com"
+            assert hook_body["phone"] == "13800000000"
+            assert "SECRET-BA01" not in listed.text
+            assert "PW-BA01" not in listed.text
+
+            dev_maint = {
+                **await _login(client, world["names"]["dev_maint"]),
+                "X-Project-Id": str(world["dev_id"]),
+            }
+            clone_code = f"AC-BA01-CLONE-{sfx}"
+            cloned = await client.post(
+                "/environments/clone-template",
+                headers=dev_maint,
+                json={
+                    "template_id": template_id,
+                    "code": clone_code,
+                    "name": "BASE-01 克隆环境",
+                    "base_url": "http://127.0.0.1:65503",
+                },
+            )
+            assert cloned.status_code == 201, cloned.text
+            clone_id = int(cloned.json()["id"])
+            env_ids.append(clone_id)
+            assert "SECRET-BA01" not in cloned.text
+            async with open_bypass_session() as db:
+                clone_row = await db.get(Environment, clone_id)
+                assert clone_row is not None
+                assert clone_row.body_template == {
+                    "query": "{{query}}",
+                    "key": "order_status",
+                    "sig": "biz-sig",
+                    "email": "ops@example.com",
+                    "phone": "13800000000",
+                }
+                assert "***" not in str(clone_row.body_template)
+                assert clone_row.pre_hook["body"] == {
+                    "email": "ops@example.com",
+                    "phone": "13800000000",
+                    "key": "order_status",
+                    "sig": "biz-sig",
+                }
+                assert clone_row.pre_hook["headers"] == {"X-Plain": "on"}
+
+            synced = await client.post(
+                f"/environments/{target_id}/sync-protocol",
+                headers=dev_maint,
+                json={"template_id": template_id},
+            )
+            assert synced.status_code == 200, synced.text
+            async with open_bypass_session() as db:
+                target_row = await db.get(Environment, target_id)
+                assert target_row is not None
+                # 源端 app_secret 占位符沿用目标已有值；目标没有的敏感占位符必须剥离。
+                assert target_row.body_template["app_secret"] == "DEV-LOCAL-SECRET"
+                assert target_row.body_template["query"] == "{{query}}"
+                assert target_row.body_template["key"] == "order_status"
+                assert target_row.body_template["email"] == "ops@example.com"
+                assert target_row.body_template["phone"] == "13800000000"
+                assert "***" not in str(target_row.body_template)
+                assert target_row.pre_hook["body"] == {
+                    "email": "ops@example.com",
+                    "phone": "13800000000",
+                    "key": "order_status",
+                    "sig": "biz-sig",
+                }
+    finally:
+        async with open_bypass_session() as db:
+            if env_ids:
+                await db.execute(delete(Environment).where(Environment.id.in_(env_ids)))
+            if user_id is not None:
+                await db.execute(
+                    delete(ProjectMember).where(ProjectMember.user_id == user_id)
+                )
+                await db.execute(
+                    delete(sys_user_role).where(sys_user_role.c.user_id == user_id)
+                )
+                await db.execute(delete(SysUser).where(SysUser.id == user_id))
+            await db.commit()

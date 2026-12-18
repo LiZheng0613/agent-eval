@@ -28,7 +28,11 @@ from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundEr
 from agent_eval.core.net_guard import assert_url_allowed
 from agent_eval.core.permissions import PermissionCode
 from agent_eval.core.search import keyword_condition
-from agent_eval.core.secret_masker import is_sensitive_key, mask_nested, merge_placeholders
+from agent_eval.core.secret_masker import (
+    is_sensitive_credential_key,
+    mask_nested,
+    merge_placeholders,
+)
 from agent_eval.core.security import get_current_user
 from agent_eval.db.session import get_db, temporary_bypass_rls
 from agent_eval.models.environment import Environment
@@ -90,7 +94,7 @@ def _encrypt_auth_config(node: Any, *, existing: Any = None) -> Any:
                     encrypted[key_str] = encrypt_value(value)
                 continue
             if isinstance(value, str) and (
-                is_sensitive_key(key_str) or key_str in _PEM_FIELDS
+                is_sensitive_credential_key(key_str) or key_str in _PEM_FIELDS
             ):
                 if value == "***":
                     enc_key = f"{key_str}_encrypted"
@@ -120,7 +124,7 @@ def _mask_auth_config(node: Any) -> Any:
     if isinstance(node, dict):
         masked: dict[str, Any] = {}
         for key, value in node.items():
-            if str(key).endswith("_encrypted") or is_sensitive_key(key):
+            if str(key).endswith("_encrypted") or is_sensitive_credential_key(key):
                 masked[str(key)] = "***"
             elif isinstance(value, (dict, list)):
                 masked[str(key)] = _mask_auth_config(value)

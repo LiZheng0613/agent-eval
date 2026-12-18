@@ -1048,6 +1048,18 @@ async def update_member(
     # A1-06：全局加锁顺序 SysUser → Project → Token → Invite → Approval。
     await lock_user_rows_for_update(db, int(member.user_id))
     await lock_project_row_for_update(db, int(project_id))
+    # R2-03：持父行锁后以 FOR UPDATE + populate_existing 重读成员最新行，
+    # 防止基于锁前旧 role_id 绕过最后负责人保护或覆盖并发降权。
+    member = (
+        await db.execute(
+            select(ProjectMember)
+            .where(ProjectMember.id == member_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if member is None or member.project_id != project_id:
+        raise NotFoundError("项目成员不存在")
     current_role = await db.get(SysRole, member.role_id)
     if (
         current_role is not None
@@ -1064,6 +1076,8 @@ async def update_member(
     role_changed = old_role_id != int(role.id) or old_perms != new_perms
     member.role_id = role.id
     if old_perms - new_perms:
+        # R2-01：autoflush=False 下先落库成员新角色，ensure 令牌资格同步读取最新实时权限。
+        await db.flush()
         # 降权：秒失效
         await db.execute(
             SysUser.__table__.update()
@@ -1128,6 +1142,17 @@ async def delete_member(
     # A1-06：全局加锁顺序 SysUser → Project → Token → Invite → Approval。
     await lock_user_rows_for_update(db, int(member.user_id))
     await lock_project_row_for_update(db, int(project_id))
+    # R2-03：锁后重读成员最新行，避免并发升为唯一 OWNER 后被旧快照误删。
+    member = (
+        await db.execute(
+            select(ProjectMember)
+            .where(ProjectMember.id == member_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if member is None or member.project_id != project_id:
+        raise NotFoundError("项目成员不存在")
     current_role = await db.get(SysRole, member.role_id)
     if (
         current_role is not None

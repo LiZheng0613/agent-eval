@@ -12,7 +12,7 @@ from agent_eval.core.crypto import decrypt_value
 from agent_eval.core.logging import get_logger
 from agent_eval.core.secret_masker import (
     is_placeholder,
-    is_sensitive_key,
+    is_sensitive_credential_key,
     is_template_reference,
 )
 from agent_eval.models.environment import Environment
@@ -78,7 +78,7 @@ def collect_sensitive_literals(node: Any, out: set[str], *, depth: int = 0) -> N
     if isinstance(node, dict):
         for key, value in node.items():
             if (
-                is_sensitive_key(key)
+                is_sensitive_credential_key(key)
                 and isinstance(value, str)
                 and value.strip()
                 and not is_template_reference(value)
@@ -186,7 +186,7 @@ def _collect_auth_values(node: Any, out: set[str], *, depth: int = 0) -> None:
                     out.add(plain)
             elif isinstance(value, str):
                 if (
-                    is_sensitive_key(key_str)
+                    is_sensitive_credential_key(key_str)
                     and value.strip()
                     and not is_template_reference(value)
                     and not is_placeholder(value)

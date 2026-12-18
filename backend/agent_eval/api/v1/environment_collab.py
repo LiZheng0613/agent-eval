@@ -360,7 +360,7 @@ async def domain_templates(
             "is_stream": row.is_stream,
             "session_mode": row.session_mode,
             "headers_template": mask_mapping(row.headers_template),
-            "body_template": row.body_template,
+            "body_template": mask_nested(copy.deepcopy(row.body_template)),
             "extractors": row.extractors,
             "pre_hook": mask_pre_hook(row.pre_hook),
             "timeout_seconds": row.timeout_seconds,
@@ -515,6 +515,7 @@ async def clone_environment_template(
     # QA 阶段：无 env:manage_shared 的调用方不得借克隆创建 / 翻转为 SHARED 环境（P0-05）
     shared = stage == "QA" and can_manage_shared
     protocol["headers_template"] = _strip_masked_placeholders(protocol.get("headers_template"))
+    protocol["body_template"] = _strip_masked_placeholders(protocol.get("body_template"))
     if isinstance(protocol.get("pre_hook"), dict):
         hook = dict(protocol["pre_hook"])
         hook["headers"] = _strip_masked_placeholders(hook.get("headers") or {})
@@ -583,7 +584,9 @@ async def sync_environment_protocol(
         "cookies_template": _strip_masked_placeholders(
             merge_placeholders(protocol.get("cookies_template"), env.cookies_template)
         ),
-        "body_template": merge_placeholders(protocol.get("body_template"), env.body_template),
+        "body_template": _strip_masked_placeholders(
+            merge_placeholders(protocol.get("body_template"), env.body_template)
+        ),
     }
     for field, value in protocol.items():
         setattr(env, field, copy.deepcopy(value))

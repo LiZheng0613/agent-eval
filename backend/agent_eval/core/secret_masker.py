@@ -119,7 +119,7 @@ def _key_tokens(key: Any) -> list[str]:
 
 
 def is_sensitive_key(key: Any) -> bool:
-    """敏感键判定（含 URL query/path 简写 ``key`` / ``sig``）。"""
+    """URL query / path / fragment 凭据键判定（含简写 ``key`` / ``sig``，不含 PII）。"""
     normalized = _normalize_key(key)
     if not normalized:
         return False
@@ -134,13 +134,27 @@ def is_sensitive_key(key: Any) -> bool:
     )
 
 
-def is_sensitive_object_key(key: Any) -> bool:
-    """结构化对象属性脱敏口径（R5-A08）：不使用泛化 ``key`` / ``sig``。
+def is_sensitive_credential_key(key: Any) -> bool:
+    """结构化配置 / 协议 / 鉴权树凭据键判定（R1-02 / R1-03）。
 
-    泛化短键仅用于 URL query / path 矩阵参数扫描；结构化对象中
-    ``gate_report.gates[].key``、口径 ``detail["key"]`` 等业务标识必须保留。
-    其余明确密钥 / 凭据键（``api_key`` / ``secret_key`` / ``password`` /
-    ``token`` / ``secret`` / ``email`` / ``phone`` 等）仍正常识别。
+    与 :func:`is_sensitive_key` 共享真凭据标记，但排除仅适用于 URL 短参数的
+    泛化键 ``key`` / ``sig``，也排除 ``email`` / ``phone`` / ``mobile`` 等
+    PII 字段；``*masked`` 展示键同样不重复脱敏/加密。
+    """
+    normalized = _normalize_key(key)
+    if not normalized or normalized in {"key", "sig"}:
+        return False
+    if normalized.endswith("masked"):
+        return False
+    return is_sensitive_key(key)
+
+
+def is_sensitive_object_key(key: Any) -> bool:
+    """审计 / 审批 / PII 展示脱敏口径。
+
+    等于 :func:`is_sensitive_credential_key` 加上 ``phone`` / ``mobile`` /
+    ``email`` 命中；排除泛化 ``key`` / ``sig`` 与 ``*masked``。结构化协议 /
+    鉴权配置/模板不应使用本函数，避免误掩或误加密业务字段与联系方式。
     """
     normalized = _normalize_key(key)
     if not normalized or normalized in {"key", "sig"}:
@@ -149,7 +163,7 @@ def is_sensitive_object_key(key: Any) -> bool:
         return False
     if any(marker in normalized for marker in ("phone", "mobile", "email")):
         return True
-    return is_sensitive_key(key)
+    return is_sensitive_credential_key(key)
 
 
 def is_placeholder(value: Any) -> bool:
@@ -171,9 +185,10 @@ def mask_mapping(
 ) -> dict[str, Any] | None:
     """对一维字典中命中敏感键名、且值不是纯变量引用的明文值脱敏为 ``***``。
 
-    R5-A08 / A1-05：结构化对象统一使用 ``is_sensitive_object_key``，避免把业务
-    字段 ``key`` / ``sig`` 误判为 URL 查询凭据；URL / path 扫描仍使用
-    ``is_sensitive_key``。
+    R1-02：结构化协议 / 模板使用 ``is_sensitive_credential_key``，既保留业务
+    字段 ``key`` / ``sig``，也不再误掩 ``email`` / ``phone`` / ``mobile``；
+    URL / path 扫描仍使用 ``is_sensitive_key``，审计/PII 使用
+    ``is_sensitive_object_key``。
     """
     if not isinstance(mapping, dict):
         return mapping
@@ -182,7 +197,7 @@ def mask_mapping(
     for key, value in mapping.items():
         if _normalize_key(key) in skipped:
             masked[key] = value
-        elif is_sensitive_object_key(key) and not is_template_reference(value) and value not in (None, ""):
+        elif is_sensitive_credential_key(key) and not is_template_reference(value) and value not in (None, ""):
             masked[key] = MASK
         else:
             masked[key] = value
@@ -390,7 +405,7 @@ def has_url_credentials(url: str | None) -> bool:
     return (
         _section_has_sensitive_params(parsed.path, separators=";&?#")
         or _section_has_sensitive_params(parsed.query, separators="&;?")
-        or _section_has_sensitive_params(parsed.fragment, separators="&;?")
+        or _section_has_sensitive_params(parsed.fragment, separators="&;?#")
     )
 
 
@@ -407,7 +422,10 @@ def mask_url_credentials(url: str | None) -> str:
     try:
         parsed = urlsplit(raw)
     except ValueError:
-        return _URL_CREDENTIAL_RE.sub(r"\1" + MASK + r"\2", raw)
+        # 畸形 URL（如非法 IPv6 / 端口）与检测 fallback 保持同口径：同时掩码
+        # userinfo 与 query/path/fragment 中的凭据赋值，避免回退分支只掩 userinfo。
+        masked_raw = _URL_CREDENTIAL_RE.sub(r"\1" + MASK + r"\2", raw)
+        return _mask_delimited_params(masked_raw, separators="&;?#")
 
     netloc = parsed.netloc
     if netloc and "@" in netloc:
@@ -425,7 +443,7 @@ def mask_url_credentials(url: str | None) -> str:
         else parsed.query
     )
     fragment = (
-        _mask_delimited_params(parsed.fragment, separators="&;?")
+        _mask_delimited_params(parsed.fragment, separators="&;?#")
         if parsed.fragment
         else parsed.fragment
     )
@@ -438,6 +456,7 @@ __all__ = (
     "SENSITIVE_KEY_MARKERS",
     "has_url_credentials",
     "is_placeholder",
+    "is_sensitive_credential_key",
     "is_sensitive_key",
     "is_sensitive_object_key",
     "mask_cookie_mapping",

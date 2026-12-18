@@ -5,7 +5,11 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_eval.core.authz import is_platform_admin, require_platform_permission
+from agent_eval.core.authz import (
+    effective_permissions,
+    is_platform_admin,
+    require_platform_permission,
+)
 from agent_eval.core.cache import read_cache
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.exceptions import ForbiddenError
@@ -118,6 +122,48 @@ async def _memberships(db: AsyncSession, user_id: int) -> tuple[list[DomainMembe
 def _request_meta(request: Request) -> tuple[str | None, str | None, str]:
     ip = request.client.host if request.client else None
     return ip, request.headers.get("user-agent"), request.url.path
+
+
+def _actor_can_read_user_detail(actor: CurrentUser) -> bool:
+    """R1-01：调用者是否具备读取完整 UserDetail 的 ``user:read`` 口径。"""
+    if is_platform_admin(actor):
+        return True
+    wanted = {"user:read", "user:*"}
+    if wanted.intersection(effective_permissions(actor)):
+        return True
+    if wanted.intersection(actor.permissions):
+        return True
+    if wanted.intersection(actor.platform_permissions):
+        return True
+    return bool(wanted.intersection(actor.token_scopes or frozenset()))
+
+
+def _minimal_user_detail(
+    user: SysUser,
+    *,
+    domains: list[DomainMembership],
+) -> UserDetail:
+    """无 ``user:read`` 时仅返回域角色变更所需最小字段（隐藏邮箱/手机/平台角色/项目）。"""
+    return UserDetail(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        email=None,
+        phone=None,
+        status=user.status,
+        roles=[],
+        last_login_at=None,
+        created_at=None,
+        must_change_password=False,
+        domain_count=len(domains),
+        project_count=0,
+        can_manage=False,
+        last_login_ip=None,
+        created_by=None,
+        updated_at=None,
+        domains=domains,
+        projects=[],
+    )
 
 
 @router.get(
@@ -304,6 +350,8 @@ async def set_domain_roles_api(
         await read_cache.bump_epoch("d", item.domain_id)
     user, roles = await get_user_detail(db, user_id)
     domains, projects = await _memberships(db, user_id)
+    if not _actor_can_read_user_detail(actor):
+        return _minimal_user_detail(user, domains=domains)
     return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
 
 

@@ -1365,6 +1365,68 @@ class ApprovalService:
     # ------------------------------------------------------------------ #
     # 决策
     # ------------------------------------------------------------------ #
+    async def _prelock_approval_membership_targets(
+        self, session: AsyncSession, row: ApprovalRequest
+    ) -> None:
+        """R1-04：执行涉及用户 / 成员变更的审批前，先按全局顺序预锁目标行。
+
+        统一顺序：``SysUser (ORDER BY id)`` → ``AgentDomain / Project (ORDER BY id)``
+        → 后续 Token / Invite / Approval。避免先锁 ``ApprovalRequest`` 再等待
+        ``SysUser`` / 成员父行，与 ``update_user`` / 成员降权形成反向死锁。
+        """
+        from agent_eval.services.workspaces.onboarding import lock_user_rows_for_update
+
+        kind = str(row.kind)
+        user_ids: set[int] = set()
+        domain_ids: set[int] = set()
+        project_ids: set[int] = set()
+        project_kinds = {
+            ApprovalKind.JOIN_PROJECT.value,
+            ApprovalKind.UPGRADE_PROJECT_ROLE.value,
+        }
+        domain_kinds = {
+            ApprovalKind.JOIN_DOMAIN.value,
+            ApprovalKind.UPGRADE_DOMAIN_ROLE.value,
+        }
+        if (
+            kind in project_kinds or kind in domain_kinds
+        ) and row.requested_by_id is not None:
+            user_ids.add(int(row.requested_by_id))
+        if kind in project_kinds:
+            if row.target_domain_id is not None:
+                domain_ids.add(int(row.target_domain_id))
+            if row.target_project_id is not None:
+                project_ids.add(int(row.target_project_id))
+        elif kind in domain_kinds:
+            domain_id = row.target_domain_id or row.source_domain_id
+            if domain_id is not None:
+                domain_ids.add(int(domain_id))
+        elif kind == ApprovalKind.USER_REGISTRATION.value:
+            if row.resource_id is not None:
+                user_ids.add(int(row.resource_id))
+        elif (
+            kind == ApprovalKind.DOMAIN_REGISTRATION.value
+            and row.requested_by_id is not None
+        ):
+            user_ids.add(int(row.requested_by_id))
+
+        if user_ids:
+            await lock_user_rows_for_update(session, *sorted(user_ids))
+        if domain_ids:
+            await session.execute(
+                select(AgentDomain.id)
+                .where(AgentDomain.id.in_(sorted(domain_ids)))
+                .order_by(AgentDomain.id.asc())
+                .with_for_update()
+            )
+        if project_ids:
+            await session.execute(
+                select(Project.id)
+                .where(Project.id.in_(sorted(project_ids)))
+                .order_by(Project.id.asc())
+                .with_for_update()
+            )
+
     async def approve(
         self,
         approval_id: int,
@@ -1379,6 +1441,8 @@ class ApprovalService:
             # CASE_* 的执行器复用既有领域服务（自带行锁与独立事务），此处不能提前锁行，
             # 否则同一条审批记录会在两个连接上互相等待。
             if row.category != ApprovalCategory.CASE.value:
+                # R1-04：先按全局顺序预锁目标用户 / 作用域父行，再锁审批行。
+                await self._prelock_approval_membership_targets(session, row)
                 row = await self._load(session, approval_id, for_update=True)
             # R1-A05：先做主体可见性 / 令牌项目锁校验，再校验状态与审批资格，
             # 防止跨项目通过 409/422 探测审批单状态或类型。
@@ -1715,6 +1779,10 @@ class ApprovalService:
         db: AsyncSession | None = None,
     ) -> dict[str, Any]:
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
+            row = await self._load(session, approval_id)
+            if str(row.kind) == ApprovalKind.USER_REGISTRATION.value:
+                # R1-04：拒绝注册审批会修改 SysUser，必须先预锁目标用户再锁审批行。
+                await self._prelock_approval_membership_targets(session, row)
             row = await self._load(session, approval_id, for_update=True)
             # R1-A05 / R2-D04：先校验主体可见性 / 令牌项目锁，再校验内容、状态与处置资格。
             await self._assert_visible(session, row, user)
@@ -1973,6 +2041,21 @@ class ApprovalService:
         db: AsyncSession | None = None,
     ) -> dict[str, Any]:
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
+            # R1-06：统一候选 → 审批加锁顺序：先无锁读取审批定位候选，锁候选行后再锁审批行。
+            row = await self._load(session, approval_id)
+            candidate_id = row.source_candidate_id
+            if (
+                candidate_id is None
+                and str(row.resource_type) == "case_candidate"
+                and row.resource_id is not None
+            ):
+                candidate_id = int(row.resource_id)
+            if candidate_id is not None:
+                from agent_eval.services.case_flow import service as case_flow_service
+
+                await case_flow_service.lock_candidate_row_for_update(
+                    session, int(candidate_id)
+                )
             row = await self._load(session, approval_id, for_update=True)
             # R1-A05：先做令牌项目范围与申请人资格校验，再校验状态。
             self._assert_token_project_scope(row, user)

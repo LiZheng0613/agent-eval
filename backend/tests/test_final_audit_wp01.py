@@ -6,6 +6,7 @@ import json
 import secrets
 import uuid
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -22,10 +23,14 @@ from test_rbac_and_onboarding import (
 )
 
 from agent_eval.api.v1 import notifications as notifications_api
+from agent_eval.api.v1 import telemetry_providers as telemetry_providers_api
+from agent_eval.api.v1.workspaces import MemberUpdate, update_member
+from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.crypto import decrypt_value
+from agent_eval.core.exceptions import ConflictError
 from agent_eval.core.logging import _redact_text
-from agent_eval.core.permissions import DOMAIN_PERMISSION_CODES
+from agent_eval.core.permissions import ALL_PERMISSION_CODES, DOMAIN_PERMISSION_CODES
 from agent_eval.core.project_scope import (
     compute_domain_permissions,
     is_token_project_allowed,
@@ -33,6 +38,7 @@ from agent_eval.core.project_scope import (
 from agent_eval.core.secret_masker import (
     MASK,
     has_url_credentials,
+    is_sensitive_credential_key,
     is_sensitive_key,
     is_sensitive_object_key,
     mask_mapping,
@@ -46,20 +52,33 @@ from agent_eval.db.session import open_bypass_session
 from agent_eval.main import app
 from agent_eval.models.notification import NotificationDelivery, NotificationEvent
 from agent_eval.models.test_case import TestCase as CaseModel
-from agent_eval.models.user import SysAuditLog, SysUser, sys_user_role
+from agent_eval.models.user import (
+    SysAuditLog,
+    SysPermission,
+    SysRole,
+    SysUser,
+    sys_role_permission,
+    sys_user_role,
+)
 from agent_eval.models.workspace import (
+    AgentDomain,
     DomainMember,
+    Project,
     ProjectMember,
     SysApiToken,
 )
+from agent_eval.services import asset_collaboration as asset_collab_service
+from agent_eval.services.approvals import ApprovalService
 from agent_eval.services.approvals.handlers.base import (
     canonical_hash,
     is_secret_key,
     redact_payload,
 )
 from agent_eval.services.auth import service as auth_service
+from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.notifications import get_notification_channel
 from agent_eval.services.notifications.pat_scope import pat_notification_project_ids
+from agent_eval.services.telemetry.secret_scope import collect_sensitive_literals
 from agent_eval.services.workspaces import onboarding as onboarding_service
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
@@ -836,3 +855,706 @@ async def test_a1_07_export_preflight_allows_soft_deleted_case_with_permissions(
                 await db.execute(delete(SysUser).where(SysUser.id.in_(user_ids)))
             await db.commit()
         await _purge_audits_after(max_audit)
+
+
+# --------------------------------------------------------------------------- #
+# BASE-01 / R1-01 / R1-02 / R1-03 / R1-04 / R2-01 / R2-03 终审复核回归
+# --------------------------------------------------------------------------- #
+async def _admin_actor() -> CurrentUser:
+    async with open_bypass_session() as db:
+        row = (
+            await db.execute(
+                select(SysUser.id, SysUser.username).where(
+                    SysUser.username == settings.admin_username
+                )
+            )
+        ).one()
+    return CurrentUser(
+        id=int(row[0]),
+        username=str(row[1]),
+        display_name="管理员",
+        roles=frozenset({"SYSTEM_ADMIN"}),
+        permissions=frozenset(ALL_PERMISSION_CODES),
+        is_admin=True,
+    )
+
+
+def test_r1_02_r1_03_credential_mask_split_and_structured_call_sites() -> None:
+    for key in (
+        "api_key",
+        "signature",
+        "access_token",
+        "pin",
+        "token",
+        "secret",
+        "password",
+        "credential",
+        "ticket",
+        "sessionKey",
+        "accessKey",
+    ):
+        assert is_sensitive_credential_key(key) is True, key
+    for key in ("key", "sig", "email", "phone", "mobile", "password_masked"):
+        assert is_sensitive_credential_key(key) is False, key
+    assert is_sensitive_object_key("email") is True
+    assert is_sensitive_object_key("phone") is True
+    assert is_sensitive_object_key("mobile") is True
+    assert is_sensitive_object_key("key") is False
+    assert is_sensitive_object_key("sig") is False
+    assert is_sensitive_object_key("password_masked") is False
+    assert is_sensitive_object_key("signature") is True
+
+    payload = {
+        "key": "order_status",
+        "sig": "business-sig",
+        "email": "ops@example.com",
+        "phone": "13800000000",
+        "app_secret": "APP-SECRET",
+        "api_key": "API-SECRET",
+        "password": "PASSWORD",
+    }
+    mapped = mask_mapping(payload)
+    assert mapped["key"] == "order_status"
+    assert mapped["sig"] == "business-sig"
+    assert mapped["email"] == "ops@example.com"
+    assert mapped["phone"] == "13800000000"
+    assert mapped["app_secret"] == MASK
+    assert mapped["api_key"] == MASK
+    assert mapped["password"] == MASK
+
+    nested = mask_nested(
+        {
+            "body_template": {
+                "key": "order_status",
+                "sig": "business-sig",
+                "email": "ops@example.com",
+                "phone": "13800000000",
+                "app_secret": "APP-SECRET",
+            }
+        }
+    )
+    body = nested["body_template"]
+    assert body["key"] == "order_status" and body["sig"] == "business-sig"
+    assert body["email"] == "ops@example.com" and body["phone"] == "13800000000"
+    assert body["app_secret"] == MASK
+
+    hook = mask_pre_hook(
+        {
+            "headers": {"key": "h-key", "Authorization": "Bearer S"},
+            "body": {
+                "key": "body-key",
+                "sig": "body-sig",
+                "email": "ops@example.com",
+                "phone": "13800000000",
+                "password": "PW",
+            },
+        }
+    )
+    assert hook["headers"]["key"] == "h-key"
+    assert hook["headers"]["Authorization"] == MASK
+    assert hook["body"]["key"] == "body-key" and hook["body"]["sig"] == "body-sig"
+    assert hook["body"]["email"] == "ops@example.com"
+    assert hook["body"]["phone"] == "13800000000"
+    assert hook["body"]["password"] == MASK
+
+    literals: set[str] = set()
+    collect_sensitive_literals(
+        {
+            "body_template": {
+                "key": "order_status",
+                "email": "ops@example.com",
+                "phone": "13800000000",
+                "app_secret": "LITERAL-SECRET",
+            }
+        },
+        literals,
+    )
+    assert "LITERAL-SECRET" in literals
+    assert "order_status" not in literals
+    assert "ops@example.com" not in literals
+    assert "13800000000" not in literals
+    redacted = redact_secrets(
+        {"text": "order_status is fine; secret=LITERAL-SECRET"},
+        literals,
+    )
+    assert "order_status" in redacted["text"]
+    assert "LITERAL-SECRET" not in redacted["text"]
+
+    encrypted = telemetry_providers_api._encrypt_auth_config(
+        {
+            "key": "order_status",
+            "sig": "business-sig",
+            "email": "ops@example.com",
+            "api_key": "API-SECRET",
+            "password": "PASSWORD",
+            "headers": {"key": "nested-key", "token": "TOKEN-SECRET"},
+        }
+    )
+    assert encrypted["key"] == "order_status"
+    assert encrypted["sig"] == "business-sig"
+    assert encrypted["email"] == "ops@example.com"
+    assert "api_key_encrypted" in encrypted and "api_key" not in encrypted
+    assert "password_encrypted" in encrypted and "password" not in encrypted
+    assert encrypted["headers"]["key"] == "nested-key"
+    assert "token_encrypted" in encrypted["headers"]
+    masked = telemetry_providers_api._mask_auth_config(encrypted)
+    assert masked["key"] == "order_status" and masked["sig"] == "business-sig"
+    assert masked["email"] == "ops@example.com"
+    assert masked["api_key_encrypted"] == MASK
+    assert masked["password_encrypted"] == MASK
+    assert masked["headers"]["key"] == "nested-key"
+    assert masked["headers"]["token_encrypted"] == MASK
+
+    encrypted_tree = asset_collab_service._encrypt_auth_tree(
+        {
+            "key": "order_status",
+            "sig": "business-sig",
+            "email": "ops@example.com",
+            "api_key": "API-SECRET",
+            "password": "PASSWORD",
+        }
+    )
+    assert encrypted_tree["key"] == "order_status"
+    assert encrypted_tree["sig"] == "business-sig"
+    assert encrypted_tree["email"] == "ops@example.com"
+    assert "api_key_encrypted" in encrypted_tree
+    assert "password_encrypted" in encrypted_tree
+    assert "API-SECRET" not in str(encrypted_tree)
+
+    model_data: dict[str, Any] = {
+        "extra_params": {
+            "key": "order_status",
+            "sig": "business-sig",
+            "email": "ops@example.com",
+            "phone": "13800000000",
+            "api_key": "API-SECRET",
+            "password": "PASSWORD",
+        }
+    }
+    asset_collab_service._apply_secret_strip(
+        model_data, asset_collab_service.MODEL_SPEC
+    )
+    extra = model_data["extra_params"]
+    assert extra["key"] == "order_status" and extra["sig"] == "business-sig"
+    assert extra["email"] == "ops@example.com" and extra["phone"] == "13800000000"
+    assert extra["api_key"] == MASK and extra["password"] == MASK
+
+
+def test_observation14_url_multi_fragment_and_malformed_fallback_consistent() -> None:
+    valid_multi = [
+        "https://h/p#a=1#sig=SECRET",
+        "https://h/p#a=1#token=SECRET",
+        "https://h/p#a=1%23sig=SECRET",
+    ]
+    for url in valid_multi:
+        assert has_url_credentials(url) is True, url
+        masked = mask_url_credentials(url)
+        assert "SECRET" not in masked, (url, masked)
+        assert MASK in masked or "%2A%2A%2A" in masked, (url, masked)
+
+    malformed = "http://[bad/chat?key=SECRET&page=1"
+    assert has_url_credentials(malformed) is True
+    masked_malformed = mask_url_credentials(malformed)
+    assert "SECRET" not in masked_malformed
+    assert "page=1" in masked_malformed
+    assert MASK in masked_malformed or "%2A%2A%2A" in masked_malformed
+
+
+async def test_r1_01_domain_roles_response_minimized_without_user_read() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    max_audit = await _max_audit_id()
+    user_ids: list[int] = []
+    token_ids: list[int] = []
+    try:
+        async with open_bypass_session() as db:
+            dev = await _project(db, "ask-bill-dev")
+            bill = await _domain(db, "ask-bill")
+            viewer_role = await _role(db, "DOMAIN_VIEWER")
+            target = await _make_user(db, f"wp01_r101_{sfx}")
+            target.email = f"target-{sfx}@example.com"
+            target.phone = f"1380000{sfx[:4]}"
+            member_role = await _role(db, "PROJECT_VIEWER")
+            db.add(
+                ProjectMember(
+                    project_id=int(dev.id),
+                    user_id=int(target.id),
+                    role_id=int(member_role.id),
+                )
+            )
+            await db.commit()
+            target_id = int(target.id)
+            user_ids.append(target_id)
+            domain_id = int(bill.id)
+            viewer_id = int(viewer_role.id)
+            target_email = target.email
+            target_phone = target.phone
+
+        async with _client() as client:
+            admin = await _admin_headers(client)
+            minted_manage = await client.post(
+                "/auth/tokens",
+                headers=admin,
+                json={
+                    "name": f"wp01-r101-manage-{sfx}",
+                    "scopes": ["domain:manage"],
+                    "scope_type": "GLOBAL",
+                    "expires_in_days": 1,
+                },
+            )
+            assert minted_manage.status_code == 201, minted_manage.text
+            token_ids.append(int(minted_manage.json()["id"]))
+            manage_headers = {
+                "Authorization": f"Bearer {minted_manage.json()['token']}"
+            }
+
+            forbidden = await client.get(f"/users/{target_id}", headers=manage_headers)
+            assert forbidden.status_code == 403, forbidden.text
+
+            minimized = await client.put(
+                f"/users/{target_id}/domain-roles",
+                headers=manage_headers,
+                json={
+                    "assignments": [
+                        {"domain_id": domain_id, "role_id": viewer_id}
+                    ]
+                },
+            )
+            assert minimized.status_code == 200, minimized.text
+            body = minimized.json()
+            assert body["id"] == target_id
+            assert body["username"] == f"wp01_r101_{sfx}"
+            assert body["status"] == "ACTIVE"
+            assert body["email"] is None and body["phone"] is None
+            assert body["roles"] == []
+            assert body["projects"] == [] and body["project_count"] == 0
+            assert body["domain_count"] == 1 and len(body["domains"]) == 1
+            assert target_email not in minimized.text
+            assert target_phone not in minimized.text
+
+            minted_full = await client.post(
+                "/auth/tokens",
+                headers=admin,
+                json={
+                    "name": f"wp01-r101-full-{sfx}",
+                    "scopes": ["domain:manage", "user:read"],
+                    "scope_type": "GLOBAL",
+                    "expires_in_days": 1,
+                },
+            )
+            assert minted_full.status_code == 201, minted_full.text
+            token_ids.append(int(minted_full.json()["id"]))
+            full_headers = {
+                "Authorization": f"Bearer {minted_full.json()['token']}"
+            }
+            full = await client.put(
+                f"/users/{target_id}/domain-roles",
+                headers=full_headers,
+                json={
+                    "assignments": [
+                        {"domain_id": domain_id, "role_id": viewer_id}
+                    ]
+                },
+            )
+            assert full.status_code == 200, full.text
+            full_body = full.json()
+            assert full_body["email"] == target_email
+            assert full_body["phone"] == target_phone
+            assert full_body["roles"]
+            assert full_body["project_count"] == 1 and len(full_body["projects"]) == 1
+    finally:
+        async with open_bypass_session() as db:
+            if token_ids:
+                await db.execute(delete(SysApiToken).where(SysApiToken.id.in_(token_ids)))
+            if user_ids:
+                await db.execute(
+                    delete(DomainMember).where(DomainMember.user_id.in_(user_ids))
+                )
+                await db.execute(
+                    delete(ProjectMember).where(ProjectMember.user_id.in_(user_ids))
+                )
+                await db.execute(
+                    delete(sys_user_role).where(sys_user_role.c.user_id.in_(user_ids))
+                )
+                await db.execute(delete(SysUser).where(SysUser.id.in_(user_ids)))
+            await db.commit()
+        await _purge_audits_after(max_audit)
+
+
+async def test_r1_04_approval_prelocks_targets_before_locking_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ApprovalService()
+    row = SimpleNamespace(
+        kind="JOIN_PROJECT",
+        requested_by_id=7,
+        target_domain_id=5,
+        target_project_id=3,
+        resource_id=None,
+        category="ACCESS",
+    )
+    session = _RecordingSession()
+    await service._prelock_approval_membership_targets(session, row)  # type: ignore[arg-type]
+    sqls = session.statements
+    assert len(sqls) == 3
+    assert "FROM sys_user" in sqls[0] and "ORDER BY sys_user.id ASC" in sqls[0]
+    assert "FOR UPDATE" in sqls[0]
+    assert "FROM agent_domain" in sqls[1] and "FOR UPDATE" in sqls[1]
+    assert "FROM project" in sqls[2] and "FOR UPDATE" in sqls[2]
+
+    calls: list[tuple[str, bool] | tuple[str]] = []
+
+    async def _fake_load(
+        db: Any, approval_id: int, *, for_update: bool = False
+    ) -> Any:
+        calls.append(("load", for_update))
+        if for_update:
+            raise RuntimeError("lock-approval")
+        return row
+
+    async def _fake_prelock(db: Any, approval: Any) -> None:
+        calls.append(("prelock",))
+
+    monkeypatch.setattr(service, "_load", _fake_load)
+    monkeypatch.setattr(
+        service, "_prelock_approval_membership_targets", _fake_prelock
+    )
+    with pytest.raises(RuntimeError, match="lock-approval"):
+        await service.approve(1, user=_pat_user(), db=SimpleNamespace())  # type: ignore[arg-type]
+    assert calls == [("load", False), ("prelock",), ("load", True)]
+
+
+async def test_r2_01_member_downgrade_flushes_and_syncs_tokens() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    max_audit = await _max_audit_id()
+    user_ids: list[int] = []
+    token_ids: list[int] = []
+    try:
+        async with open_bypass_session() as db:
+            dev = await _project(db, "ask-bill-dev")
+            qa = await _project(db, "ask-bill-qa")
+            dev_id, qa_id = int(dev.id), int(qa.id)
+            user = await _make_user(
+                db,
+                f"wp01_r201_{sfx}",
+                project_memberships=(
+                    ("ask-bill-dev", "PROJECT_RUNNER"),
+                    ("ask-bill-qa", "PROJECT_RUNNER"),
+                ),
+            )
+            user_id = int(user.id)
+            user_ids.append(user_id)
+            dev_member_id = (
+                await db.execute(
+                    select(ProjectMember.id).where(
+                        ProjectMember.project_id == dev_id,
+                        ProjectMember.user_id == user_id,
+                    )
+                )
+            ).scalar_one()
+            tokens = []
+            for label, scope_type, project_id, allowed in (
+                ("dev", "PROJECT", dev_id, None),
+                ("qa", "PROJECT", qa_id, None),
+                ("user", "USER", None, [dev_id, qa_id]),
+            ):
+                raw = "ae_pat_" + secrets.token_urlsafe(24)
+                token = SysApiToken(
+                    user_id=user_id,
+                    project_id=project_id,
+                    name=f"wp01-r201-{label}-{sfx}",
+                    token_prefix=raw[:16],
+                    token_hash=hash_api_token(raw),
+                    scopes=["task:read"],
+                    scope_type=scope_type,
+                    allowed_project_ids=allowed,
+                    expires_at=db_now() + timedelta(days=1),
+                )
+                db.add(token)
+                tokens.append(token)
+            await db.flush()
+            token_ids.extend(int(item.id) for item in tokens)
+            dev_token_id, qa_token_id, user_token_id = token_ids
+            await db.commit()
+
+        async with _client() as client:
+            admin = await _admin_headers(client)
+            resp = await client.patch(
+                f"/workspaces/projects/{dev_id}/members/{dev_member_id}",
+                headers=admin,
+                json={"role_code": "PROJECT_VIEWER"},
+            )
+            assert resp.status_code == 200, resp.text
+
+        async with open_bypass_session() as db:
+            dev_token = await db.get(SysApiToken, dev_token_id)
+            qa_token = await db.get(SysApiToken, qa_token_id)
+            user_token = await db.get(SysApiToken, user_token_id)
+            assert dev_token is not None and dev_token.revoked_at is not None
+            assert qa_token is not None and qa_token.revoked_at is None
+            assert user_token is not None and user_token.revoked_at is None
+            assert list(user_token.allowed_project_ids or []) == [qa_id]
+    finally:
+        async with open_bypass_session() as db:
+            if token_ids:
+                await db.execute(delete(SysApiToken).where(SysApiToken.id.in_(token_ids)))
+            if user_ids:
+                await db.execute(
+                    delete(ProjectMember).where(ProjectMember.user_id.in_(user_ids))
+                )
+                await db.execute(
+                    delete(sys_user_role).where(sys_user_role.c.user_id.in_(user_ids))
+                )
+                await db.execute(delete(SysUser).where(SysUser.id.in_(user_ids)))
+            await db.commit()
+        await _purge_audits_after(max_audit)
+
+
+async def test_r2_01_custom_role_disabled_flushes_and_revokes_tokens() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    max_audit = await _max_audit_id()
+    user_ids: list[int] = []
+    token_ids: list[int] = []
+    role_id: int | None = None
+    try:
+        admin = await _admin_actor()
+        async with open_bypass_session() as db:
+            dev = await _project(db, "ask-bill-dev")
+            dev_id = int(dev.id)
+            perm_ids = (
+                await db.execute(
+                    select(SysPermission.id).where(
+                        SysPermission.code.in_(["project:read", "project:tokens:self"])
+                    )
+                )
+            ).scalars().all()
+            assert len(perm_ids) == 2
+            role = SysRole(
+                code=f"WP01_R201_CUSTOM_{sfx.upper()}",
+                name=f"R2-01 自定义角色 {sfx}",
+                is_system=False,
+                status="ACTIVE",
+                scope="PROJECT",
+            )
+            db.add(role)
+            await db.flush()
+            role_id = int(role.id)
+            for permission_id in perm_ids:
+                await db.execute(
+                    sys_role_permission.insert().values(
+                        role_id=role_id, permission_id=int(permission_id)
+                    )
+                )
+            user = await _make_user(db, f"wp01_r201_role_{sfx}")
+            user_id = int(user.id)
+            user_ids.append(user_id)
+            db.add(
+                ProjectMember(
+                    project_id=dev_id, user_id=user_id, role_id=role_id
+                )
+            )
+            tokens = []
+            raw_project = "ae_pat_" + secrets.token_urlsafe(24)
+            tokens.append(
+                SysApiToken(
+                    user_id=user_id,
+                    project_id=dev_id,
+                    name=f"wp01-r201-role-proj-{sfx}",
+                    token_prefix=raw_project[:16],
+                    token_hash=hash_api_token(raw_project),
+                    scopes=["task:read"],
+                    scope_type="PROJECT",
+                    expires_at=db_now() + timedelta(days=1),
+                )
+            )
+            raw_user = "ae_pat_" + secrets.token_urlsafe(24)
+            tokens.append(
+                SysApiToken(
+                    user_id=user_id,
+                    project_id=None,
+                    name=f"wp01-r201-role-user-{sfx}",
+                    token_prefix=raw_user[:16],
+                    token_hash=hash_api_token(raw_user),
+                    scopes=["notification:read"],
+                    scope_type="USER",
+                    allowed_project_ids=[dev_id],
+                    expires_at=db_now() + timedelta(days=1),
+                )
+            )
+            db.add_all(tokens)
+            await db.flush()
+            token_ids.extend(int(item.id) for item in tokens)
+            await db.commit()
+            project_token_id, user_token_id = token_ids
+
+        async with open_bypass_session() as db:
+            await auth_service.update_role(
+                db,
+                role_id=int(role_id),
+                name=None,
+                description=None,
+                data_scope=None,
+                status="DISABLED",
+                actor=admin,
+            )
+
+        async with open_bypass_session() as db:
+            project_token = await db.get(SysApiToken, project_token_id)
+            user_token = await db.get(SysApiToken, user_token_id)
+            assert project_token is not None and project_token.revoked_at is not None
+            assert user_token is not None and user_token.revoked_at is not None
+    finally:
+        async with open_bypass_session() as db:
+            if token_ids:
+                await db.execute(delete(SysApiToken).where(SysApiToken.id.in_(token_ids)))
+            if user_ids:
+                await db.execute(
+                    delete(ProjectMember).where(ProjectMember.user_id.in_(user_ids))
+                )
+                await db.execute(
+                    delete(DomainMember).where(DomainMember.user_id.in_(user_ids))
+                )
+                await db.execute(
+                    delete(sys_user_role).where(sys_user_role.c.user_id.in_(user_ids))
+                )
+                await db.execute(delete(SysUser).where(SysUser.id.in_(user_ids)))
+            if role_id is not None:
+                await db.execute(
+                    delete(sys_role_permission).where(
+                        sys_role_permission.c.role_id == role_id
+                    )
+                )
+                await db.execute(delete(SysRole).where(SysRole.id == role_id))
+            await db.commit()
+        await _purge_audits_after(max_audit)
+
+
+async def test_r2_03_member_reread_after_lock_prevents_last_owner_bypass() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    global_actor = CurrentUser(
+        id=1,
+        username="global-domain-admin",
+        display_name="全局令牌管理员",
+        roles=frozenset(),
+        permissions=frozenset({"project:members:manage"}),
+        is_admin=True,
+        is_pat=True,
+        is_global_admin_token=True,
+        token_scope_type="GLOBAL",
+        token_scopes=frozenset({"project:members:manage", "domain:manage"}),
+    )
+    domain_id: int | None = None
+    project_id: int | None = None
+    user_id: int | None = None
+    try:
+        async with open_bypass_session() as db:
+            domain = AgentDomain(
+                code=f"wp01r203d{sfx}",
+                name=f"R2-03 临时域 {sfx}",
+                is_active=True,
+            )
+            db.add(domain)
+            await db.flush()
+            domain_id = int(domain.id)
+            project = Project(
+                domain_id=domain_id,
+                code=f"wp01-r203-{sfx}",
+                name=f"R2-03 临时项目 {sfx}",
+                stage="DEV",
+                is_active=True,
+            )
+            db.add(project)
+            await db.flush()
+            project_id = int(project.id)
+            owner_role = await _role(db, "PROJECT_OWNER")
+            runner_role = await _role(db, "PROJECT_RUNNER")
+            user = await _make_user(db, f"wp01_r203_{sfx}")
+            user_id = int(user.id)
+            member = ProjectMember(
+                project_id=project_id,
+                user_id=user_id,
+                role_id=int(runner_role.id),
+            )
+            db.add(member)
+            await db.flush()
+            member_id = int(member.id)
+            owner_role_id = int(owner_role.id)
+            await db.commit()
+
+        async with open_bypass_session() as stale_db:
+            stale = await stale_db.get(ProjectMember, member_id)
+            assert stale is not None
+            assert stale.role_id != owner_role_id
+            async with open_bypass_session() as other_db:
+                other = await other_db.get(ProjectMember, member_id)
+                assert other is not None
+                other.role_id = owner_role_id
+                await other_db.commit()
+            with pytest.raises(ConflictError, match="最后一位负责人"):
+                await update_member(
+                    project_id=project_id,
+                    member_id=member_id,
+                    payload=MemberUpdate(role_code="PROJECT_VIEWER"),
+                    db=stale_db,
+                    user=global_actor,
+                )
+            await stale_db.rollback()
+
+        # Domain upsert: stale DOMAIN_VIEWER object concurrently promoted to sole DOMAIN_OWNER.
+        async with open_bypass_session() as db:
+            viewer_role = await _role(db, "DOMAIN_VIEWER")
+            domain_owner_role = await _role(db, "DOMAIN_OWNER")
+            member = DomainMember(
+                domain_id=domain_id,
+                user_id=user_id,
+                role_id=int(viewer_role.id),
+            )
+            db.add(member)
+            await db.flush()
+            domain_member_id = int(member.id)
+            viewer_role_id = int(viewer_role.id)
+            domain_owner_role_id = int(domain_owner_role.id)
+            await db.commit()
+
+        async with open_bypass_session() as stale_db:
+            stale_member = await stale_db.get(DomainMember, domain_member_id)
+            assert stale_member is not None and stale_member.role_id == viewer_role_id
+            async with open_bypass_session() as other_db:
+                other = await other_db.get(DomainMember, domain_member_id)
+                assert other is not None
+                other.role_id = domain_owner_role_id
+                await other_db.commit()
+            with pytest.raises(ConflictError, match="最后一位负责人"):
+                await onboarding_service.upsert_domain_member(
+                    stale_db,
+                    domain_id=domain_id,
+                    user_id=user_id,
+                    role_id=viewer_role_id,
+                    actor=global_actor,
+                )
+            await stale_db.rollback()
+    finally:
+        async with open_bypass_session() as db:
+            if project_id is not None:
+                await db.execute(
+                    delete(ProjectMember).where(ProjectMember.project_id == project_id)
+                )
+                await db.execute(delete(Project).where(Project.id == project_id))
+            if domain_id is not None:
+                await db.execute(
+                    delete(DomainMember).where(DomainMember.domain_id == domain_id)
+                )
+                await db.execute(
+                    delete(AgentDomain).where(AgentDomain.id == domain_id)
+                )
+            if user_id is not None:
+                await db.execute(
+                    delete(ProjectMember).where(ProjectMember.user_id == user_id)
+                )
+                await db.execute(
+                    delete(DomainMember).where(DomainMember.user_id == user_id)
+                )
+                await db.execute(
+                    delete(sys_user_role).where(sys_user_role.c.user_id == user_id)
+                )
+                await db.execute(delete(SysUser).where(SysUser.id == user_id))
+            await db.commit()

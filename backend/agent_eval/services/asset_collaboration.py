@@ -230,7 +230,7 @@ def _apply_credential_patch(
 def _encrypt_auth_tree(node: Any) -> Any:
     """外部底座鉴权树：敏感字面量统一 Fernet 加密，保留结构。"""
     from agent_eval.core.crypto import encrypt_value
-    from agent_eval.core.secret_masker import is_sensitive_key
+    from agent_eval.core.secret_masker import is_sensitive_credential_key
 
     if isinstance(node, dict):
         result: dict[str, Any] = {}
@@ -238,7 +238,7 @@ def _encrypt_auth_tree(node: Any) -> Any:
             key_str = str(key)
             if isinstance(value, (dict, list)):
                 result[key_str] = _encrypt_auth_tree(value)
-            elif is_sensitive_key(key_str) and value not in (None, "", "***"):
+            elif is_sensitive_credential_key(key_str) and value not in (None, "", "***"):
                 result[f"{key_str}_encrypted"] = encrypt_value(str(value))
             else:
                 result[key_str] = value
