@@ -260,15 +260,31 @@ _DATE_YMD_RE = re.compile(
     r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)\s*日?"
 )
 _DATE_YM_RE = re.compile(r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})(?!\d)\s*月?")
+_DATE_YMD_LIKE_TAIL_RE = re.compile(r"^\s*(?:[-/.]|月)\s*(\d+)")
 
 
 def _canonical_dates(text: str) -> set[str]:
     """把文本中的常见日期/账期写法（如 2025年3月5日 / 2025/3/5 / 2025-03-05）归一化为标准 ISO 串。"""
     normalized = normalize_date_text(text)
     found: set[str] = set()
+    full_dates: set[str] = set()
     for y, m, d in _DATE_YMD_RE.findall(normalized):
-        found.add(f"{int(y):04d}-{int(m):02d}-{int(d):02d}")
-    for y, m in _DATE_YM_RE.findall(normalized):
+        canonical = f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+        full_dates.add(canonical)
+        found.add(canonical)
+    # 有效完整日期的年月前缀仍保留（供仅期望 YYYY-MM 的事实匹配）。
+    for canonical in full_dates:
+        found.add(canonical[:7])
+    for match in _DATE_YM_RE.finditer(normalized):
+        y, m = match.group(1), match.group(2)
+        tail = normalized[match.end():]
+        tail_match = _DATE_YMD_LIKE_TAIL_RE.match(tail)
+        if tail_match is not None:
+            # 后接数字段：仅当该段本身是合法日期起点（区间如 2025-03-2025-04）才保留，
+            # 否则属于 malformed 超长日串（如 2025-03-051），不得切片出假账期。
+            digit_start = match.end() + tail_match.start(1)
+            if _DATE_YM_RE.match(normalized, digit_start) is None:
+                continue
         found.add(f"{int(y):04d}-{int(m):02d}")
     return found
 
@@ -296,8 +312,12 @@ def _match_date(
         answer_canonical.update(_canonical_dates(item))
     hit = (
         expected in dates
-        or (bool(normalized_expected) and normalized_expected in normalize_text(answer))
         or bool(expected_canonical and expected_canonical.issubset(answer_canonical))
+        or (
+            not expected_canonical
+            and bool(normalized_expected)
+            and normalized_expected in normalize_text(answer)
+        )
     )
     return FactOutcome(
         fact_id=fact.id,
@@ -413,12 +433,17 @@ def match_banned(
         # 仅比较完整日期（年月日）：年月前缀相同不算命中（2025-03-05 ≠ 2025-03-06）
         normalized_expected = normalize_text(str(fact.value))
         expected_full = _full_dates(str(fact.value))
+        expected_canonical = _canonical_dates(str(fact.value))
         text_full = _full_dates(text)
         if expected_full:
             if expected_full & text_full:
                 return str(fact.value)
-        elif _canonical_dates(str(fact.value)) & _canonical_dates(text):
+        elif expected_canonical and expected_canonical & _canonical_dates(text):
             return str(fact.value)
+        # 已识别为日期的事实不得再走原始子串兜底，否则 2025-03-051/12025-03-05
+        # 会被误判为包含 2025-03-05。
+        if expected_full or expected_canonical:
+            return None
         if normalized_expected and normalized_expected in normalize_text(text):
             return str(fact.value)
         return None
