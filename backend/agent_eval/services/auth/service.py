@@ -1678,6 +1678,8 @@ async def unlock_user(
 ) -> SysUser:
     user = await get_user(db, user_id)
     await _ensure_can_manage_target_user(db, actor, user.id)
+    # 统一先锁并刷新 SysUser 行，避免并发停用（DISABLED）被解锁 TOCTOU 复活。
+    await _lock_user_rows_for_update(db, [int(user.id)])
     if user.status == UserStatus.DISABLED.value:
         # 解锁只恢复「锁定」语义；禁用是管理员的明确处置，需走「编辑账号
         # 状态」恢复，不能被解锁接口绕过复活。

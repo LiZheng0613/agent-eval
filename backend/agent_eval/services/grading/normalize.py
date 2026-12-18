@@ -237,7 +237,14 @@ def _normalize_for_token_match_with_index(text: str | None) -> tuple[str, list[i
     for index, char in enumerate(str(text)):
         if _is_invisible_char(char):
             continue
-        folded = "-" if char == "\u2212" else _fold_char(char)
+        # 中文全角逗号 U+FF0C（，）是子句分隔符而非英文千分位逗号，绝不得 NFKC 折叠为 ASCII `,`，
+        # 否则 "分别是10，200和300" 会被数字正则粘连为 10200。
+        if char == "\u2212":
+            folded = "-"
+        elif char == "\uff0c":
+            folded = char
+        else:
+            folded = _fold_char(char)
         if _is_invisible_char(folded):
             continue
         lowered = folded.lower()
@@ -396,9 +403,12 @@ def _normalize_with_index(text: str) -> tuple[str, list[int]]:
     chars: list[str] = []
     index_map: list[int] = []
     for index, char in enumerate(str(text or "")):
-        if _is_ignorable_char(char):
+        # 与 normalize_text 同口径：先 NFKC 折叠再判可忽略，避免全角 ．/－/＿/％/＠/＃
+        # 在折叠前被丢弃导致 MustNot 绕过或 set/text 漏判。
+        folded = _fold_char(char)
+        if _is_ignorable_char(folded):
             continue
-        lowered = _fold_char(char).lower()
+        lowered = folded.lower()
         if len(lowered) == 1:
             chars.append(lowered)
             index_map.append(index)
@@ -552,6 +562,26 @@ def contains_any_unnegated(
             if not _raw_prefix_is_negated(raw, raw_index):
                 return term_text
             start = index + 1
+        # 若目标词本身不含保留标点（如 "含税"），进一步剥离词间插入的破折号/连字符
+        # （如 "含－税" / "含-税"），同时保留含标点词（如 "user@corp.com" / "5%"）的精确匹配。
+        if not any(ch in _KEEP_PUNCTUATION for ch in norm_term):
+            stripped_chars: list[str] = []
+            stripped_map: list[int] = []
+            for ch, raw_idx in zip(normalized_text, index_map, strict=True):
+                if ch in _KEEP_PUNCTUATION:
+                    continue
+                stripped_chars.append(ch)
+                stripped_map.append(raw_idx)
+            stripped_text = "".join(stripped_chars)
+            start = 0
+            while True:
+                index = stripped_text.find(norm_term, start)
+                if index < 0:
+                    break
+                raw_index = stripped_map[index] if stripped_map else 0
+                if not _raw_prefix_is_negated(raw, raw_index):
+                    return term_text
+                start = index + 1
     return None
 
 

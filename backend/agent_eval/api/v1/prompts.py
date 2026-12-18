@@ -1003,9 +1003,17 @@ async def create_version(
             await _commit_with_deadlock_guard(
                 db, message="Prompt 版本并发冲突，请刷新后重试"
             )
+            cache_project_id = locked.project_id if target.scope == "STAGE" else None
+            cache_domain_id = locked.domain_id if target.scope == "DOMAIN" else None
+            cache_platform = target.scope == "PLATFORM"
         except IntegrityError as exc:
             await db.rollback()
             raise ConflictError("Prompt 版本并发冲突，请刷新后重试") from exc
+    await bump_l2_cache_epochs(
+        project_id=cache_project_id,
+        domain_id=cache_domain_id,
+        platform=cache_platform,
+    )
     return response_snapshot
 
 

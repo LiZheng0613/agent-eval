@@ -1764,10 +1764,18 @@ async def update_domain_member_api(
     if member is None or member.domain_id != domain_id:
         raise NotFoundError("业务域成员不存在")
     await _assert_not_platform_admin_account(db, await db.get(SysUser, member.user_id), action="调整业务域角色")
-    await upsert_domain_member(db, domain_id=domain_id, user_id=member.user_id, role_id=payload.role_id, actor=user, action="domain.member_role_changed")
+    member = await upsert_domain_member(
+        db,
+        domain_id=domain_id,
+        user_id=member.user_id,
+        role_id=payload.role_id,
+        actor=user,
+        action="domain.member_role_changed",
+        allow_create=False,
+    )
     completed_approvals = list(getattr(member, "_completed_approvals", []) or [])
     role_downgraded = bool(getattr(member, "_role_downgraded", False))
-    await sync_tokens_after_membership_change(db, member.user_id, reason="domain_member_role_changed")
+    # upsert_domain_member 已在锁内完成 PAT 收敛（sync_tokens_after_membership_change），不再重复调用。
     # R2-A07：仅权限集合缩减（降权）递增 token_version；纯升权保持旧会话有效。
     if role_downgraded:
         await db.execute(

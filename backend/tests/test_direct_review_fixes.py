@@ -456,3 +456,239 @@ async def test_final_review_abort_terminal_alignment_runs_before_db_commit(
     await sched.abort(77)
 
     assert events == ["redis.transition:FINISHED", "db.commit"]
+
+
+# ---------------------------------------------------------------------------
+# Committer Full-Branch Review Regression Tests (post-20f5c44)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_committer_sse_plain_text_markdown_brackets_do_not_flip_saw_json() -> None:
+    """纯文本 SSE 流中的 Markdown 标记 [1] / [] 不得将流切入 JSON 模式导致后续帧报错。"""
+    import time
+
+    from agent_eval.services.adapter.sse import consume_sse
+
+    class _FakeStream:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def aiter_bytes(self):
+            for chunk in self._chunks:
+                yield chunk
+
+    stream = _FakeStream(
+        [
+            b"data: \xe6\xa0\xb9\xe6\x8d\xae\xe6\x96\x87\xe6\xa1\xa3\n\n",
+            b"data: [1]\n\n",
+            b"data: \xe6\x89\x80\xe8\xbf\xb0\xef\xbc\x8c\xe7\xad\x94\xe6\xa1\x88\xe5\xa6\x82\xe4\xb8\x8b\n\n",
+            b"data: []\n\n",
+            b"data: \xe7\xbb\x93\xe6\x9d\x9f\n\n",
+        ]
+    )
+    res = await consume_sse(stream, time.perf_counter())
+    assert res.malformed_frames == 0
+    assert "根据文档" in res.content
+    assert "[1]" in res.content
+    assert "所述，答案如下" in res.content
+    assert "结束" in res.content
+
+
+def test_committer_normalize_fullwidth_punctuation_and_chinese_comma_numbers() -> None:
+    """_normalize_with_index 保留全角标点不绕过 MustNot；中文全角逗号不粘连相邻数字。"""
+    from decimal import Decimal
+
+    from agent_eval.schemas.case import FactAtom
+    from agent_eval.services.grading.matchers import match_banned
+    from agent_eval.services.grading.normalize import (
+        contains_any_unnegated,
+        iter_unnegated_numbers,
+    )
+
+    assert (
+        match_banned(
+            FactAtom(id="x", kind="text", value="user@corp.com"),
+            "联系 user＠corp．com",
+        )
+        is not None
+    )
+    assert contains_any_unnegated("税率5％", ["5%"]) == "5%"
+    assert iter_unnegated_numbers("分别是10，200和300") == [
+        Decimal(10),
+        Decimal(200),
+        Decimal(300),
+    ]
+    assert contains_any_unnegated("分别是10，20", ["1020"]) is None
+    assert iter_unnegated_numbers("金额 10,200 元") == [Decimal(10200)]
+
+
+def test_committer_strict_value_equal_int_float_vs_bool() -> None:
+    """strict_value_equal 允许 10 == 10.0，同时严格拒绝 1 == True / 0 == False。"""
+    from agent_eval.services.case_workbench.fields import strict_value_equal
+
+    assert strict_value_equal(1, 1.0) is True
+    assert strict_value_equal({"score": 10}, {"score": 10.0}) is True
+    assert strict_value_equal([1, 2.0], [1.0, 2]) is True
+    assert strict_value_equal(1, True) is False
+    assert strict_value_equal(0, False) is False
+    assert strict_value_equal(1.0, True) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch", ["local", "remote"])
+async def test_committer_abort_local_and_remote_transition_redis_before_commit(
+    branch: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """scheduler.abort 分支 1/2 必须在 db.commit 释放行锁前条件写入 Redis ABORTING。"""
+    import contextlib
+
+    from agent_eval.core.control_store import control_store
+    from agent_eval.services.engine import scheduler as sched_mod
+
+    events: list[str] = []
+    fake_task = SimpleNamespace(
+        id=88,
+        status="RUNNING",
+        control_state="RUNNING",
+        schedule_type="IMMEDIATE",
+        schedule_source_id=None,
+        repeat_rounds=1,
+        schedule_active=True,
+    )
+
+    class _FakeDb:
+        async def scalar(self, _stmt):
+            return fake_task
+
+        async def commit(self) -> None:
+            events.append("db.commit")
+
+        async def rollback(self) -> None:
+            events.append("db.rollback")
+
+    @contextlib.asynccontextmanager
+    async def _fake_session_local():
+        yield _FakeDb()
+
+    async def _fake_get_state(_tid):
+        return "RUNNING"
+
+    async def _fake_transition(_tid, target, *, expected):
+        events.append(f"redis.transition:{target}")
+        return True
+
+    async def _fake_acquire_lock(_name, _tok, _ttl):
+        return False
+
+    async def _fake_publish(_self, _task):
+        events.append("publish")
+
+    monkeypatch.setattr(sched_mod, "SessionLocal", _fake_session_local)
+    monkeypatch.setattr(control_store, "get_state", _fake_get_state)
+    monkeypatch.setattr(control_store, "transition", _fake_transition)
+    monkeypatch.setattr(control_store, "acquire_lock", _fake_acquire_lock)
+    monkeypatch.setattr(sched_mod.BatchScheduler, "_publish_status", _fake_publish)
+
+    sched = sched_mod.BatchScheduler()
+    if branch == "local":
+        sched._workers[88] = SimpleNamespace(done=lambda: False)  # type: ignore[assignment]
+    await sched.abort(88)
+    assert events == ["redis.transition:ABORTING", "db.commit", "publish"], branch
+
+
+@pytest.mark.asyncio
+async def test_committer_unlock_user_locks_and_rejects_concurrently_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """unlock_user 必须先锁并刷新 SysUser，防止复活并发已停用的 DISABLED 账号。"""
+    from agent_eval.core.exceptions import ConflictError
+    from agent_eval.models.enums import UserStatus
+    from agent_eval.services.auth import service as auth_service
+
+    user_obj = SimpleNamespace(
+        id=19,
+        username="u19",
+        display_name="U19",
+        status=UserStatus.LOCKED.value,
+        token_version=1,
+    )
+    locked_ids: list[list[int]] = []
+
+    async def _fake_get_user(_db, _uid):
+        return user_obj
+
+    async def _fake_manage(_db, _actor, _uid):
+        return None
+
+    async def _fake_lock(_db, uids, **_kw):
+        locked_ids.append(list(uids))
+        user_obj.status = UserStatus.DISABLED.value
+
+    monkeypatch.setattr(auth_service, "get_user", _fake_get_user)
+    monkeypatch.setattr(auth_service, "_ensure_can_manage_target_user", _fake_manage)
+    monkeypatch.setattr(auth_service, "_lock_user_rows_for_update", _fake_lock)
+
+    with pytest.raises(ConflictError, match="账号已被禁用"):
+        await auth_service.unlock_user(
+            SimpleNamespace(),  # type: ignore[arg-type]
+            user_id=19,
+            actor=CurrentUser(
+                id=1,
+                username="admin",
+                display_name="Admin",
+                roles=frozenset({"SYSTEM_ADMIN"}),
+                permissions=frozenset(),
+                is_admin=True,
+            ),
+        )
+    assert locked_ids == [[19]]
+
+
+@pytest.mark.asyncio
+async def test_committer_streaming_excel_section_font_and_batch_trace_reset(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """流式 Excel 分节标题使用深色 SECTION_FONT；批量冷盘清场单次遍历删除全部目标文件。"""
+    from openpyxl import Workbook, load_workbook
+
+    from agent_eval.core.config import settings
+    from agent_eval.services.io.execution_excel import SECTION_FONT
+    from agent_eval.services.io.streaming_excel import _append_overview
+    from agent_eval.services.storage.trace_store import (
+        JOURNAL_SUFFIX,
+        SECRETS_SUFFIX,
+        TRACE_SUFFIX,
+        TraceFileStore,
+    )
+
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet("概览")
+    _append_overview(ws, [("汇总", [("指标", 1)])])
+    out_xlsx = tmp_path / "overview.xlsx"
+    wb.save(out_xlsx)
+    wb.close()
+
+    loaded = load_workbook(out_xlsx)
+    try:
+        header_cell = loaded["概览"]["A1"]
+        assert header_cell.font.color.rgb.endswith(SECTION_FONT.color.rgb[-6:])
+    finally:
+        loaded.close()
+
+    monkeypatch.setattr(settings, "trace_storage_dir", str(tmp_path))
+    store = TraceFileStore()
+    sub = tmp_path / "p_99" / "2026-12"
+    sub.mkdir(parents=True)
+    for eid in (101, 102):
+        (sub / f"exec_{eid}{TRACE_SUFFIX}").write_bytes(b"a")
+        (sub / f"exec_{eid}{JOURNAL_SUFFIX}").write_bytes(b"b")
+        (sub / f"exec_{eid}{SECRETS_SUFFIX}").write_bytes(b"c")
+    keep = sub / f"exec_999{TRACE_SUFFIX}"
+    keep.write_bytes(b"keep")
+
+    removed = await store.reset_execution_traces_batch(project_id=99, execution_ids=[101, 102])
+    assert removed == 6
+    assert keep.exists() is True

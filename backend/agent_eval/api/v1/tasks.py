@@ -299,35 +299,45 @@ async def _purge_task_executions(
 
 async def _cleanup_purged_traces(targets: list[dict[str, Any]]) -> None:
     """SR-14：事务提交成功后清理冷盘 Trace / journal / .secrets.enc（失败仅告警）。"""
+    missing_ref_groups: dict[tuple[int, str | None, str | None], list[int]] = {}
     for item in targets:
         project_id = int(item["project_id"])
         execution_id = int(item["execution_id"])
         trace_ref = item.get("trace_ref")
         task_id = int(item["task_id"])
-        try:
-            if trace_ref:
+        if trace_ref:
+            try:
                 await trace_store.delete_execution_trace(
                     project_id=project_id,
                     ref=str(trace_ref),
                     domain_code=item.get("domain_code"),
                     stage=item.get("stage"),
                 )
-            else:
-                # trace_blob_ref 缺失的历史行按执行 id 兜底扫描清理。
-                await trace_store.reset_execution_trace(
-                    project_id=project_id,
-                    execution_id=execution_id,
-                    trace_ref=None,
-                    domain_code=item.get("domain_code"),
-                    stage=item.get("stage"),
-                    task_id=task_id,
+            except Exception:
+                logger.warning(
+                    "删除任务时清理冷盘 Trace 失败 task=%s execution=%s ref=%s",
+                    task_id,
+                    execution_id,
+                    trace_ref,
+                    exc_info=True,
                 )
+        else:
+            key = (project_id, item.get("domain_code"), item.get("stage"))
+            missing_ref_groups.setdefault(key, []).append(execution_id)
+
+    for (project_id, domain_code, stage), exec_ids in missing_ref_groups.items():
+        try:
+            await trace_store.reset_execution_traces_batch(
+                project_id=project_id,
+                execution_ids=exec_ids,
+                domain_code=domain_code,
+                stage=stage,
+            )
         except Exception:
             logger.warning(
-                "删除任务时清理冷盘 Trace 失败 task=%s execution=%s ref=%s",
-                task_id,
-                execution_id,
-                trace_ref,
+                "删除任务时批量清理无引用冷盘 Trace 失败 project=%s count=%d",
+                project_id,
+                len(exec_ids),
                 exc_info=True,
             )
 

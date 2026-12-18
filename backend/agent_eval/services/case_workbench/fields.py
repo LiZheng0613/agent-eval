@@ -43,7 +43,15 @@ _FIELD_CATALOG_LOCK_KEY = 811_733
 
 
 def strict_value_equal(left: Any, right: Any) -> bool:
-    """SR-17：递归严格类型相等比较，杜绝 ``1 == True`` / ``0 == False`` 绕过校验。"""
+    """SR-17：递归严格类型相等比较，杜绝 ``1 == True`` / ``0 == False`` 绕过校验。
+
+    允许 JSON/Excel 常见数值表示等价（``10 == 10.0``），避免 ``batch_fields`` 静默脏写
+    与 Excel ``NUMBER`` 字段往返误报差异。
+    """
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
     if type(left) is not type(right):
         return False
     if isinstance(left, dict):

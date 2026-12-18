@@ -1351,6 +1351,7 @@ async def upsert_domain_member(
     actor: CurrentUser,
     action: str = "domain.member_upsert",
     allow_update: bool = True,
+    allow_create: bool = True,
 ) -> DomainMember:
     # A1-06：全局顺序 SysUser → Domain/Project → Token → Invite → Approval。
     await lock_user_rows_for_update(db, int(user_id))
@@ -1372,6 +1373,8 @@ async def upsert_domain_member(
     await _assert_grantable_domain_role(db, actor, domain.id, role)
     if member is not None and not allow_update:
         raise ConflictError("该用户已是业务域成员，请通过修改角色接口调整")
+    if member is None and not allow_create:
+        raise NotFoundError("业务域成员不存在")
     before_role: str | None = None
     before_role_id: int | None = None
     role_downgraded = False

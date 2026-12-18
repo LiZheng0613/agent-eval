@@ -1566,6 +1566,60 @@ class TraceFileStore:
             )
         return removed
 
+    async def reset_execution_traces_batch(
+        self,
+        *,
+        project_id: int,
+        execution_ids: list[int],
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> int:
+        """按项目目录单次遍历批量清理无 ``trace_blob_ref`` 的冷盘文件（O(M) 替代 O(3*N*M)）。"""
+        if not execution_ids:
+            return 0
+        return await asyncio.to_thread(
+            self._reset_batch_sync,
+            project_id,
+            execution_ids,
+            domain_code,
+            stage,
+        )
+
+    def _reset_batch_sync(
+        self,
+        project_id: int,
+        execution_ids: list[int],
+        domain_code: str | None,
+        stage: str | None,
+    ) -> int:
+        wanted: set[str] = set()
+        for eid in execution_ids:
+            uid = int(eid)
+            wanted.add(f"exec_{uid}{TRACE_SUFFIX}")
+            wanted.add(f"exec_{uid}{JOURNAL_SUFFIX}")
+            wanted.add(f"exec_{uid}{SECRETS_SUFFIX}")
+        if not wanted:
+            return 0
+        removed = 0
+        for root in self._project_roots(
+            project_id, domain_code=domain_code, stage=stage
+        ):
+            if not root.exists():
+                continue
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for name in filenames:
+                    if name not in wanted:
+                        continue
+                    path = Path(dirpath) / name
+                    try:
+                        path.unlink()
+                        removed += 1
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        logger.warning("批量清场删除 Trace 文件失败 path=%s: %s", path, exc)
+        return removed
+
     @staticmethod
     def _secrets_path_for_trace(path: Path) -> Path | None:
         """由主轨迹路径推导同级 ``.secrets.enc`` 旁路文件路径。"""

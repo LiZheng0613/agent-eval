@@ -658,7 +658,7 @@ def _build_triage_expressions(
         (
             and_(
                 ExecutionRecord.manual_issue_type.is_not(None),
-                ExecutionRecord.manual_issue_type != "",
+                _sql_trimmed(ExecutionRecord.manual_issue_type) != "",
             ),
             ExecutionRecord.manual_issue_type,
         ),
@@ -666,7 +666,7 @@ def _build_triage_expressions(
             and_(
                 triage_exists,
                 CaseTriage.issue_type.is_not(None),
-                CaseTriage.issue_type != "",
+                _sql_trimmed(CaseTriage.issue_type) != "",
             ),
             CaseTriage.issue_type,
         ),
@@ -686,14 +686,14 @@ def _build_triage_expressions(
         (
             and_(
                 ExecutionRecord.error_kind.is_not(None),
-                ExecutionRecord.error_kind != "",
+                _sql_trimmed(ExecutionRecord.error_kind) != "",
             ),
             ExecutionRecord.error_kind,
         ),
         (
             and_(
                 ExecutionRecord.status.is_not(None),
-                ExecutionRecord.status != "",
+                _sql_trimmed(ExecutionRecord.status) != "",
             ),
             ExecutionRecord.status,
         ),
@@ -1752,20 +1752,20 @@ async def bulk_triage(
     if payload.action == "assign":
         if payload.strategy == "BALANCE":
             load = {username: 0 for username in members}
+            # 统一使用 LEFT JOIN + 虚拟自动分派口径（同 triage_assignees），
+            # 避免尚未物化 case_triage 的自动分派失败项在 BALANCE 中被低估为 0 负载。
+            expr = _build_triage_expressions(members, now())
             current = (
                 await db.execute(
-                    select(CaseTriage.assignee, func.count())
-                    .join(ExecutionRecord, ExecutionRecord.id == CaseTriage.execution_id)
+                    _triage_joined(select(expr.assignee, func.count()))
                     .where(
-                        CaseTriage.task_id == task_id,
-                        CaseTriage.stage.in_(OPEN_STAGES),
-                        CaseTriage.assignee.is_not(None),
+                        ExecutionRecord.task_id == task_id,
                         ExecutionRecord.status.in_(TRIAGE_STATUSES),
-                        # A3-08：BALANCE 负载与可写行统一按作用域最新失败口径统计
-                        # （计入跨环境未关闭项，而非仅全局每用例最新终态）。
-                        CaseTriage.execution_id.in_(_latest_scope_triage_subquery(task_id)),
+                        ExecutionRecord.id.in_(_latest_scope_triage_subquery(task_id)),
+                        expr.stage.in_(OPEN_STAGES),
+                        expr.assignee.is_not(None),
                     )
-                    .group_by(CaseTriage.assignee)
+                    .group_by(expr.assignee)
                 )
             ).all()
             for username, count in current:

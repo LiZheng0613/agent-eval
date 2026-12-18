@@ -46,6 +46,7 @@ from agent_eval.services.io.execution_excel import (
     OWNERSHIP_OPTIONS,
     RESULT_KEY_COLUMNS,
     ROOT_CAUSE_LABELS,
+    SECTION_FONT,
     STATUS_FILLS,
     TASK_RESULT_COLUMNS,
     WRAP_ALIGNMENT,
@@ -116,7 +117,9 @@ def _append_overview(worksheet: Any, sections: list[tuple[str, list[tuple[str, A
     worksheet.column_dimensions["A"].width = 32
     worksheet.column_dimensions["B"].width = 92
     for title, pairs in sections:
-        worksheet.append([_cell(worksheet, title, header=True, fill=PatternFill("solid", fgColor="E0E7FF"))])
+        worksheet.append(
+            [_cell(worksheet, title, font=SECTION_FONT, fill=PatternFill("solid", fgColor="E0E7FF"))]
+        )
         for label, value in pairs:
             worksheet.append([_cell(worksheet, label, font=Font(bold=True, size=10)), _cell(worksheet, value)])
 
@@ -438,57 +441,57 @@ async def write_case_history_workbook(
 ) -> None:
     """单用例历史执行的大数据量 write-only 工作簿。"""
     workbook = Workbook(write_only=True)
-    overview = workbook.create_sheet("执行概览")
-    detail = workbook.create_sheet("历史执行明细")
-    notes = workbook.create_sheet("口径说明")
-
-    _write_header(detail, list(CASE_HISTORY_COLUMNS))
-    hyperlinks = {
-        "执行号": exec_url_builder(base_url) if base_url else None,
-        "Trace UID": trace_url_builder(base_url) if base_url else None,
-    }
-    links = {key: value for key, value in hyperlinks.items() if value}
-
-    row_count = 0
-    history_columns = list(CASE_HISTORY_COLUMNS)
-    stats_accumulator = CaseHistoryStatsAccumulator()
-
-    def _flush_history_batch(batch: list[dict[str, Any]]) -> None:
-        nonlocal row_count
-        for row in batch:
-            row_count += 1
-            stats_accumulator.add(row)
-            # 列顺序与 CASE_HISTORY_COLUMNS 一致；序号由导出位置生成。
-            values = [
-                index if key == "seq" else row.get(key)
-                for index, (key, _label, _width) in enumerate(history_columns, start=1)
-            ]
-            values[0] = row_count
-            _append_row(detail, history_columns, values, hyperlinks=links)
-
-    pending: list[dict[str, Any]] = []
-    async for row in rows:
-        pending.append(row)
-        if len(pending) >= 200:
-            batch = pending
-            pending = []
-            await asyncio.to_thread(_flush_history_batch, batch)
-    if pending:
-        await asyncio.to_thread(_flush_history_batch, pending)
-
-    stats = stats_accumulator.result()
-    _append_overview(
-        overview,
-        _case_overview_sections(
-            case,
-            stats,
-            exported_by=exported_by,
-            exported_at=exported_at,
-            include_sandbox=include_sandbox,
-        ),
-    )
-    _append_overview(notes, case_history_notes_sections())
     try:
+        overview = workbook.create_sheet("执行概览")
+        detail = workbook.create_sheet("历史执行明细")
+        notes = workbook.create_sheet("口径说明")
+
+        _write_header(detail, list(CASE_HISTORY_COLUMNS))
+        hyperlinks = {
+            "执行号": exec_url_builder(base_url) if base_url else None,
+            "Trace UID": trace_url_builder(base_url) if base_url else None,
+        }
+        links = {key: value for key, value in hyperlinks.items() if value}
+
+        row_count = 0
+        history_columns = list(CASE_HISTORY_COLUMNS)
+        stats_accumulator = CaseHistoryStatsAccumulator()
+
+        def _flush_history_batch(batch: list[dict[str, Any]]) -> None:
+            nonlocal row_count
+            for row in batch:
+                row_count += 1
+                stats_accumulator.add(row)
+                # 列顺序与 CASE_HISTORY_COLUMNS 一致；序号由导出位置生成。
+                values = [
+                    index if key == "seq" else row.get(key)
+                    for index, (key, _label, _width) in enumerate(history_columns, start=1)
+                ]
+                values[0] = row_count
+                _append_row(detail, history_columns, values, hyperlinks=links)
+
+        pending: list[dict[str, Any]] = []
+        async for row in rows:
+            pending.append(row)
+            if len(pending) >= 200:
+                batch = pending
+                pending = []
+                await asyncio.to_thread(_flush_history_batch, batch)
+        if pending:
+            await asyncio.to_thread(_flush_history_batch, pending)
+
+        stats = stats_accumulator.result()
+        _append_overview(
+            overview,
+            _case_overview_sections(
+                case,
+                stats,
+                exported_by=exported_by,
+                exported_at=exported_at,
+                include_sandbox=include_sandbox,
+            ),
+        )
+        _append_overview(notes, case_history_notes_sections())
         await asyncio.to_thread(workbook.save, path)
     finally:
         with contextlib.suppress(Exception):

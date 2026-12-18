@@ -335,6 +335,8 @@ async def environment_variables_and_debug(
     confirm_token: str | None = None,
 ) -> McpToolResult:
     unmask_confirmed = False
+    if action == "replace_variables":
+        require(payload, "replace_variables 需要 payload（variables 列表）")
     if unmask_required(mask_secrets, action):
         # MCP-08 / R3-A15：关闭脱敏必须两阶段确认，且全部动作参数（含 payload）
         # 纳入确认指纹，篡改入参不可复用票据。

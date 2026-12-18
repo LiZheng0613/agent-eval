@@ -1057,14 +1057,37 @@ class BatchScheduler:
                     ):
                         task.schedule_active = False
                     task.control_state = ControlState.ABORTING.value
-                    await db.commit()
+                    # 持行锁期间条件写入 Redis ABORTING，避免先 commit 释放行锁后覆盖并发 resume 的新 RUNNING。
+                    previous_state = await control_store.get_state(task_id)
+                    transitioned = await control_store.transition(
+                        task_id,
+                        ControlState.ABORTING.value,
+                        expected={None, "RUNNING", "ABORTING"},
+                    )
+                    try:
+                        await db.commit()
+                    except Exception:
+                        await db.rollback()
+                        if transitioned and previous_state != ControlState.ABORTING.value:
+                            try:
+                                if previous_state is None:
+                                    await control_store.clear_if_state(
+                                        task_id, expected=ControlState.ABORTING.value
+                                    )
+                                else:
+                                    await control_store.transition(
+                                        task_id,
+                                        previous_state,
+                                        expected={ControlState.ABORTING.value},
+                                    )
+                            except Exception:
+                                logger.warning(
+                                    "abort(local) DB 提交失败后恢复控制面失败 task=%s",
+                                    task_id,
+                                    exc_info=True,
+                                )
+                        raise
                     await self._publish_status(task)
-                # DB 已确认非终态并写入 ABORTING 后才同步 Redis；条件迁移不覆盖并发终态。
-                await control_store.transition(
-                    task_id,
-                    ControlState.ABORTING.value,
-                    expected={None, "RUNNING", "ABORTING"},
-                )
                 logger.info("任务终止指令已下发 task=%s", task_id)
                 return
 
@@ -1107,12 +1130,36 @@ class BatchScheduler:
                         ):
                             task.schedule_active = False
                         task.control_state = ControlState.ABORTING.value
-                        await db.commit()
-                        await control_store.transition(
+                        # 持行锁期间条件写入 Redis ABORTING，杜绝释放行锁后 ABA 覆盖新 resume RUNNING。
+                        previous_state = await control_store.get_state(task_id)
+                        transitioned = await control_store.transition(
                             task_id,
                             ControlState.ABORTING.value,
                             expected={None, "RUNNING", "ABORTING"},
                         )
+                        try:
+                            await db.commit()
+                        except Exception:
+                            await db.rollback()
+                            if transitioned and previous_state != ControlState.ABORTING.value:
+                                try:
+                                    if previous_state is None:
+                                        await control_store.clear_if_state(
+                                            task_id, expected=ControlState.ABORTING.value
+                                        )
+                                    else:
+                                        await control_store.transition(
+                                            task_id,
+                                            previous_state,
+                                            expected={ControlState.ABORTING.value},
+                                        )
+                                except Exception:
+                                    logger.warning(
+                                        "abort(remote) DB 提交失败后恢复控制面失败 task=%s",
+                                        task_id,
+                                        exc_info=True,
+                                    )
+                            raise
                         await self._publish_status(task)
                     else:
                         await db.commit()

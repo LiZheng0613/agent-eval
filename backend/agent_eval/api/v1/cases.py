@@ -1015,6 +1015,8 @@ async def create_case(
     _enforce_case_workflow_rbac(user, data, explicit_fields=payload.model_fields_set)
     await _validate_references(db, data, user=user)
     _validate_strategy(data)
+    if str(data.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
+        data["dataset_version"] = None
     ensure_review_gate(data)
     case = TestCase(**data)
     current_pid = current_project_id()
@@ -1586,6 +1588,8 @@ async def import_cases(
                     user=user,
                 )
                 _validate_strategy(data)
+                if str(data.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
+                    data["dataset_version"] = None
                 ensure_review_gate(data)
                 case = TestCase(**data)
                 current_pid = current_project_id()
@@ -1641,18 +1645,23 @@ async def import_cases(
                     incoming_update_keys = set(incoming_custom_keys)
                     existing_custom = dict(existing.custom_fields or {})
                     coerced_custom = cleaned.get("custom_fields") or {}
-                    for key in custom_values:
-                        if key in active_field_keys:
-                            continue
-                        # SR-17：已软删字段值未变照常放行，Excel 改写则纳入 incoming 拒绝篡改。
-                        if not field_service.strict_value_equal(
-                            existing_custom.get(key), coerced_custom.get(key)
-                        ):
-                            incoming_update_keys.add(key)
                     merged_custom = {
                         **existing_custom,
                         **incoming_custom,
                     }
+                    for key in custom_values:
+                        if key in active_field_keys:
+                            continue
+                        incoming_val = coerced_custom.get(key)
+                        # 与 update_case / batch_fields 同口径：Excel 单元格清空（None）允许删除已软删历史值；
+                        # 保持原值照常放行；改写为其他非空值则纳入 incoming 拒绝篡改。
+                        if incoming_val is None:
+                            merged_custom.pop(key, None)
+                            continue
+                        if not field_service.strict_value_equal(
+                            existing_custom.get(key), incoming_val
+                        ):
+                            incoming_update_keys.add(key)
                     updates["custom_fields"] = (
                         await field_service.validate_custom_fields(
                             db,
@@ -1714,8 +1723,9 @@ async def import_cases(
                     updates["dataset_version"] = None
                     merged["dataset_version"] = None
                     dataset_version_cleared = True
-                # R1-05：无论是否内容变化，最终 review_status 非 APPROVED 一律清空冻结版本。
-                if str(merged.get("review_status") or "APPROVED").upper() != "APPROVED":
+                # R1-05：最终 review_status 为 PENDING / REJECTED 时一律清空冻结版本；
+                # NOT_REQUIRED 沿用 CaseBase 默认 dataset_version="v1"，不因普通编辑误清空。
+                if str(merged.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
                     if (
                         not dataset_version_cleared
                         and existing.dataset_version is not None
@@ -2099,8 +2109,9 @@ async def update_case(
         merged["dataset_version"] = None
         dataset_version_cleared = True
         summary = (summary + "；" if summary else "") + "内容变更，评审结论自动退回待评审"
-    # R1-05：最终状态非 APPROVED（含显式 PENDING / REJECTED）一律不得携带冻结版本。
-    if str(merged.get("review_status") or "APPROVED").upper() != "APPROVED":
+    # R1-05：最终状态为 PENDING / REJECTED 时一律不得携带冻结版本；
+    # NOT_REQUIRED 保持默认 dataset_version="v1"，不因普通字段编辑误清空。
+    if str(merged.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
         if (
             not dataset_version_cleared
             and (

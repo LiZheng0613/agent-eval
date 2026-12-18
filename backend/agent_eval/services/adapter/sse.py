@@ -221,10 +221,14 @@ async def consume_sse(
         try:
             decoded = json.loads(trimmed)
             payloads = [decoded]
-            # 只有结构化 JSON（对象/数组）才将流切入 JSON 严格模式；
-            # 纯文本流中偶然出现数字/布尔/null 等合法 JSON 标量（如 "100" 后接 "元"）
+            # 只有真正的结构化 JSON 帧（dict 或非空 dict 列表）才将流切入 JSON 严格模式；
+            # 纯文本流中偶然出现的标量（"100"/true/null）或 Markdown 引用（"[1]"/"[]"）
             # 不得把后续纯文本帧误判为 malformed JSON。
-            if isinstance(decoded, (dict, list)):
+            if isinstance(decoded, dict) or (
+                isinstance(decoded, list)
+                and bool(decoded)
+                and all(isinstance(item, dict) for item in decoded)
+            ):
                 parsed_structured_json = True
         except (json.JSONDecodeError, ValueError, RecursionError, MemoryError) as exc:
             # SR-10：仅当帧确实呈 JSON 语法特征（本流已解析过结构化 JSON、JSON 结构开头、
@@ -246,7 +250,11 @@ async def consume_sse(
                         try:
                             piece_payload = json.loads(piece)
                             payloads.append(piece_payload)
-                            if isinstance(piece_payload, (dict, list)):
+                            if isinstance(piece_payload, dict) or (
+                                isinstance(piece_payload, list)
+                                and bool(piece_payload)
+                                and all(isinstance(elem, dict) for elem in piece_payload)
+                            ):
                                 parsed_structured_json = True
                         except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
                             malformed_any = True

@@ -707,13 +707,20 @@ async def match_event(
             continue
         prefs, pref_quiet = await _preferences(db, user_id)
         user_subs = subs_by_user.get(user_id, [])
+        # 仅统计站内目标（INBOX / WEBSOCKET）的显式订阅行；纯外部通道（CHANNEL）订阅
+        # 不得意外关闭站内默认 INBOX + WEBSOCKET 通知。
+        in_app_subs = [
+            sub
+            for sub in user_subs
+            if (sub.target_kind or "").upper() in {"INBOX", "WEBSOCKET"}
+        ]
         quiet = in_quiet_hours(pref_quiet, now=current)
 
         for kind in ("INBOX", "WEBSOCKET"):
             best = _best_subscription(
                 [
                     sub
-                    for sub in user_subs
+                    for sub in in_app_subs
                     if (sub.target_kind or "").upper() == kind
                 ],
                 event,
@@ -728,10 +735,9 @@ async def match_event(
                 elif kind == "WEBSOCKET" and prefs.websocket_enabled:
                     _add_delivery(user_id, "WEBSOCKET", None, quiet=quiet)
                 continue
-            # R1-D08：用户对当前事件存在任意显式订阅行即视为已接管配置，未覆盖的
-            # 作用域 / 投递目标不得回退默认 INBOX+WS；即使行作用域匹配但目标未配置，
-            # 也只按显式行投递。
-            if user_subs:
+            # R1-D08：用户对当前事件存在任意站内显式订阅行（INBOX/WEBSOCKET）即视为已接管
+            # 站内配置，未覆盖的作用域/站内目标不回退默认；但纯外部 CHANNEL 订阅不影响站内默认。
+            if in_app_subs:
                 continue
             # R1-A37：完全没有显式订阅行时，按事件定义的事件级默认开关决定是否投递。
             if kind == "INBOX" and prefs.inbox_enabled and defn.default_inbox:
