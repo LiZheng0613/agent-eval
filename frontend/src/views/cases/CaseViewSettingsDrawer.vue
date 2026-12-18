@@ -100,6 +100,7 @@ function onDrawerKeydown(event: KeyboardEvent): void {
     return
   }
   if (event.key !== 'Tab') return
+  if (hasHigherModal()) return
   const nodes = focusableElements()
   if (!nodes.length) {
     event.preventDefault()
@@ -114,7 +115,7 @@ function onDrawerKeydown(event: KeyboardEvent): void {
       event.preventDefault()
       last.focus()
     }
-  } else if (active === last) {
+  } else if (active === last || !drawerRef.value?.contains(active)) {
     event.preventDefault()
     first.focus()
   }
@@ -383,7 +384,6 @@ function setAsDefault(): void {
       aria-modal="true"
       aria-label="视图设置"
       tabindex="-1"
-      @keydown="onDrawerKeydown"
     >
       <header class="case-drawer__head">
         <div>

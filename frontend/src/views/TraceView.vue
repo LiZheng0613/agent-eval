@@ -824,6 +824,7 @@ function connectSocket(id: number): void {
       }
     })
     .catch(() => {
+      if (generation !== socketGeneration) return
       live.value = false
       scheduleReconnect()
       scheduleFallback()

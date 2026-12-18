@@ -136,6 +136,11 @@ const facetDescriptor = computed(
     ) ?? null,
 )
 const facetLabel = computed(() => facetDescriptor.value?.label ?? '分类维度')
+const facetFieldType = computed(() => {
+  const field = effective.value.explorer.facetField
+  if (!field.startsWith('custom:')) return ''
+  return workbench.fields.find((item) => `custom:${item.key}` === field)?.field_type ?? ''
+})
 const orderedColumns = computed(() => {
   const byKey = new Map(workbench.columnCatalog.map((descriptor) => [descriptor.key, descriptor]))
   return effective.value.columns
@@ -618,6 +623,10 @@ async function submitCase(payload: CasePayload): Promise<void> {
     await Promise.all([loadCases(), loadFacets()])
   } catch (exc) {
     if (exc instanceof ApiError && exc.status === 409 && exc.message.includes('回收站')) {
+      if (!canRestoreCase.value) {
+        toast.error('用例编号已被回收站用例占用，请更换编号或联系有回收站权限的成员恢复原用例')
+        return
+      }
       const openTrashNow = await confirm({
         title: '用例编号已被回收站用例占用',
         message: exc.message,
@@ -1794,6 +1803,7 @@ onBeforeUnmount(() => {
       <CaseExplorerSidebar
         :visible="showExplorer"
         :facet-field="effective.explorer.facetField"
+        :facet-field-type="facetFieldType"
         :facet-label="facetLabel"
         :facet-options="facetDescriptor?.options ?? null"
         :items="facets?.items ?? []"
@@ -2317,6 +2327,7 @@ onBeforeUnmount(() => {
       :templates="templates"
       :models="models"
       :fields="fieldDefinitions"
+      :fields-loaded="workbench.fieldsLoaded"
       :saving="saving"
       @submit="submitCase"
     />

@@ -389,13 +389,19 @@ router.beforeEach(async (to) => {
     'ops:platform:read',
   ])
   // 平台级页面仅校验平台权限（受限 PAT 不展示平台管理入口，见 auth.canPlatform）
-  const isPlatformRoute = to.path.startsWith('/admin')
+  const isPlatformRoute =
+    to.path.startsWith('/admin') ||
+    to.path === '/domains' ||
+    to.path.startsWith('/domains/')
+  if (isPlatformRoute && auth.isRestrictedToken) {
+    return { name: 'forbidden' }
+  }
   const hasPermission = isPlatformRoute
     ? (code: string) => auth.canPlatform(code)
     : (code: string) =>
         auth.isAdmin ||
         workspace.can(code) ||
-        (PLATFORM_HYBRID_PERMS.has(code) && auth.can(code))
+        (PLATFORM_HYBRID_PERMS.has(code) && auth.canPlatform(code))
   const requiredPermission = to.meta.permission
   if (typeof requiredPermission === 'string' && !hasPermission(requiredPermission)) {
     return { name: 'forbidden' }

@@ -29,6 +29,9 @@ let manualClose = false
 // N-04：每条连接独立的递增代号，旧 socket 延迟到达的 close / error 回调
 // 只能作用于自己，绝不能清空或覆盖刚建立的新 socket。
 let connectionGeneration = 0
+// SR-26：同一连接周期内 ready(replay_truncated=true) 与紧随其后的 replay_truncated
+// 帧只触发一次 REST 刷新，避免重复拉取。
+let replayTruncatedNotifiedGeneration = -1
 // 组件引用计数：区分「最后一个子组件卸载」与「用户主动登出」。
 let consumerCount = 0
 const MAX_BACKOFF_MS = 30000
@@ -60,18 +63,25 @@ function dispatch(frame: NotificationStreamFrame): void {
       lastDeliveryId = inboxId
     }
   }
+  let duplicateReplayTruncated = false
   if (isReplayTruncatedFrame(frame)) {
-    // 补推窗口被截断：通知消费方通过 REST 收件箱补齐缺失事件与未读数。
-    window.dispatchEvent(
-      new CustomEvent('notifications:replay-truncated', {
-        detail: { missed_count: Number(frame.data?.missed_count ?? 0) },
-      }),
-    )
+    if (replayTruncatedNotifiedGeneration === connectionGeneration) {
+      duplicateReplayTruncated = true
+    } else {
+      replayTruncatedNotifiedGeneration = connectionGeneration
+      // 补推窗口被截断：通知消费方通过 REST 收件箱补齐缺失事件与未读数。
+      window.dispatchEvent(
+        new CustomEvent('notifications:replay-truncated', {
+          detail: { missed_count: Number(frame.data?.missed_count ?? 0) },
+        }),
+      )
+    }
   }
   const unread = currentUnread(frame)
   if (unread !== null) {
     for (const handler of unreadHandlers) handler(unread)
   }
+  if (duplicateReplayTruncated) return
   for (const handler of handlers) handler(frame)
 }
 
@@ -197,6 +207,7 @@ export function lastDelivery(): number | null {
 /** 测试与重连场景下重置游标。 */
 export function resetLastDelivery(): void {
   lastDeliveryId = null
+  replayTruncatedNotifiedGeneration = -1
 }
 
 export function isManualClose(): boolean {

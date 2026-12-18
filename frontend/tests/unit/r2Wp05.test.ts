@@ -95,7 +95,7 @@ test('R2-A18 / R2-A20 / R2-A45 / R2-A46 / R2-D16 前端契约源码断言', () =
 
   const prompts = readFileSync(`${root}views/PromptsView.vue`, 'utf8')
   assert.match(prompts, /TEMPLATE_PAGE_SIZE/)
-  assert.match(prompts, /preserveSelection/)
+  assert.doesNotMatch(prompts, /preserveSelection/)
   assert.match(prompts, /api\.prompts\.rollback/)
   assert.match(prompts, /forked_from_id/)
   const center = readFileSync(`${root}views/components/PromptAssetCenter.vue`, 'utf8')

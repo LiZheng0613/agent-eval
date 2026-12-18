@@ -92,9 +92,7 @@ function toJoinRequestItem(row: ApprovalItem): JoinRequestItem {
     requested_role_code: detail.requested_role_code ? String(detail.requested_role_code) : undefined,
     approved_role_id: detail.approved_role_id ? Number(detail.approved_role_id) : null,
     reason: row.submit_note ?? row.summary,
-    status: (row.status === 'CHANGES_REQUESTED' || row.status === 'STALE'
-      ? 'PENDING'
-      : (row.status as JoinRequestItem['status'])),
+    status: row.status as JoinRequestItem['status'],
     reviewer_id: row.reviewer_id,
     review_comment: row.review_comment,
     reviewed_at: row.reviewed_at,
@@ -113,9 +111,7 @@ function toDomainRegistrationItem(row: ApprovalItem): DomainRegistrationItem {
     stages: Array.isArray(detail.stages) ? (detail.stages as string[]) : ['DEV', 'QA'],
     reason: row.submit_note,
     applicant_id: row.requested_by_id ?? 0,
-    status: row.status === 'CHANGES_REQUESTED' || row.status === 'STALE'
-      ? 'PENDING'
-      : (row.status as DomainRegistrationItem['status']),
+    status: row.status,
     reviewer_id: row.reviewer_id,
     review_comment: row.review_comment,
     reviewed_at: row.reviewed_at,
@@ -416,6 +412,7 @@ export const onboardingApi = {
         calibers: 'caliber',
         models: 'model_config',
         capabilities: 'capability',
+        prompts: 'prompt_template',
         'telemetry-providers': 'telemetry_provider',
       }
       return http.post('/approvals', {

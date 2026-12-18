@@ -6,6 +6,7 @@ const props = withDefaults(
   defineProps<{
     visible: boolean
     facetField: string
+    facetFieldType?: string | null
     facetLabel: string
     items: CaseFacetItem[]
     tags: CaseFacetTagItem[]
@@ -16,8 +17,15 @@ const props = withDefaults(
     facetOptions?: CaseFieldOption[] | null
     loading?: boolean
   }>(),
-  { loading: false, facetOptions: null },
+  { loading: false, facetOptions: null, facetFieldType: null },
 )
+
+/** SR-27：仅 MULTI_SELECT 字段做 JSON 数组 token 归一，避免 TEXT 'foo' 与 '["foo"]' 冲突。 */
+function facetValueToken(value: string): string {
+  return String(props.facetFieldType || '').toUpperCase() === 'MULTI_SELECT'
+    ? normalizeFacetValueToken(value)
+    : value
+}
 
 /** 左侧归类展示字段 label，而不是底层存储值。 */
 function facetValueLabel(value: string): string {
@@ -55,12 +63,12 @@ const emit = defineEmits<{
           class="case-explorer-row"
           :class="{
             'is-active':
-              normalizeFacetValueToken(activeFacetValue) === normalizeFacetValueToken(item.value),
+              facetValueToken(activeFacetValue) === facetValueToken(item.value),
           }"
           @click="
             emit(
               'select-facet',
-              normalizeFacetValueToken(activeFacetValue) === normalizeFacetValueToken(item.value)
+              facetValueToken(activeFacetValue) === facetValueToken(item.value)
                 ? ''
                 : item.value,
             )

@@ -37,6 +37,16 @@ const workspace = useWorkspaceStore()
 const canPublishDomain = computed(
   () => auth.isAdmin || Boolean(workspace.currentProject?.can_manage_domain) || canDomain('domain:asset_write'),
 )
+/** SR-28：按资产作用域统一写权限门控（PLATFORM 仅超管、DOMAIN 需域维护权、STAGE 需项目 prompt:write）。 */
+const canWriteTemplate = computed(() => {
+  const scope = props.template?.scope_type
+  if (scope === 'PLATFORM') return auth.isAdmin
+  if (scope === 'DOMAIN') return canPublishDomain.value
+  return canInProject('prompt:write')
+})
+const canRollbackTemplate = computed(
+  () => canWriteTemplate.value && canInProject('prompt:rollback'),
+)
 
 const versions = computed(() =>
   [...(props.template?.versions ?? [])].sort((a, b) => b.version - a.version),
@@ -96,10 +106,10 @@ watch(
           <p v-if="template.description" class="mt-1 text-xs text-slate-500">{{ template.description }}</p>
         </div>
         <div class="flex flex-wrap gap-2">
-          <button v-if="canInProject('prompt:write')" class="btn-primary btn-xs" @click="emit('sandbox')">沙盒试用</button>
-          <button v-if="canInProject('prompt:write')" class="btn-ghost btn-xs" @click="emit('create-version')">发布新版本</button>
+          <button v-if="canWriteTemplate" class="btn-primary btn-xs" @click="emit('sandbox')">沙盒试用</button>
+          <button v-if="canWriteTemplate" class="btn-ghost btn-xs" @click="emit('create-version')">发布新版本</button>
           <button
-            v-if="template.scope_type !== 'STAGE' && canInProject('prompt:write')"
+            v-if="template.scope_type !== 'STAGE' && canWriteTemplate"
             class="btn-ghost btn-xs"
             @click="emit('fork')"
           >
@@ -132,7 +142,7 @@ watch(
       <button class="btn-ghost btn-xs" @click="emit('impact')">跨团队引用</button>
       <!-- 下线停用：共享模板存在活跃引用时唯一允许的下线方式（历史引用仍可解析） -->
       <button
-        v-if="template.scope_type !== 'STAGE' && canInProject('prompt:write')"
+        v-if="template.scope_type !== 'STAGE' && canWriteTemplate"
         class="btn-ghost btn-xs text-amber-700"
         title="下线停用：不再参与自动匹配与新建引用，历史用例仍可解析"
         @click="emit('deprecate')"
@@ -148,9 +158,9 @@ watch(
         共享到平台
       </button>
       <button class="btn-ghost btn-xs" @click="emit('view-usage')">引用明细</button>
-          <button v-if="canInProject('prompt:write')" class="btn-ghost btn-xs" @click="emit('edit-meta')">编辑</button>
+          <button v-if="canWriteTemplate" class="btn-ghost btn-xs" @click="emit('edit-meta')">编辑</button>
           <button
-            v-if="canInProject('prompt:write')"
+            v-if="canWriteTemplate"
             class="btn-danger btn-xs"
             :disabled="template.is_builtin"
             @click="emit('delete')"
@@ -196,14 +206,14 @@ watch(
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
                 <button
-                  v-if="canInProject('prompt:write')"
+                  v-if="canWriteTemplate"
                   class="btn-ghost btn-xs"
                   @click="emit('sandbox', version.version)"
                 >
                   用此版本试用
                 </button>
                 <button
-                  v-if="version.version !== template.current_version && canInProject('prompt:rollback')"
+                  v-if="version.version !== template.current_version && canRollbackTemplate"
                   class="btn-ghost btn-xs text-amber-700"
                   @click="emit('rollback', version.version)"
                 >

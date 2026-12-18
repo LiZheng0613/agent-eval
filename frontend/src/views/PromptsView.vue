@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -253,7 +253,7 @@ async function loadModels(): Promise<void> {
 
 const templatesLatest = useLatestRequest()
 
-async function loadTemplates(options: { preserveSelection?: boolean } = {}): Promise<boolean> {
+async function loadTemplates(): Promise<boolean> {
   const run = templatesLatest.begin()
   loadingList.value = true
   try {
@@ -276,8 +276,7 @@ async function loadTemplates(options: { preserveSelection?: boolean } = {}): Pro
     templateTotal.value = pageData.total
     if (page.value > totalPages.value) {
       page.value = totalPages.value
-      await loadTemplates(options)
-      return true
+      return await loadTemplates()
     }
     if (selectedId.value === null) {
       const first = pageData.items[0]
@@ -287,10 +286,8 @@ async function loadTemplates(options: { preserveSelection?: boolean } = {}): Pro
       return true
     }
     // R2-A50：当前选中模板不在当前页时保留已打开详情，绝不静默跳回首项。
-    if (detail.value?.id !== selectedId.value) {
-      const stillExists = pageData.items.some((item) => item.id === selectedId.value)
-      const target = stillExists ? selectedId.value : selectedId.value
-      if (target !== null) await loadDetail(target)
+    if (detail.value?.id !== selectedId.value && selectedId.value !== null) {
+      await loadDetail(selectedId.value)
     }
     return true
   } catch (exc) {
@@ -306,10 +303,27 @@ async function changeTemplatePage(next: number): Promise<void> {
   const target = Math.min(Math.max(1, next), totalPages.value)
   if (target === page.value) return
   page.value = target
-  await loadTemplates({ preserveSelection: true })
+  await loadTemplates()
 }
 
+let keywordSearchTimer: ReturnType<typeof setTimeout> | null = null
+
+function scheduleKeywordSearch(): void {
+  if (keywordSearchTimer) clearTimeout(keywordSearchTimer)
+  keywordSearchTimer = setTimeout(() => {
+    keywordSearchTimer = null
+    page.value = 1
+    void loadTemplates()
+  }, 300)
+}
+
+watch(keyword, scheduleKeywordSearch)
+onBeforeUnmount(() => {
+  if (keywordSearchTimer) clearTimeout(keywordSearchTimer)
+})
+
 async function refreshTemplates(): Promise<void> {
+  page.value = Math.min(Math.max(1, page.value), totalPages.value)
   if (await loadTemplates()) toast.success('刷新成功')
 }
 
@@ -372,8 +386,7 @@ async function submitFork(): Promise<void> {
     page.value = 1
     detail.value = created
     selectedId.value = created.id
-    await loadTemplates({ preserveSelection: true })
-    await selectTemplate(created.id)
+    await loadTemplates()
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -394,8 +407,9 @@ async function publishToDomain(): Promise<void> {
   })
   if (!ok) return
   try {
+    const sourceId = detail.value.id
     const parentId = detail.value.forked_from_id
-    const updated = await api.prompts.publishToDomain(detail.value.id, {
+    const updated = await api.prompts.publishToDomain(sourceId, {
       overwrite_existing: true,
     })
     toast.success(
@@ -403,8 +417,9 @@ async function publishToDomain(): Promise<void> {
         ? `已按血缘回写父模板 #${updated.id}（${updated.code}）`
         : '已共享到项目',
     )
-    detail.value = updated
-    await loadTemplates({ preserveSelection: true })
+    // SR-23：保持当前选中 STAGE 模板并刷新，避免 DOMAIN 详情闪现后被回退覆盖。
+    await loadTemplates()
+    await loadDetail(sourceId)
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -430,7 +445,7 @@ async function syncUpstream(): Promise<void> {
     const result = (await onboardingApi.assets.syncUpstream('prompts', detail.value.id)) as { changed_fields?: string[] }
     toast.success(`已同步共享源更新：${(result.changed_fields ?? []).length} 个字段变更`)
     await loadDetail(detail.value.id)
-    await loadTemplates({ preserveSelection: true })
+    await loadTemplates()
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -457,7 +472,7 @@ async function rollbackToVersion(targetVersion: number): Promise<void> {
     })
     detail.value = updated
     toast.success(`已回滚至 v${targetVersion}（当前 v${updated.current_version}）`)
-    await loadTemplates({ preserveSelection: true })
+    await loadTemplates()
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -482,7 +497,7 @@ async function promotePlatform(): Promise<void> {
   try {
     await onboardingApi.assets.promotePlatform('prompts', detail.value.id)
     toast.success('已共享到平台')
-    await loadTemplates({ preserveSelection: true })
+    await loadTemplates()
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -493,7 +508,7 @@ async function deprecate(): Promise<void> {
   try {
     await onboardingApi.assets.deprecate('prompts', detail.value.id)
     toast.success('已下线停用（历史引用仍可解析）')
-    await loadTemplates({ preserveSelection: true })
+    await loadTemplates()
     await loadDetail(detail.value.id)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -556,7 +571,7 @@ async function adoptCandidate(candidate: PromptDomainCandidate): Promise<void> {
     await api.prompts.publishToDomain(candidate.id, { overwrite_existing: true })
     toast.success('已共享到项目')
     candidateOpen.value = false
-    await loadTemplates({ preserveSelection: true })
+    await loadTemplates()
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -595,8 +610,7 @@ async function submitCreate(): Promise<void> {
     page.value = 1
     detail.value = created
     selectedId.value = created.id
-    await loadTemplates({ preserveSelection: true })
-    await selectTemplate(created.id)
+    await loadTemplates()
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -627,7 +641,7 @@ async function submitVersion(): Promise<void> {
     )
     detail.value = updated
     versionOpen.value = false
-    await loadTemplates({ preserveSelection: true })
+    await loadTemplates()
     toast.success(`已发布 v${updated.current_version}`)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -669,7 +683,7 @@ async function submitMeta(): Promise<void> {
     })
     detail.value = updated
     metaOpen.value = false
-    await loadTemplates({ preserveSelection: true })
+    await loadTemplates()
     toast.success('模板信息已更新')
   } catch (exc) {
     toast.error(errorMessage(exc))

@@ -17,6 +17,7 @@ const TOKEN_PREFIXES = ['ae_pat_', 'ae_adm_']
 
 const RESTRICTED_ROLE_VALUES = new Set([
   'PAT',
+  'RESTRICTED_PAT',
   'API_TOKEN',
   'PERSONAL_ACCESS_TOKEN',
   'RESTRICTED',
@@ -43,7 +44,8 @@ export function isRestrictedTokenProfile(
   if (kind && kind !== 'JWT' && kind !== 'SESSION' && kind !== 'PASSWORD') return true
   const role = String(profile.role ?? '').trim().toUpperCase()
   if (role && RESTRICTED_ROLE_VALUES.has(role)) return true
-  if (role.includes('PAT') || role.includes('RESTRICTED') || role.includes('TOKEN')) return true
+  // SR-24：仅精确枚举受限角色，杜绝 PATCH_ADMIN / DISPATCHER 等正常角色被误判。
+  if (role === 'PAT' || role === 'RESTRICTED_PAT' || role === 'TOKEN') return true
   return false
 }
 

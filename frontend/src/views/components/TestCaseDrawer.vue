@@ -206,6 +206,8 @@ const props = defineProps<{
   environmentId?: number | null
   /** 工作台自定义字段目录 */
   fields?: CaseFieldDefinition[]
+  /** 自定义字段目录是否已成功加载（空数组/失败时不误丢已有值） */
+  fieldsLoaded?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -1304,8 +1306,10 @@ function resetForm(): void {
       : source
         ? source.environment_id ?? null
         : props.environments[0]?.id ?? null
-  // R1-A08：编辑/复制时过滤掉已停用/软删字段的历史值，避免回传触发 422。
-  form.custom_fields = filterActiveCustomFields(source?.custom_fields, props.fields)
+  // R1-A08 / SR-27：仅字段目录加载完成后过滤已停用/软删历史值；空目录或加载失败时原样保留。
+  form.custom_fields = props.fieldsLoaded
+    ? filterActiveCustomFields(source?.custom_fields, props.fields)
+    : { ...(source?.custom_fields ?? {}) }
   form.query = source?.query ?? ''
   form.expected_answer = source?.expected_answer ?? ''
   rulesFromCase(source?.expected_rules)
@@ -1668,7 +1672,9 @@ function buildPayload(): CasePayload | null {
     priority: form.priority,
     tags: reuseListIfUnchanged(copySource.value?.tags, form.tagsText),
     environment_id: form.environment_id,
-    custom_fields: filterActiveCustomFields(form.custom_fields, props.fields),
+    custom_fields: props.fieldsLoaded
+      ? filterActiveCustomFields(form.custom_fields, props.fields)
+      : form.custom_fields,
     request_variables: requestVariables,
     max_turns: form.maxTurns,
     simulator_template_id: form.simulator_template_id,

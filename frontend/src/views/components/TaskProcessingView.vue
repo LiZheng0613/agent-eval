@@ -178,7 +178,7 @@ const issueOptions = [
   { key: 'ENVIRONMENT', label: '环境问题', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
   { key: 'DATA', label: '数据问题', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
   { key: 'PROMPT', label: 'Prompt 问题', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
-  { key: 'UNKNOWN', label: '待定位', cls: 'bg-slate-50 text-slate-600 border-slate-200' },
+  { key: 'UNKNOWN', label: '未定位', cls: 'bg-slate-50 text-slate-600 border-slate-200' },
 ]
 const priorityOptions = ['P0', 'P1', 'P2']
 const teamAssignees = computed(() => assignees.value.filter((item) => item.total > 0))
@@ -214,6 +214,18 @@ const activeAssigneeName = (username: string | null): string => {
   if (!username) return '未分派'
   return assignees.value.find((item) => item.username === username)?.display_name || username
 }
+
+const environmentFilterLabel = computed(() => {
+  if (environmentId.value === null) return ''
+  if (environmentId.value === 0) return '未绑定环境'
+  if (
+    props.task.environment_id === environmentId.value &&
+    props.task.environment_name
+  ) {
+    return props.task.environment_name
+  }
+  return `#${environmentId.value}`
+})
 
 const issueMeta = (key: string | null) => issueOptions.find((item) => item.key === key) || null
 
@@ -318,10 +330,21 @@ function applyTriageRoute(): void {
   focusFallbackAttempted = false
 }
 
-async function syncTriageRoute(focusId: number | null = null): Promise<void> {
+async function syncTriageRoute(
+  focusId: number | null = null,
+  clearCluster = false,
+): Promise<void> {
   const next: Record<string, string> = {}
   Object.entries(route.query).forEach(([key, value]) => {
     if (key.startsWith('triage_') || key === 'focus') return
+    if (
+      clearCluster &&
+      (key === 'cluster_tasks' ||
+        key === 'cluster_failures' ||
+        key === 'cluster_task_ids')
+    ) {
+      return
+    }
     if (typeof value === 'string') next[key] = value
   })
   Object.assign(
@@ -516,13 +539,22 @@ async function reloadAll(): Promise<void> {
   }
 }
 
-function applyFilters(): void {
+function applyFiltersInternal(clearCluster = false): void {
   clearFocusedExecution()
   page.value = 1
   resetSelection()
-  void syncTriageRoute()
+  void syncTriageRoute(null, clearCluster)
+  void loadSummary()
   if (view.value === 'clusters') void loadClusters()
   else void loadItems()
+}
+
+function applyFilters(): void {
+  applyFiltersInternal(false)
+}
+
+function applyClusterDimensionFilters(): void {
+  applyFiltersInternal(true)
 }
 
 function changeView(next: 'board' | 'table' | 'people' | 'clusters'): void {
@@ -565,7 +597,8 @@ function resetFilters(): void {
   clearFocusedExecution()
   page.value = 1
   resetSelection()
-  void syncTriageRoute()
+  void syncTriageRoute(null, true)
+  void loadSummary()
   if (view.value === 'clusters') void loadClusters()
   else void loadItems()
 }
@@ -921,7 +954,12 @@ function clearTagFilter(): void {
 
 function clearErrorCodeFilter(): void {
   errorCode.value = ''
-  applyFilters()
+  applyClusterDimensionFilters()
+}
+
+function clearEnvironmentFilter(): void {
+  environmentId.value = null
+  applyClusterDimensionFilters()
 }
 
 function openCluster(cluster: TriageCluster): void {
@@ -1200,7 +1238,7 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
         <option value="unassigned">未分派</option>
         <option v-for="item in assignees" :key="item.username" :value="item.username">{{ item.display_name }}</option>
       </select>
-      <select v-model="issueType" class="input w-[132px]" aria-label="按问题归属筛选" @change="clusterIssueUnset = false; clusterTag = ''; clusterTagUnset = false; applyFilters()">
+      <select v-model="issueType" class="input w-[132px]" aria-label="按问题归属筛选" @change="clusterIssueUnset = false; clusterTag = ''; clusterTagUnset = false; applyClusterDimensionFilters()">
         <option value="">全部问题归属</option>
         <option v-for="item in issueOptions" :key="item.key" :value="item.key">{{ item.label }}</option>
       </select>
@@ -1208,12 +1246,15 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
         <option value="">优先级</option>
         <option v-for="item in priorityOptions" :key="item" :value="item">{{ item }}</option>
       </select>
-      <select v-model="triageRange" class="input w-[116px]" aria-label="按时间范围筛选" @change="applyFilters">
+      <select v-model="triageRange" class="input w-[116px]" aria-label="按时间范围筛选" @change="applyClusterDimensionFilters">
         <option value="">全部时间</option>
         <option value="24h">近 24h</option>
         <option value="7d">近 7 天</option>
         <option value="30d">近 30 天</option>
       </select>
+      <button v-if="environmentId !== null" class="tag border-sky-200 bg-sky-50 text-sky-700" :aria-label="`清除环境筛选 ${environmentFilterLabel}`" @click="clearEnvironmentFilter">
+        环境: {{ environmentFilterLabel }} ✕
+      </button>
       <button v-if="clusterTag || clusterTagUnset" class="tag border-indigo-200 bg-indigo-50 text-indigo-700" :aria-label="`清除标签筛选 ${clusterTag || '未打标签'}`" @click="clearTagFilter">
         {{ clusterTag ? `#${clusterTag}` : '未打标签' }} ✕
       </button>

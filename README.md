@@ -10,7 +10,7 @@
   <img alt="Vue 3.5" src="https://img.shields.io/badge/Vue-3.5%20%2B%20TS%205.9-4FC08D?logo=vuedotjs&logoColor=white">
   <img alt="PostgreSQL 18" src="https://img.shields.io/badge/PostgreSQL-18%20FORCE%20RLS-4169E1?logo=postgresql&logoColor=white">
   <img alt="Valkey 9" src="https://img.shields.io/badge/Valkey-9-DC382D?logo=redis&logoColor=white">
-  <img alt="MCP" src="https://img.shields.io/badge/MCP-42%20Tools%20%7C%2011%20Resources%20%7C%206%20Prompts-6366F1">
+  <img alt="MCP" src="https://img.shields.io/badge/MCP-42%20Tools%20%7C%2012%20Resources%20%7C%206%20Prompts-6366F1">
 </p>
 
 [核心能力](#核心能力) · [系统架构](#系统架构) · [快速开始](#快速开始) · [生产部署](#生产部署) · [技术栈与目录](#技术栈与目录结构) · [文档中心](#文档中心)
@@ -57,7 +57,7 @@
 - **可插拔通知订阅中心**：统一覆盖审批、任务、质量波动、观测异常与平台运维事件，支持个人站内信、WebSocket 实时推送、`GENERIC_WEBHOOK` 与 Python 通道 SPI 插件，并提供免打扰时段与个人订阅矩阵。
 
 ### 6. 原生 MCP 编排（AI Native）
-- **Streamable HTTP 端点（`POST /mcp`）**：内置 **42 Tools / 11 Resources / 6 Prompts**，支持 OpenCode、Claude 等 AI Agent 直接驱动用例起草、回归执行、Trace 根因定位、审批流转与质量报告生成。
+- **Streamable HTTP 端点（`POST /mcp`）**：内置 **42 Tools / 12 Resources / 6 Prompts**，支持 OpenCode、Claude 等 AI Agent 直接驱动用例起草、回归执行、Trace 根因定位、审批流转与质量报告生成。
 - **安全治理对齐**：进程内复用完整 REST / 三层 RBAC / PG RLS 鉴权与审计链路；支持 `PROJECT` / `USER` / `GLOBAL` 三类用户绑定安全令牌。连接可锁定单个项目（Agent 无法切换到其他项目），工具返回值回显生效项目，删除、批量导入、真实执行、跨项目发布、关闭密钥脱敏等高危操作强制两阶段 `confirm_token` 确认，每次工具调用均落审计。
 
 ---
@@ -105,7 +105,7 @@ flowchart LR
     C --> D["高并发批量评测\nQA/DEV 算力池 · 混合判分 · 取证"]
     D --> E["观测、通知与定责\n大盘/对比 · Trace 回填 · Webhook/WS"]
     E -->|沉淀候选坏例 / 修订口径| B
-    MCP["MCP Agent 编排\n42 Tools / 11 Resources / 6 Prompts"] -.安全令牌.-> D
+    MCP["MCP Agent 编排\n42 Tools / 12 Resources / 6 Prompts"] -.安全令牌.-> D
     MCP -.自动诊断 & 报告.-> E
 ```
 
@@ -219,7 +219,7 @@ agent-eval/
 | **系统与架构** | [`03-agent-integration-and-telemetry.md`](docs/architecture/03-agent-integration-and-telemetry.md) | 被测环境协议、多步前置鉴权链（`pre_hooks[]`）与 `CookieJar`、Jinja2 模板、提取器与外部 `TelemetryProvider` 回填架构 |
 | **系统与架构** | [`04-case-grading-and-trace-contract.md`](docs/architecture/04-case-grading-and-trace-contract.md) | 用例 Excel 导入导出、双轨判分（4 维评分 vs 答案契约四道闸门）、单笔执行详情与多轮 Trace 架构 |
 | **系统与架构** | [`05-execution-engine-concurrency-and-retention.md`](docs/architecture/05-execution-engine-concurrency-and-retention.md) | 四维并发治理与抢占、Worker cgroup 自适配容量、故障接管、Valkey 读缓存与数据保留清理 |
-| **系统与架构** | [`06-notifications-and-mcp-integration.md`](docs/architecture/06-notifications-and-mcp-integration.md) | 通知订阅中心（25 规范事件、User RLS、WS、`GENERIC_WEBHOOK` 与 SPI）与 MCP Streamable HTTP（42 Tools / 11 Resources / 6 Prompts） |
+| **系统与架构** | [`06-notifications-and-mcp-integration.md`](docs/architecture/06-notifications-and-mcp-integration.md) | 通知订阅中心（25 规范事件、User RLS、WS、`GENERIC_WEBHOOK` 与 SPI）与 MCP Streamable HTTP（42 Tools / 12 Resources / 6 Prompts） |
 | **系统与架构** | [`07-deployment-and-operations.md`](docs/architecture/07-deployment-and-operations.md) | 生产技术栈基线、五类进程容器拓扑、蓝绿发布、单机 K8s、日志与运维基线 |
 | **系统与架构** | [`08-case-asset-workbench.md`](docs/architecture/08-case-asset-workbench.md) | 用例资产自定义工作台（三态布局与无损草稿预览、按环境执行态读模型、自定义字段与保存视图） |
 | **对接与语法** | [`01-agent-integration.md`](docs/guides/01-agent-integration.md) · [`02-telemetry-provider-custom.md`](docs/guides/02-telemetry-provider-custom.md) · [`03-response-extraction.md`](docs/guides/03-response-extraction.md) · [`04-template-expression-syntax.md`](docs/guides/04-template-expression-syntax.md) | Agent 真实报文对接 · Telemetry SPI 定制 · 条件响应提取器语法 · Jinja2 沙箱模板语法 |

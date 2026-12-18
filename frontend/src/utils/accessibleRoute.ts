@@ -8,6 +8,11 @@
  */
 export interface PermissionReader {
   can(code: string): boolean
+  canPlatform?(code: string): boolean
+}
+
+function canPlatformOf(auth: PermissionReader): (code: string) => boolean {
+  return auth.canPlatform ? (code) => Boolean(auth.canPlatform?.(code)) : (code) => auth.can(code)
 }
 
 const PROJECT_OPS_PERMISSIONS = [
@@ -23,11 +28,6 @@ const PLATFORM_OPS_PERMISSIONS = [
   'grader:run',
 ] as const
 
-const OPS_PERMISSIONS = [
-  ...PROJECT_OPS_PERMISSIONS,
-  ...PLATFORM_OPS_PERMISSIONS,
-] as const
-
 const SETTINGS_PERMISSIONS = [
   'environment:read',
   'model:read',
@@ -41,10 +41,11 @@ const PROMOTION_PERMISSIONS = [
 ] as const
 
 export function firstAdminAccessPath(auth: PermissionReader): string | null {
-  if (auth.can('user:read')) return '/admin/users'
-  if (auth.can('role:read')) return '/admin/roles'
-  if (auth.can('audit:read')) return '/admin/audit'
-  if (PLATFORM_OPS_PERMISSIONS.some((code) => auth.can(code))) return '/admin/ops'
+  const canPlatform = canPlatformOf(auth)
+  if (canPlatform('user:read')) return '/admin/users'
+  if (canPlatform('role:read')) return '/admin/roles'
+  if (canPlatform('audit:read')) return '/admin/audit'
+  if (PLATFORM_OPS_PERMISSIONS.some((code) => canPlatform(code))) return '/admin/ops'
   return null
 }
 
@@ -56,12 +57,17 @@ export function firstProjectEntryPath(
   const prefix = `/p/${encodeURIComponent(projectCode)}`
   if (auth.isAdmin) return `${prefix}/dashboard`
   const can = (code: string): boolean => auth.can(code) || Boolean(workspace?.can(code))
+  const canPlatform = canPlatformOf(auth)
   const canAny = (codes: readonly string[]): boolean => codes.some(can)
+  const canAnyPlatform = (codes: readonly string[]): boolean =>
+    codes.some((code) => canPlatform(code))
   if (can('dashboard:read')) return `${prefix}/dashboard`
   if (can('task:read')) return `${prefix}/tasks`
   if (can('case:read')) return `${prefix}/cases`
   if (can('prompt:read')) return `${prefix}/prompts`
-  if (canAny(OPS_PERMISSIONS)) return `${prefix}/ops`
+  if (canAny(PROJECT_OPS_PERMISSIONS) || canAnyPlatform(PLATFORM_OPS_PERMISSIONS)) {
+    return `${prefix}/ops`
+  }
   if (canAny(SETTINGS_PERMISSIONS)) return `${prefix}/settings`
   if (can('project:read')) return `${prefix}/settings/project`
   if (canAny(PROMOTION_PERMISSIONS)) return '/approvals?category=CASE'
@@ -77,19 +83,22 @@ export function firstAccessiblePath(
   workspace?: (PermissionReader & WorkspaceProjectAware) | null,
 ): string {
   const can = (code: string): boolean => auth.can(code) || Boolean(workspace?.can(code))
+  const canPlatform = canPlatformOf(auth)
   const canAny = (codes: readonly string[]): boolean => codes.some(can)
+  const canAnyPlatform = (codes: readonly string[]): boolean =>
+    codes.some((code) => canPlatform(code))
 
   if (can('dashboard:read')) return '/'
   if (can('task:read')) return '/tasks'
   if (can('case:read')) return '/cases'
   if (can('prompt:read')) return '/prompts'
   if (canAny(PROJECT_OPS_PERMISSIONS)) return '/ops'
-  if (can('user:read')) return '/admin/users'
-  if (can('role:read')) return '/admin/roles'
-  if (can('audit:read')) return '/admin/audit'
+  if (canPlatform('user:read')) return '/admin/users'
+  if (canPlatform('role:read')) return '/admin/roles'
+  if (canPlatform('audit:read')) return '/admin/audit'
   // AUDIT-032：判定依据是「是否存在可进入的项目」而非「是否传入了 workspace store」——
   // 生产调用方总会传入 store 对象，零项目的平台运维角色此前被误导向裸 /ops 再回落 /onboarding。
-  if (canAny(PLATFORM_OPS_PERMISSIONS)) {
+  if (canAnyPlatform(PLATFORM_OPS_PERMISSIONS)) {
     return workspace?.projects?.length ? '/ops' : '/admin/ops'
   }
   if (canAny(SETTINGS_PERMISSIONS)) return '/settings'

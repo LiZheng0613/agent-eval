@@ -48,6 +48,7 @@ export const useCaseWorkbenchStore = defineStore('caseWorkbench', () => {
   const draftIdentity = ref<CaseDraftIdentity | null>(null)
   const creatingNewView = ref(false)
   const fields = ref<CaseFieldDefinition[]>([])
+  const fieldsLoaded = ref(false)
   const views = ref<CaseSavedView[]>([])
   const defaultViewId = ref<number | null>(null)
   const activeViewId = ref<number | null>(null)
@@ -177,6 +178,7 @@ export const useCaseWorkbenchStore = defineStore('caseWorkbench', () => {
     draftIdentity.value = null
     creatingNewView.value = false
     fields.value = []
+    fieldsLoaded.value = false
     views.value = []
     defaultViewId.value = null
     activeViewId.value = null
@@ -199,6 +201,7 @@ export const useCaseWorkbenchStore = defineStore('caseWorkbench', () => {
       // 切换项目 / 用户后，旧作用域的晚到响应必须直接丢弃。
       if (token !== metaSeq) return
       fields.value = fieldRows
+      fieldsLoaded.value = true
       views.value = viewRows
       defaultViewId.value = defaultView.view_id ?? null
 
@@ -404,6 +407,7 @@ export const useCaseWorkbenchStore = defineStore('caseWorkbench', () => {
     effectiveIdentity,
     committedIdentity,
     fields,
+    fieldsLoaded,
     views,
     defaultViewId,
     activeViewId,

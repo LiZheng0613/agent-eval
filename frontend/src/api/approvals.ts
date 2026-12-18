@@ -77,13 +77,13 @@ export const approvalsApi = {
   submit: (body: ApprovalSubmitBody) =>
     http.post<{ created: ApprovalItem[]; count: number }>(base, body),
   approve: (id: number, body: ApprovalDecisionBody) =>
-    http.post<ApprovalDetail>(`${base}/${id}/approve`, body),
+    platformHttp.post<ApprovalDetail>(`${base}/${id}/approve`, body),
   reject: (id: number, comment: string) =>
-    http.post<ApprovalDetail>(`${base}/${id}/reject`, { comment }),
+    platformHttp.post<ApprovalDetail>(`${base}/${id}/reject`, { comment }),
   requestChanges: (id: number, comment: string) =>
-    http.post<ApprovalDetail>(`${base}/${id}/request-changes`, { comment }),
+    platformHttp.post<ApprovalDetail>(`${base}/${id}/request-changes`, { comment }),
   withdraw: (id: number, comment?: string | null) =>
-    http.post<ApprovalDetail>(`${base}/${id}/withdraw`, { comment }),
+    platformHttp.post<ApprovalDetail>(`${base}/${id}/withdraw`, { comment }),
   resubmit: (id: number, comment?: string | null) =>
-    http.post<ApprovalDetail>(`${base}/${id}/resubmit`, { comment }),
+    platformHttp.post<ApprovalDetail>(`${base}/${id}/resubmit`, { comment }),
 }
