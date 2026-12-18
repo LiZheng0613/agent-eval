@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from agent_eval.schemas.case import CaseExecutionItem
 from agent_eval.schemas.common import ORMModel
@@ -80,7 +80,18 @@ class TriageEventOut(ORMModel):
     created_at: datetime
 
 
-class TriageUpdateIn(BaseModel):
+class _TriageScopeIn(BaseModel):
+    """R-02：分诊写操作携带与读路径一致的筛选作用域。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    environment_id: int | None = None
+    range_key: str | None = Field(default=None, alias="range")
+    since: datetime | None = None
+    until: datetime | None = None
+
+
+class TriageUpdateIn(_TriageScopeIn):
     stage: TriageStage | None = None
     assignee: str | None = None
     priority: TriagePriority | None = None
@@ -90,7 +101,7 @@ class TriageUpdateIn(BaseModel):
     version: int = Field(ge=1)
 
 
-class TriageBulkIn(BaseModel):
+class TriageBulkIn(_TriageScopeIn):
     execution_ids: list[int] = Field(min_length=1, max_length=5000)
     action: Literal["assign", "progress", "verify", "close", "skip"]
     assignee: str | None = None

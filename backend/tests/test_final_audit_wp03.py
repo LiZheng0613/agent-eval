@@ -1390,10 +1390,11 @@ async def test_a3_08_balance_counts_multi_environment_open_triage_rows(
                     )
                 )
             ).scalar_one()
-            # 正确口径：admin 在办 1（unbound）与 heavy 在办 1（跨环境旧失败 envA）
-            # 打平，按 username 字典序选择 admin；旧口径漏算 envA 会误选 heavy。
-            assert target_row.assignee == "admin", (
-                f"BALANCE 漏算跨环境未关闭项负载，错误分配到 {target_row.assignee}"
+            # R-02 统一作用域：默认读写/BALANCE 按每用例全局最新终态，case1 的 envA
+            # 历史失败已被更新的 unbound 失败覆盖，不得计入 heavy 的 OPEN 负载；
+            # heavy=0 < admin=1（unbound 最新失败），BALANCE 应选择 heavy。
+            assert target_row.assignee == heavy_username, (
+                f"BALANCE 误计入跨环境陈旧失败负载，错误分配到 {target_row.assignee}"
             )
     finally:
         if task_id is not None:

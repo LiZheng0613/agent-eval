@@ -726,6 +726,11 @@ async def _cleanup(run_id: str | None) -> dict[str, object]:
             if table == "sys_role":
                 params["role_c"] = upper_role_like
                 where.append("code LIKE :role_c ESCAPE '\\'")
+            if table in {"project_member", "domain_member", "sys_user_role", "project_invite"} and "role_id" in cols:
+                params["role_ref_c"] = upper_role_like
+                where.append(
+                    "role_id IN (SELECT id FROM sys_role WHERE code LIKE :role_ref_c ESCAPE '\\')"
+                )
             if table == "sys_role_permission":
                 params["rp_c"] = upper_role_like
                 where.append("role_id IN (SELECT id FROM sys_role WHERE code LIKE :rp_c ESCAPE '\\')")

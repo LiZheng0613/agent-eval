@@ -131,6 +131,24 @@ def test_p1_02_contains_any_unnegated_keeps_decimal_and_hyphen_semantics() -> No
 
 
 # --------------------------------------------------------------------------- #
+# R-01：负号守卫仅拒绝真正的一元负号，范围/日期/编号中的正数正常命中
+# --------------------------------------------------------------------------- #
+def test_r01_contains_any_unnegated_distinguishes_unary_negative_from_range() -> None:
+    assert contains_any_unnegated("10-20元", ["20元"]) == "20元"
+    assert contains_any_unnegated("10 - 20元", ["20元"]) == "20元"
+    assert contains_any_unnegated("1,000-2,000元", ["2,000元"]) == "2,000元"
+    assert contains_any_unnegated("2025-03-10", ["10"]) == "10"
+    assert contains_any_unnegated("10-20", ["20"]) == "20"
+    assert contains_any_unnegated("SKU-10", ["10"]) == "10"
+
+    assert contains_any_unnegated("-10元", ["10元"]) is None
+    assert contains_any_unnegated("答案-10元", ["10元"]) is None
+    assert contains_any_unnegated("(-10元)", ["10元"]) is None
+    assert contains_any_unnegated("1.0元", ["10元"]) is None
+    assert contains_any_unnegated("含－税", ["含税"]) == "含税"
+
+
+# --------------------------------------------------------------------------- #
 # P2-05：中文日期 号 / 非法月日不得生成假日期命中
 # --------------------------------------------------------------------------- #
 def test_p2_05_canonical_dates_reject_malformed_and_invalid_calendar_dates() -> None:
@@ -297,4 +315,35 @@ async def test_p3_03_mcp_preview_and_debug_chat_validate_payload_before_unmask(
             payload={},
             mask_secrets=False,
         )
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["preview", "debug_chat"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"foo": 1},
+        {"case_id": None},
+        {"case_id": 0},
+        {"case_id": True},
+        {"case_id": "1"},
+    ],
+)
+async def test_r05_mcp_preview_and_debug_chat_validate_case_id_before_unmask(
+    action: str,
+    payload: dict[str, Any],
+) -> None:
+    from test_arch007_mcp import FakeClient
+
+    client = FakeClient()
+    with pytest.raises(BackendError) as exc:
+        await infra_tool.environment_variables_and_debug(
+            client,  # type: ignore[arg-type]
+            action=action,
+            env_id=5,
+            payload=payload,
+            mask_secrets=False,
+        )
+    assert exc.value.status_code == 422
     assert client.calls == []

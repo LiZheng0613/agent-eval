@@ -338,9 +338,16 @@ async def environment_variables_and_debug(
     if action == "replace_variables":
         require(payload, "replace_variables 需要 payload（variables 列表）")
     elif action in {"preview", "debug_chat"}:
-        # P3-03：必填 payload 必须在 unmask 两阶段确认前校验，避免消耗票据后
-        # 才在确认后返回 422；与 replace_variables 保持同一前置校验顺序。
-        require(payload, f"{action} 需要 payload（至少包含 case_id）")
+        # P3-03 / R-05：必填 payload 及合法 case_id（正整数，拒绝 bool/str/None）
+        # 必须在 unmask 两阶段确认前校验，避免消耗票据后才在确认后返回 422。
+        case_id = payload.get("case_id") if isinstance(payload, dict) else None
+        if not (
+            isinstance(payload, dict)
+            and isinstance(case_id, int)
+            and not isinstance(case_id, bool)
+            and case_id >= 1
+        ):
+            require(None, f"{action} 需要 payload（至少包含正整数 case_id）")
     if unmask_required(mask_secrets, action):
         # MCP-08 / R3-A15：关闭脱敏必须两阶段确认，且全部动作参数（含 payload）
         # 纳入确认指纹，篡改入参不可复用票据。

@@ -1825,6 +1825,8 @@ describe('TaskProcessingView 交互补充与 TraceView 聚类往返', () => {
       action: 'assign',
       strategy: 'BALANCE',
       assignee: null,
+      range: '7d',
+      environment_id: 0,
     })
   })
 

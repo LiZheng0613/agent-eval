@@ -3209,6 +3209,10 @@ export interface TriageUpdatePayload {
   root_cause?: string | null
   note?: string | null
   version?: number
+  environment_id?: number | null
+  range?: string
+  since?: string
+  until?: string
 }
 
 export interface TriageBulkPayload {
@@ -3218,6 +3222,10 @@ export interface TriageBulkPayload {
   strategy?: 'SPECIFIC' | 'BALANCE'
   issue_type?: string | null
   note?: string | null
+  environment_id?: number | null
+  range?: string
+  since?: string
+  until?: string
 }
 
 export interface TriageBulkResult {

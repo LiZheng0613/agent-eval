@@ -356,6 +356,8 @@ async def test_r5_a15_triage_write_paths_allow_env_scoped_latest_failure(
                     stage="IN_PROGRESS",
                     issue_type="SYSTEM",
                     version=c1_item.triage.version,
+                    environment_id=env_id,
+                    range_key="30d",
                 ),
                 user_ctx,
             )
@@ -368,6 +370,8 @@ async def test_r5_a15_triage_write_paths_allow_env_scoped_latest_failure(
                 TriageBulkIn(
                     execution_ids=[c1_env_id, c2_env_id],
                     action="progress",
+                    environment_id=env_id,
+                    range_key="30d",
                 ),
                 user_ctx,
             )
@@ -381,6 +385,8 @@ async def test_r5_a15_triage_write_paths_allow_env_scoped_latest_failure(
                     execution_ids=[c1_env_id],
                     action="assign",
                     strategy="BALANCE",
+                    environment_id=env_id,
+                    range_key="30d",
                 ),
                 user_ctx,
             )
@@ -407,6 +413,8 @@ async def test_r5_a15_triage_write_paths_allow_env_scoped_latest_failure(
                     stage="IN_PROGRESS",
                     issue_type="SYSTEM",
                     version=items_unbound[0].triage.version,
+                    environment_id=0,
+                    range_key="30d",
                 ),
                 user_ctx,
             )

@@ -964,7 +964,7 @@ async def test_triage_large_fixture_sql_pushdown_aggregations_and_filters(
 
 
 @pytest.mark.asyncio
-async def test_triage_balance_load_counts_multi_environment_unclosed_rows(
+async def test_triage_balance_load_uses_latest_exec_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await _require_db()
@@ -1187,9 +1187,11 @@ async def test_triage_balance_load_counts_multi_environment_unclosed_rows(
             )
             await db.commit()
 
-            # 完整作用域口径：heavy 有 18 个未关闭项，admin 有 8 个。
-            scope_sub = triage_service._latest_scope_triage_subquery(task_id)
-            heavy_scope_count = int(
+            # R-02 统一作用域：默认无环境/时间窗下，读/写/BALANCE 共用
+            # _latest_exec_subquery（每用例全局最新终态）。6 个跨环境用例只有最新
+            # unbound 失败计入 heavy（6 项），历史 envA/envB 陈旧失败不计入负载。
+            latest_sub = triage_service._latest_exec_subquery(task_id)
+            heavy_latest_count = int(
                 await db.scalar(
                     select(func.count())
                     .select_from(CaseTriage)
@@ -1197,12 +1199,12 @@ async def test_triage_balance_load_counts_multi_environment_unclosed_rows(
                         CaseTriage.task_id == task_id,
                         CaseTriage.stage.in_(triage_service.OPEN_STAGES),
                         CaseTriage.assignee == heavy_username,
-                        CaseTriage.execution_id.in_(scope_sub),
+                        CaseTriage.execution_id.in_(latest_sub),
                     )
                 )
                 or 0
             )
-            admin_scope_count = int(
+            admin_latest_count = int(
                 await db.scalar(
                     select(func.count())
                     .select_from(CaseTriage)
@@ -1210,30 +1212,13 @@ async def test_triage_balance_load_counts_multi_environment_unclosed_rows(
                         CaseTriage.task_id == task_id,
                         CaseTriage.stage.in_(triage_service.OPEN_STAGES),
                         CaseTriage.assignee == "admin",
-                        CaseTriage.execution_id.in_(scope_sub),
+                        CaseTriage.execution_id.in_(latest_sub),
                     )
                 )
                 or 0
             )
-            assert heavy_scope_count == 18
-            assert admin_scope_count == 8
-            # 若错误地按全局每用例最新执行统计，heavy 只有 6 项（< admin 8），
-            # 会错误地继续压给 heavy；完整口径应选择负载更低的 admin。
-            global_sub = triage_service._latest_exec_subquery(task_id)
-            heavy_global_count = int(
-                await db.scalar(
-                    select(func.count())
-                    .select_from(CaseTriage)
-                    .where(
-                        CaseTriage.task_id == task_id,
-                        CaseTriage.stage.in_(triage_service.OPEN_STAGES),
-                        CaseTriage.assignee == heavy_username,
-                        CaseTriage.execution_id.in_(global_sub),
-                    )
-                )
-                or 0
-            )
-            assert heavy_global_count == 6
+            assert heavy_latest_count == 6
+            assert admin_latest_count == 8
 
             user_ctx = CurrentUser(
                 id=heavy_user_id,
@@ -1261,8 +1246,8 @@ async def test_triage_balance_load_counts_multi_environment_unclosed_rows(
                     select(CaseTriage).where(CaseTriage.execution_id == target_exec_id)
                 )
             ).scalar_one()
-            assert target_triage.assignee == "admin", (
-                "BALANCE 必须完整计入多环境未关闭项（heavy=18 > admin=8），而不是按全局最新误选 heavy"
+            assert target_triage.assignee == heavy_username, (
+                "BALANCE 必须与读路径统一按每用例全局最新终态计负载（heavy=6 < admin=8）"
             )
             assert target_triage.stage == "IN_PROGRESS"
             assert target_triage.assign_source == "BALANCE"

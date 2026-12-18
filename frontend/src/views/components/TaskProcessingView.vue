@@ -314,6 +314,18 @@ function currentTriageQuery(): TriageQueueQuery {
   }
 }
 
+// R-02：写操作（PATCH / bulk / BALANCE）携带与当前列表一致的环境与时间窗作用域，
+// 避免时间窗/环境筛选下钻的处理项在写路径被误判为非最新失败。
+function triageWriteScope(): Pick<
+  TriageUpdatePayload,
+  'environment_id' | 'range' | 'since' | 'until'
+> {
+  return {
+    environment_id: environmentId.value,
+    range: triageRange.value || undefined,
+  }
+}
+
 function clearFocusedExecution(): void {
   focusExecutionId.value = null
   focusScrollPending = false
@@ -731,6 +743,7 @@ async function patchItem(item: TriageItem, payload: TriageUpdatePayload): Promis
   try {
     const updated = await api.tasks.triageUpdate(props.task.id, item.execution.id, {
       ...payload,
+      ...triageWriteScope(),
       version: item.triage.version,
     })
     const index = items.value.findIndex((row) => row.execution.id === item.execution.id)
@@ -913,6 +926,7 @@ async function confirmAssign(): Promise<void> {
   assigning.value = true
   try {
     const payload: TriageBulkPayload = {
+      ...triageWriteScope(),
       execution_ids: assignIds.value,
       action: 'assign',
       strategy: assignStrategy.value,
@@ -949,6 +963,7 @@ async function bulkAction(action: 'progress' | 'verify' | 'skip'): Promise<void>
   bulking.value = true
   try {
     const result = await api.tasks.triageBulk(props.task.id, {
+      ...triageWriteScope(),
       execution_ids: selectionIds(),
       action,
     })

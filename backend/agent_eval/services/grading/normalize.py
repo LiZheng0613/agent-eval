@@ -40,6 +40,33 @@ _KEEP_PUNCTUATION = frozenset(".-_+%@$#")
 #: P1-02：连字符/破折号变体（仅用于“词中插入连字符”的回退匹配，不得剥离小数点等其余保留标点）。
 _DASH_STRIP_CHARS = frozenset("-\u2010\u2011\u2012\u2013\u2014\u2015")
 _NUMERIC_SIGN_CHARS = frozenset("-\u2212\uff0d\u2010\u2011\u2012\u2013\u2014\u2015")
+
+
+def _is_unary_numeric_sign(raw: str, number_start: int) -> bool:
+    """R-01：判断数字前的连字符/破折号是否为真正的负号（而非范围/日期/编号分隔符）。
+
+    仅当数字前一位是符号字符，且符号前（跳过空白）不是 ASCII 数字、
+    ASCII 字母或 ``)]}%`` 时才视为一元负号；字符串开头及中文/空白/左括号后的
+    负号保持负号语义（``-10元`` / ``答案-10元`` / ``(-10元)``），而
+    ``10-20元`` / ``1,000-2,000元`` / ``2025-03-10`` / ``SKU-10`` 中的
+    正数仍可被命中。
+    """
+    if number_start <= 0 or raw[number_start - 1] not in _NUMERIC_SIGN_CHARS:
+        return False
+    sign_idx = number_start - 1
+    prev_idx = sign_idx - 1
+    while prev_idx >= 0 and raw[prev_idx].isspace():
+        prev_idx -= 1
+    if prev_idx < 0:
+        return True
+    prev = raw[prev_idx]
+    return not (
+        prev.isdigit()
+        or (prev.isascii() and prev.isalpha())
+        or prev in ")]}%"
+    )
+
+
 _NEGATIONS = ("未", "没有", "不会", "并非", "不是", "不存在", "未曾", "无任何")
 # R2-D11 / R3-A09 / R5-A11：紧邻目标词的中文否定前缀守卫（最长匹配优先，支持组合与双重否定）。
 _IMMEDIATE_NEGATION_PREFIXES = (
@@ -464,10 +491,10 @@ def _unnegated_token_hit(
         raw_index = index_map[match.start()] if index_map else 0
         if (
             not token.startswith("-")
-            and raw_index > 0
-            and raw_text[raw_index - 1] in _NUMERIC_SIGN_CHARS
+            and _is_unary_numeric_sign(raw_text, raw_index)
         ):
-            # P1-02：正数 token 不得命中带负号数字（如 -10 中的 10）。
+            # P1-02 / R-01：正数 token 不得命中带一元负号的数字（如 -10 中的 10），
+            # 但范围/日期/编号中的连字符（10-20、2025-03-10、SKU-10）不算负号。
             continue
         if not _raw_prefix_is_negated(raw_text, raw_index):
             return True
@@ -571,8 +598,7 @@ def contains_any_unnegated(
             raw_index = index_map[index] if index_map else 0
             if (
                 norm_term[:1].isdigit()
-                and raw_index > 0
-                and raw[raw_index - 1] in _NUMERIC_SIGN_CHARS
+                and _is_unary_numeric_sign(raw, raw_index)
             ):
                 start = index + 1
                 continue

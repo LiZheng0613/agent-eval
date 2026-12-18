@@ -15,6 +15,7 @@ from agent_eval.api.v1.cases import (
     _enforce_case_workflow_rbac,
     _ensure_case_code_available,
     _normalize_custom_fields,
+    _persist_cleared_dataset_version,
     _validate_references,
     _validate_strategy,
 )
@@ -331,6 +332,9 @@ async def promote_candidate(
     )
     db.add(case)
     await db.flush()
+    # R-03：PENDING/REJECTED 不得携带冻结 dataset_version（与 create_case/import_cases 同口径）。
+    if str(case.review_status or "").upper() in {"PENDING", "REJECTED"}:
+        await _persist_cleared_dataset_version(db, case)
     await _add_revision(db, case, RevisionChangeType.CREATE, operator, "候选转正创建")
     await refresh_template_refs(db)
     candidate.status = "PROMOTED"
