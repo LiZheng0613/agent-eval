@@ -15,7 +15,7 @@ from sqlalchemy import delete, event, func, select, text, update
 
 from agent_eval.core import crypto as crypto_module
 from agent_eval.core.config import settings
-from agent_eval.core.context import CurrentUser
+from agent_eval.core.context import CurrentUser, project_context
 from agent_eval.core.control_store import control_store
 from agent_eval.core.crypto import encrypt_value
 from agent_eval.core.security import hash_password
@@ -23,7 +23,8 @@ from agent_eval.db.base import now
 from agent_eval.db.session import SessionLocal, engine, open_bypass_session
 from agent_eval.models.case_triage import CaseTriage, CaseTriageEvent
 from agent_eval.models.environment import Environment
-from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.execution import ExecutionRecord, JudgeResult
+from agent_eval.models.gold_query import FactResult
 from agent_eval.models.task import BatchTask
 from agent_eval.models.test_case import TestCase
 from agent_eval.models.user import SysRole, SysUser
@@ -35,6 +36,8 @@ from agent_eval.services.adapter.extractor import (
     extract_response,
 )
 from agent_eval.services.engine import queue as queue_module
+from agent_eval.services.engine import scheduler as scheduler_module
+from agent_eval.services.engine.executor import CaseExecutor, RunOutcome, _RunProgress
 from agent_eval.services.engine.scheduler import scheduler
 from agent_eval.services.storage import trace_store as trace_store_module
 from agent_eval.services.storage.trace_store import (
@@ -606,7 +609,7 @@ async def test_a3_06_finalize_does_not_overwrite_concurrent_aborting_and_abort_a
         await _cleanup_task_tree(task_id, [case_id])
 
 
-async def test_a3_06_finalize_db_commit_failure_compensates_control_plane(
+async def test_a3_06_finalize_db_commit_failure_keeps_concurrent_aborted_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await _require_db()
@@ -667,25 +670,27 @@ async def test_a3_06_finalize_db_commit_failure_compensates_control_plane(
             async with original_open() as inner:
                 yield _CommitFailSession(inner)
 
-        async def _metrics_pretend_prewrite(db: Any, task: Any) -> Any:
-            # 模拟历史上控制面在 commit 前已被写成终态，验证失败补偿会回退。
-            await control_store.set_state(int(task.id), "FINISHED")
+        async def _metrics_concurrent_abort_completed(db: Any, task: Any) -> Any:
+            # R1-09：DB-first 顺序下 commit 失败时本次尚未写 Redis 终态；
+            # 并发 abort 已完成并写入 ABORTED，禁止反向补偿回旧 RUNNING。
+            await control_store.set_state(int(task.id), "ABORTED")
             return await original_metrics(db, task)
 
         monkeypatch.setattr(queue_module, "open_bypass_session", _open_fail)
         monkeypatch.setattr(
-            queue_module, "compute_task_metrics", _metrics_pretend_prewrite
+            queue_module, "compute_task_metrics", _metrics_concurrent_abort_completed
         )
         with pytest.raises(RuntimeError, match="simulated db commit failure"):
             await queue_module.finalize_task(task_id)
 
-        # DB 事务回滚保持 RUNNING；控制面终态被补偿回原 RUNNING。
         async with open_bypass_session() as db:
             row = await db.get(BatchTask, task_id)
             assert row is not None
             assert row.status == "RUNNING"
             assert row.control_state == "RUNNING"
-        assert await control_store.get_state(task_id) == "RUNNING"
+        assert await control_store.get_state(task_id) == "ABORTED", (
+            "finalize commit 失败不得把并发完成的 ABORTED 补偿回 RUNNING"
+        )
     finally:
         if task_id is not None:
             await control_store.clear(task_id)
@@ -729,6 +734,208 @@ async def test_a3_06_abort_running_task_writes_db_aborting_then_redis(
         if task_id is not None:
             await control_store.clear(task_id)
         await _cleanup_task_tree(task_id, [case_id])
+
+
+# --------------------------------------------------------------------------- #
+# R1-07：终态后损坏 sidecar 不得覆盖 PASS/FAIL；_mark_error 终态保护
+# --------------------------------------------------------------------------- #
+async def test_r1_07_finalize_corrupt_sidecar_preserves_terminal_and_mark_error_guard(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _require_db()
+    monkeypatch.setattr(settings, "trace_storage_dir", str(tmp_path))
+    project = await _project_info()
+    marker = uuid.uuid4().hex[:8]
+    case_id = await _make_case(project["id"], marker)
+    execution_id: int | None = None
+    try:
+        async with open_bypass_session() as db:
+            record = ExecutionRecord(
+                project_id=project["id"],
+                project_stage=project["stage"],
+                trace_uid=str(uuid.uuid4()),
+                task_id=None,
+                case_id=case_id,
+                case_version=1,
+                source="BATCH",
+                status="RUNNING",
+                attempt_no=1,
+                started_at=now(),
+            )
+            db.add(record)
+            await db.flush()
+            execution_id = int(record.id)
+            await db.commit()
+
+        with project_context(
+            project["id"],
+            project["stage"],
+            False,
+            domain_id=project.get("domain_id"),
+        ):
+            ref_info = await trace_store.write_turn_payload(
+                project_id=project["id"],
+                execution_id=execution_id,
+                task_id=None,
+                turn_index=0,
+                payload={"query": "q", "final_answer": "a", "input_source": "STATIC"},
+            )
+            ref = ref_info.ref
+            secrets_path = trace_store._secrets_path(ref, project["id"])
+            secrets_path.parent.mkdir(parents=True, exist_ok=True)
+            secrets_path.write_text("enc:v1:corrupt-sidecar", encoding="utf-8")
+            async with open_bypass_session() as db:
+                row = await db.get(ExecutionRecord, execution_id)
+                assert row is not None
+                row.trace_blob_ref = ref
+                await db.commit()
+
+            outcome = RunOutcome(
+                status="PASS",
+                pass_flag=True,
+                total_score=100.0,
+                termination_status="COMPLETED",
+                turns_used=1,
+                latency_ms=1.0,
+                ttft_ms=1.0,
+                simulator_tokens=0,
+                judge_tokens=0,
+                rule_result=None,
+                judge_result=None,
+                judges=[],
+            )
+            progress = _RunProgress(
+                task_id=None,
+                trace_ref=ref,
+                has_runtime_secrets=False,
+            )
+            ok = await CaseExecutor()._finalize(
+                execution_id,
+                outcome,
+                SimpleNamespace(
+                    simulator_prompt_version=1, judge_prompt_version=1
+                ),
+                progress=progress,
+            )
+            assert ok is True
+            assert secrets_path.exists(), "损坏 sidecar 必须保守保留，不得被静默删除"
+            async with open_bypass_session() as db:
+                row = await db.get(ExecutionRecord, execution_id)
+                assert row is not None
+                assert row.status == "PASS" and row.pass_flag is True
+            trace_data = await trace_store.read_execution_trace(
+                project_id=project["id"], ref=ref
+            )
+            telemetry = (trace_data or {}).get("telemetry") or {}
+            assert telemetry.get("runtime_secrets_discarded") is not True
+
+            await CaseExecutor()._mark_error(
+                execution_id,
+                RuntimeError("late error after terminal"),
+                progress=_RunProgress(task_id=None, trace_ref=ref),
+            )
+            async with open_bypass_session() as db:
+                row = await db.get(ExecutionRecord, execution_id)
+                assert row is not None
+                assert row.status == "PASS" and row.pass_flag is True
+                assert row.error_message is None
+    finally:
+        if execution_id is not None:
+            async with open_bypass_session() as db:
+                await db.execute(
+                    delete(FactResult).where(
+                        FactResult.execution_id == execution_id
+                    )
+                )
+                await db.execute(
+                    delete(JudgeResult).where(
+                        JudgeResult.execution_id == execution_id
+                    )
+                )
+                await db.execute(
+                    delete(ExecutionRecord).where(
+                        ExecutionRecord.id == execution_id
+                    )
+                )
+                await db.execute(delete(TestCase).where(TestCase.id == case_id))
+                await db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# R1-08：无本地 worker abort 不得覆盖并发 retry_failed/resume 的 RUNNING
+# --------------------------------------------------------------------------- #
+async def test_r1_08_abort_no_local_worker_does_not_overwrite_concurrent_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _require_db()
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    project = await _project_info()
+    marker = uuid.uuid4().hex[:8]
+    case_id = await _make_case(project["id"], marker)
+    task_id: int | None = None
+    restarted: list[bool] = []
+    try:
+        async with open_bypass_session() as db:
+            task = BatchTask(
+                project_id=project["id"],
+                code=f"WP03-R108-{marker}",
+                name=f"WP03 R108 {marker}",
+                status="RUNNING",
+                control_state="RUNNING",
+                case_ids=[case_id],
+                total_cases=1,
+                concurrency=1,
+                repeat_rounds=1,
+            )
+            db.add(task)
+            await db.flush()
+            task_id = int(task.id)
+            db.add(
+                ExecutionRecord(
+                    project_id=project["id"],
+                    project_stage=project["stage"],
+                    trace_uid=str(uuid.uuid4()),
+                    task_id=task_id,
+                    case_id=case_id,
+                    case_version=1,
+                    source="BATCH",
+                    status="FAIL",
+                    pass_flag=False,
+                    attempt_no=1,
+                    started_at=now(),
+                    finished_at=now(),
+                )
+            )
+            await db.commit()
+        await control_store.set_state(task_id, "RUNNING")
+
+        async def _concurrent_retry(task: Any, metrics: Any = None) -> None:
+            restarted.append(
+                await queue_module.request_task_start(
+                    int(task.id), retry_failed=True
+                )
+            )
+
+        monkeypatch.setattr(
+            scheduler_module, "emit_task_terminal_notification", _concurrent_retry
+        )
+        assert scheduler.is_running(task_id) is False
+        await scheduler.abort(task_id)
+        assert restarted == [True]
+        assert await control_store.get_state(task_id) == "RUNNING", (
+            "abort 提交后不得用迟到的无条件 ABORTED 覆盖并发 retry_failed 的 RUNNING"
+        )
+        async with open_bypass_session() as db:
+            row = await db.get(BatchTask, task_id)
+            assert row is not None
+            assert row.status == "RUNNING"
+            assert row.control_state == "RUNNING"
+    finally:
+        if task_id is not None:
+            await control_store.clear(task_id)
+            await _cleanup_task_tree(task_id, [case_id])
+        else:
+            await _cleanup_task_tree(None, [case_id])
 
 
 # --------------------------------------------------------------------------- #

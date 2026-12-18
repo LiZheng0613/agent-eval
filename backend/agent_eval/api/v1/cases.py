@@ -1700,6 +1700,8 @@ async def import_cases(
                     getattr(existing, field) != updates[field]
                     for field in (_AUTO_RETURN_FIELDS & set(updates))
                 )
+                revision_summary = "批量导入更新"
+                dataset_version_cleared = False
                 if (
                     str(existing.review_status).upper() == "APPROVED"
                     and content_changed
@@ -1709,6 +1711,16 @@ async def import_cases(
                     updates["reviewed_by"] = None
                     merged["review_status"] = "PENDING"
                     # D2-05：导入更新触发的内容变更同样清空冻结数据集版本
+                    updates["dataset_version"] = None
+                    merged["dataset_version"] = None
+                    dataset_version_cleared = True
+                # R1-05：无论是否内容变化，最终 review_status 非 APPROVED 一律清空冻结版本。
+                if str(merged.get("review_status") or "APPROVED").upper() != "APPROVED":
+                    if (
+                        not dataset_version_cleared
+                        and existing.dataset_version is not None
+                    ):
+                        revision_summary += "；评审状态非 APPROVED，冻结数据集版本已清空"
                     updates["dataset_version"] = None
                     merged["dataset_version"] = None
                 ensure_review_gate(merged)
@@ -1729,7 +1741,7 @@ async def import_cases(
                 existing.current_version += 1
                 await db.flush()
                 await _add_revision(
-                    db, existing, RevisionChangeType.IMPORT, operator, "批量导入更新"
+                    db, existing, RevisionChangeType.IMPORT, operator, revision_summary
                 )
                 await db.flush()
                 imported_ids.append(int(existing.id))
@@ -2073,6 +2085,7 @@ async def update_case(
         getattr(case, field) != updates[field]
         for field in (_AUTO_RETURN_FIELDS & set(updates))
     )
+    dataset_version_cleared = False
     if (
         previous_review_status == "APPROVED"
         and content_changed
@@ -2084,7 +2097,23 @@ async def update_case(
         # 无需 case:freeze 权限），否则冻结数据集统计会出现 PENDING 用例。
         updates["dataset_version"] = None
         merged["dataset_version"] = None
+        dataset_version_cleared = True
         summary = (summary + "；" if summary else "") + "内容变更，评审结论自动退回待评审"
+    # R1-05：最终状态非 APPROVED（含显式 PENDING / REJECTED）一律不得携带冻结版本。
+    if str(merged.get("review_status") or "APPROVED").upper() != "APPROVED":
+        if (
+            not dataset_version_cleared
+            and (
+                case.dataset_version is not None
+                or updates.get("dataset_version") is not None
+            )
+        ):
+            summary = (
+                (summary + "；" if summary else "")
+                + "评审状态非 APPROVED，冻结数据集版本已清空"
+            )
+        updates["dataset_version"] = None
+        merged["dataset_version"] = None
     ensure_review_gate(merged)
 
     for key, value in updates.items():

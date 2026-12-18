@@ -292,9 +292,10 @@ def paginate_issues(
     )
 
 
-#: A4-02：``get_task_failures(compact=True)`` 投影字段，对齐 ``CaseExecutionItem``
-#: 真实 schema 字段并保留执行 ID / 失败诊断信息；``execution_id`` 为兼容旧 Agent
-#: 的别名（值等于 ``id``）。不得包含 ``fail_reason`` 等 schema 不存在字段。
+#: A4-02 / R1-10：``get_task_failures(compact=True)`` 投影字段，严格对齐
+#: ``CaseExecutionItem`` 真实 schema 字段；``execution_id`` 为兼容旧 Agent
+#: 的别名（值等于 ``id``）。不得包含 ``fail_reason`` / ``error_message`` 等
+#: schema 不存在字段。
 _TASK_FAILURE_COMPACT_FIELDS: tuple[str, ...] = (
     "id",
     "execution_id",
@@ -306,7 +307,6 @@ _TASK_FAILURE_COMPACT_FIELDS: tuple[str, ...] = (
     "pass_flag",
     "total_score",
     "error_kind",
-    "error_message",
     "manual_issue_type",
     "manual_root_cause",
     "attempt_no",

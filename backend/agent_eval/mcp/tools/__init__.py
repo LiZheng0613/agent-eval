@@ -552,15 +552,23 @@ def filter_tools_for_token(tools: list[Any]) -> list[Any]:
                 continue
             result.append(tool)
             continue
+        registered = False
         if name in _READ_TOOL_REQUIREMENTS:
+            registered = True
             requirement = _READ_TOOL_REQUIREMENTS[name]
             if scopes is not None and not _read_requirement_allows(scopes, requirement):
                 continue
         required = _WRITE_TOOL_REQUIREMENTS.get(name)
-        if required is not None and scopes is not None:
-            accepted = (required,) if isinstance(required, str) else required
-            if not any(_scope_allows(scopes, item) for item in accepted):
-                continue
+        if required is not None:
+            registered = True
+            if scopes is not None:
+                accepted = (required,) if isinstance(required, str) else required
+                if not any(_scope_allows(scopes, item) for item in accepted):
+                    continue
+        if not registered:
+            # 观察 #4：受限令牌下未登记工具一律 fail-closed 隐藏，避免未来新增
+            # 工具漏登记即默认放行；开发兼容模式（scope_type 为空）已在上面提前返回。
+            continue
         result.append(tool)
     return result
 

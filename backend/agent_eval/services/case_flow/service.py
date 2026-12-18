@@ -169,6 +169,44 @@ async def candidate_changes_requested_approval_id(
     )
 
 
+async def lock_candidate_row_for_update(
+    db: AsyncSession, candidate_id: int
+) -> CaseCandidate | None:
+    """R1-06：统一候选 → 审批加锁顺序，先锁候选行并刷新 identity map。"""
+    return (
+        await db.execute(
+            select(CaseCandidate)
+            .where(CaseCandidate.id == int(candidate_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
+async def lock_candidate_inflight_approvals(
+    db: AsyncSession, candidate_id: int
+) -> tuple[bool, bool]:
+    """R1-06：持有候选行锁后，用单次 ``FOR UPDATE`` 读取全部在途审批状态。
+
+    返回 ``(has_pending, has_changes_requested)``，消除 PENDING 与
+    CHANGES_REQUESTED 两次普通查询之间的 TOCTOU 窗口。
+    """
+    rows = (
+        await db.execute(
+            select(ApprovalRequest.id, ApprovalRequest.status)
+            .where(
+                ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+                _candidate_flow_approval_condition(candidate_id),
+                ApprovalRequest.status.in_(_CANDIDATE_INFLIGHT_APPROVAL_STATUSES),
+            )
+            .order_by(ApprovalRequest.id.asc())
+            .with_for_update()
+        )
+    ).all()
+    statuses = {str(row[1]).upper() for row in rows}
+    return "PENDING" in statuses, "CHANGES_REQUESTED" in statuses
+
+
 def _new_flow_approval(
     *,
     source: Project,
@@ -2835,7 +2873,7 @@ async def refresh_case_flow_for_resubmit(
     if str(approval.resource_type) == "case_candidate":
         candidate_lookup_id = approval.source_candidate_id or approval.resource_id
         candidate = (
-            await db.get(CaseCandidate, int(candidate_lookup_id))
+            await lock_candidate_row_for_update(db, int(candidate_lookup_id))
             if candidate_lookup_id is not None
             else None
         )

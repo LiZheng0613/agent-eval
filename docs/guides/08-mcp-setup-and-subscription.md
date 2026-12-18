@@ -46,7 +46,7 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 | :--- | :--- | :--- |
 | **只读收消息 + 消红点** | `notification:read` | 可见并调用 `get_my_context`、`list_notifications`、`manage_notifications`（只读 + `mark_read`/`mark_all_read`），同时可连 `WS /api/v1/ws/notifications` |
 | **消息收发 + 通过 MCP 改订阅规则** | `notification:read, notification:subscribe_self` | 额外允许修改本人通知总开关、更新订阅矩阵及测试外部通道 |
-| **日常质检排障 + 通知闭环** | `notification:read, dashboard:read, stats:read, task:read, execution:read, case:read` | 收到失败通知后可拉取 `get_task_failures`、`get_execution_trace`、`get_case_detail` 做只读分析；`get_dashboard_overview` / `get_fact_stats` 及 `agent-eval://overview/dashboard` 还需 `stats:read`（同时需要 `execution:read`） |
+| **日常质检排障 + 通知闭环** | `notification:read, dashboard:read, stats:read, task:read, execution:read, case:read` | 收到失败通知后可拉取 `get_task_failures`、`get_execution_trace`、`get_case_detail` 做只读分析；大盘总览 `get_dashboard_overview` 及 `agent-eval://overview/dashboard` 需 `execution:read + stats:read`，事实统计 `get_fact_stats` 仅需 `stats:read` |
 | **含统一审批闭环（`manage_approvals`）** | 在上一行基础上追加 `case_flow:pull, case_flow:promote_submit, case_flow:promote_approve` | 配合两阶段 `confirm_token` 完成人工确认后审批 |
 
 > 个人令牌（`PROJECT` / `USER`）会自动剥离平台用户/角色/运维/全局项目治理接口访问权限（触发时返回 `403 MCP_PLATFORM_FORBIDDEN`）。

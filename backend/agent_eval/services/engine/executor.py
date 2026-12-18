@@ -79,6 +79,7 @@ from agent_eval.services.llm.client import LLMClient
 from agent_eval.services.llm.retry import chat_json
 from agent_eval.services.storage.trace_store import (
     HEAVY_TRACE_FIELDS,
+    RuntimeSecretsReadError,
     TraceFileRef,
     TraceFileStore,
     TraceStorageError,
@@ -2434,16 +2435,31 @@ class CaseExecutor:
                 had_secrets = bool(
                     getattr(progress, "has_runtime_secrets", False)
                 )
+                secrets_unreadable = False
                 if not had_secrets:
-                    had_secrets = bool(
-                        await trace_store.read_execution_secrets(
-                            project_id=int(cleanup_project_id),
-                            ref=trace_ref,
-                            domain_code=cleanup_domain,
-                            stage=cleanup_stage,
+                    try:
+                        had_secrets = bool(
+                            await trace_store.read_execution_secrets(
+                                project_id=int(cleanup_project_id),
+                                ref=trace_ref,
+                                domain_code=cleanup_domain,
+                                stage=cleanup_stage,
+                            )
                         )
-                    )
-                if had_secrets:
+                    except RuntimeSecretsReadError:
+                        # R1-07：终态已提交后才收口旁路文件；损坏/密钥轮换的 sidecar
+                        # 按“存在运行期密钥”保守保留，不向上抛出覆盖 PASS/FAIL，
+                        # 也不写 runtime_secrets_discarded 标记。
+                        secrets_unreadable = True
+                        had_secrets = True
+                        logger.warning(
+                            "阶段 A 运行期密钥旁路文件不可读，保留旁路文件 execution=%s",
+                            execution_id,
+                            exc_info=True,
+                        )
+                if secrets_unreadable:
+                    pass
+                elif had_secrets:
                     flag_persisted = False
                     try:
                         await trace_store.save_execution_trace(
@@ -2504,6 +2520,15 @@ class CaseExecutor:
                 logger.warning(
                     "STALE_RESULT_DISCARDED execution=%s reason=error_after_fence_loss",
                     execution_id,
+                )
+                return
+            if str(record.status) not in ACTIVE_EXEC_STATUSES:
+                # R1-07：终态已提交后的异常不得覆盖已收口的 PASS/FAIL/ABORTED。
+                await db.rollback()
+                logger.warning(
+                    "STALE_RESULT_DISCARDED execution=%s status=%s reason=error_after_terminal",
+                    execution_id,
+                    record.status,
                 )
                 return
             record.status = ExecutionStatus.ERROR

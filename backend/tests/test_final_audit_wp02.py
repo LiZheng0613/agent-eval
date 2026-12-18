@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator
+from io import BytesIO
+from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
+from openpyxl import load_workbook
 from sqlalchemy import delete, event, select
+from sqlalchemy.dialects import postgresql
 
 from agent_eval.api.v1.candidates import (
     promote_candidate,
@@ -864,3 +869,283 @@ async def test_a2_05_prompt_rollback_audit_and_cache_scope(
                     )
                 )
             await db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# R1-05：显式非 APPROVED PATCH 与 Excel 导入统一清空 dataset_version
+# --------------------------------------------------------------------------- #
+def _sheet_with_review_status(content: bytes, status: str) -> bytes:
+    workbook = load_workbook(BytesIO(content))
+    sheet = workbook.active
+    headers = [cell.value for cell in sheet[1]]
+    col = headers.index("审核状态") + 1
+    sheet.cell(row=2, column=col, value=status)
+    buffer = BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+async def test_r1_05_patch_and_excel_import_non_approved_clear_dataset_version(
+    client: httpx.AsyncClient,
+) -> None:
+    suffix = _suffix()
+    qa = await _project_info(QA_CODE)
+    headers = await _admin_headers(client, qa.id)
+    created = await client.post(
+        "/cases",
+        headers=headers,
+        json={
+            "code": f"R1-05-{suffix}",
+            "name": "R1-05 非 APPROVED 清冻结版本",
+            "case_type": "SINGLE",
+            "query": "本期账单金额？",
+        },
+    )
+    assert created.status_code == 200, created.text
+    case_id = int(created.json()["id"])
+    try:
+        async def _set_status(status: str, dataset_version: str | None) -> None:
+            async with open_bypass_session() as db:
+                row = await db.get(CaseModel, case_id)
+                assert row is not None
+                row.review_status = status
+                row.dataset_version = dataset_version
+                await db.commit()
+
+        async def _latest_summary() -> str:
+            async with open_bypass_session() as db:
+                revision = (
+                    await db.execute(
+                        select(RevisionModel)
+                        .where(RevisionModel.case_id == case_id)
+                        .order_by(RevisionModel.id.desc())
+                        .limit(1)
+                    )
+                ).scalar_one()
+                return revision.summary or ""
+
+        # 1) 显式 PATCH review_status=PENDING（无内容变更）清空冻结版本并写修订摘要
+        await _set_status("APPROVED", "patch-v1")
+        patched = await client.put(
+            f"/cases/{case_id}",
+            headers=headers,
+            json={"review_status": "PENDING"},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["review_status"] == "PENDING"
+        assert patched.json()["dataset_version"] is None
+        assert "冻结数据集版本已清空" in await _latest_summary()
+
+        # 2) 显式 PATCH review_status=REJECTED（无内容变更）同样清空
+        await _set_status("APPROVED", "patch-v2")
+        rejected = await client.put(
+            f"/cases/{case_id}",
+            headers=headers,
+            json={"review_status": "REJECTED"},
+        )
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["review_status"] == "REJECTED"
+        assert rejected.json()["dataset_version"] is None
+
+        # 3) Excel 导入显式改为 PENDING / REJECTED 同样清空冻结版本
+        for next_status, frozen in (("PENDING", "excel-v1"), ("REJECTED", "excel-v2")):
+            await _set_status("APPROVED", frozen)
+            exported = await client.get(
+                "/cases/export",
+                headers=headers,
+                params={"ids": case_id},
+            )
+            assert exported.status_code == 200, exported.text
+            modified = _sheet_with_review_status(exported.content, next_status)
+            imported = await client.post(
+                "/cases/import",
+                headers=headers,
+                params={"dry_run": "false", "on_conflict": "upsert"},
+                files={
+                    "file": (
+                        "cases.xlsx",
+                        modified,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                },
+            )
+            assert imported.status_code == 200, imported.text
+            result = imported.json()
+            assert result["failed"] == 0, result
+            assert result["updated"] == 1, result
+            detail = await client.get(f"/cases/{case_id}", headers=headers)
+            assert detail.status_code == 200, detail.text
+            body = detail.json()
+            assert body["review_status"] == next_status
+            assert body["dataset_version"] is None
+            assert "冻结数据集版本已清空" in await _latest_summary()
+    finally:
+        await client.delete(f"/cases/{case_id}", headers=headers)
+
+
+# --------------------------------------------------------------------------- #
+# 观察 #10：A2-06 软删自定义字段历史值 API 透传容错
+# --------------------------------------------------------------------------- #
+async def test_a2_06_soft_deleted_custom_field_history_value_tolerated_by_api(
+    client: httpx.AsyncClient,
+) -> None:
+    suffix = _suffix()
+    qa = await _project_info(QA_CODE)
+    headers = await _admin_headers(client, qa.id)
+    key = f"a206_{suffix}"
+    field_id: int | None = None
+    case_id: int | None = None
+    try:
+        created_field = await client.post(
+            "/cases/fields",
+            headers=headers,
+            json={
+                "key": key,
+                "label": f"A2-06 历史字段 {suffix}",
+                "field_type": "TEXT",
+            },
+        )
+        assert created_field.status_code in {200, 201}, created_field.text
+        field_id = int(created_field.json()["id"])
+
+        created_case = await client.post(
+            "/cases",
+            headers=headers,
+            json={
+                "code": f"R1-A206-{suffix}",
+                "name": "A2-06 软删字段历史值",
+                "case_type": "SINGLE",
+                "query": "测试问题",
+                "custom_fields": {key: "历史值"},
+            },
+        )
+        assert created_case.status_code == 200, created_case.text
+        case_id = int(created_case.json()["id"])
+        assert created_case.json()["custom_fields"][key] == "历史值"
+
+        deleted = await client.delete(
+            f"/cases/fields/{field_id}", headers=headers
+        )
+        assert deleted.status_code == 200, deleted.text
+
+        # 客户端整份回传历史值（未修改该字段）只改名称：后端容忍并保留历史值
+        patched = await client.put(
+            f"/cases/{case_id}",
+            headers=headers,
+            json={
+                "name": "A2-06 兼容整份回传历史值",
+                "custom_fields": {key: "历史值"},
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["custom_fields"][key] == "历史值"
+
+        # 改写已软删字段的值仍必须拒绝
+        rejected = await client.put(
+            f"/cases/{case_id}",
+            headers=headers,
+            json={
+                "custom_fields": {key: "被篡改的新值"},
+            },
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert "已停用" in rejected.text or "不能写入" in rejected.text
+    finally:
+        if case_id is not None:
+            await client.delete(f"/cases/{case_id}", headers=headers)
+        if field_id is not None:
+            async with open_bypass_session() as db:
+                await db.execute(
+                    delete(CaseFieldDefinition).where(
+                        CaseFieldDefinition.id == field_id
+                    )
+                )
+                await db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# R1-06：候选 -> 审批统一锁序与单次在途审批查询
+# --------------------------------------------------------------------------- #
+class _RowsResult:
+    def __init__(self, rows: list[tuple[int, str]]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[tuple[int, str]]:
+        return self._rows
+
+
+class _LockRecordingSession:
+    def __init__(self, rows: list[tuple[int, str]]) -> None:
+        self.rows = rows
+        self.statements: list[str] = []
+        self.params: list[dict[str, Any]] = []
+
+    async def execute(self, stmt: Any) -> _RowsResult:
+        compiled = stmt.compile(dialect=postgresql.dialect())
+        self.statements.append(str(compiled))
+        self.params.append(dict(compiled.params))
+        return _RowsResult(self.rows)
+
+
+async def test_r1_06_candidate_inflight_single_query_and_resubmit_lock_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pending_changes = _LockRecordingSession(
+        [(1, "PENDING"), (2, "CHANGES_REQUESTED")]
+    )
+    assert await case_flow_service.lock_candidate_inflight_approvals(
+        pending_changes, 42  # type: ignore[arg-type]
+    ) == (True, True)
+    assert len(pending_changes.statements) == 1
+    sql = pending_changes.statements[0]
+    assert "FROM approval_request" in sql
+    assert "FOR UPDATE" in sql
+    assert "approval_request.status IN" in sql
+    params_text = str(pending_changes.params[0])
+    assert "PENDING" in params_text and "CHANGES_REQUESTED" in params_text
+
+    only_changes = _LockRecordingSession([(2, "CHANGES_REQUESTED")])
+    assert await case_flow_service.lock_candidate_inflight_approvals(
+        only_changes, 42  # type: ignore[arg-type]
+    ) == (False, True)
+    assert len(only_changes.statements) == 1
+
+    empty = _LockRecordingSession([])
+    assert await case_flow_service.lock_candidate_inflight_approvals(
+        empty, 42  # type: ignore[arg-type]
+    ) == (False, False)
+
+    service = ApprovalService()
+    calls: list[tuple[str, Any]] = []
+    row = SimpleNamespace(
+        source_candidate_id=55,
+        resource_type="case_candidate",
+        resource_id=55,
+        kind="CASE_PROMOTION",
+    )
+
+    async def _fake_load(
+        db: Any, approval_id: int, *, for_update: bool = False
+    ) -> Any:
+        calls.append(("load", for_update))
+        if for_update:
+            raise RuntimeError("lock-approval")
+        return row
+
+    async def _fake_lock_candidate(db: Any, candidate_id: int) -> Any:
+        calls.append(("lock_candidate", candidate_id))
+        return SimpleNamespace(id=candidate_id)
+
+    monkeypatch.setattr(service, "_load", _fake_load)
+    monkeypatch.setattr(
+        case_flow_service, "lock_candidate_row_for_update", _fake_lock_candidate
+    )
+    with pytest.raises(RuntimeError, match="lock-approval"):
+        await service.resubmit(
+            1, user=await _admin_user(), db=SimpleNamespace()  # type: ignore[arg-type]
+        )
+    assert calls == [
+        ("load", False),
+        ("lock_candidate", 55),
+        ("load", True),
+    ]

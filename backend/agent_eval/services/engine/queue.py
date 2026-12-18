@@ -2472,23 +2472,8 @@ async def finalize_task(task_id: int) -> str | None:
             await db.commit()
         except Exception:
             await db.rollback()
-            # DB commit 失败时补偿控制面：仅当控制面仍是本次目标终态时才回退，
-            # 绝不覆盖并发 abort 写入的 ABORTING。
-            try:
-                if state is None:
-                    await control_store.clear_if_state(
-                        task_id, expected=final_control_state
-                    )
-                elif state != final_control_state:
-                    await control_store.transition(
-                        task_id,
-                        state,
-                        expected={final_control_state},
-                    )
-            except Exception:
-                logger.warning(
-                    "finalize DB 提交失败后补偿控制面失败 task=%s", task_id, exc_info=True
-                )
+            # R1-09：DB-first 顺序下 commit 失败时本次尚未写入 Redis 终态，禁止做
+            # 任何反向补偿（否则会把并发完成的 ABORTED 回退为旧 RUNNING）；直接回滚抛出。
             raise
         if final_control_state == ControlState.ABORTED.value:
             allowed_states: set[str | None] = {

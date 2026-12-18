@@ -257,17 +257,18 @@ async def test_a4_02_compact_task_failures_keeps_real_schema_fields() -> None:
         "pass_flag",
         "total_score",
         "manual_issue_type",
-        "error_message",
     ):
         assert compact_item[key] == record[key], key
     assert compact_item["execution_id"] == record["id"]
     assert "fail_reason" not in compact_item
     assert "retryable" not in compact_item
+    assert "error_message" not in compact_item
 
-    # schema 白名单契约：除兼容别名 execution_id 与诊断字段 error_message 外都必须是真实字段
-    allowed = set(CaseExecutionItem.model_fields) | {"execution_id", "error_message"}
+    # schema 白名单契约：除兼容别名 execution_id 外都必须是 CaseExecutionItem 真实字段
+    allowed = set(CaseExecutionItem.model_fields) | {"execution_id"}
     assert set(compact_item) <= allowed
     assert set(tasks_tool._TASK_FAILURE_COMPACT_FIELDS) <= allowed
+    assert "error_message" not in tasks_tool._TASK_FAILURE_COMPACT_FIELDS
 
 
 # --------------------------------------------------------------------------- #
@@ -514,6 +515,16 @@ def test_a4_06_tool_requirement_tables_cover_all_42_tools() -> None:
     tools = [SimpleNamespace(name=name) for name in ALL_TOOL_NAMES]
     assert len(filter_tools_for_token(tools)) == 42
 
+    # 观察 #4：受限令牌下未登记工具 fail-closed 隐藏
+    future_tools = [SimpleNamespace(name="future_unregistered_tool")]
+    scope_token = mcp_token_scope_type_var.set("USER")
+    scopes_token = mcp_scopes_var.set(frozenset({"task:read"}))
+    try:
+        assert filter_tools_for_token(future_tools) == []
+    finally:
+        mcp_scopes_var.reset(scopes_token)
+        mcp_token_scope_type_var.reset(scope_token)
+
     # 每个单 scope 读工具：满足即见、缺失即隐藏
     for tool_name, requirement in _READ_TOOL_REQUIREMENTS.items():
         if isinstance(requirement, str):
@@ -635,7 +646,10 @@ async def test_a4_07_ignore_upstream_preview_degrades_when_case_read_forbidden()
         {
             ("GET", "/case-flow/cases/77/upstream-diff"): {
                 "dev_case_id": 77,
-                "case_code": "DEV-CASE-77",
+                "dev_case_code": "DEV-CASE-77",
+                "upstream_case_id": 88,
+                "local_version": 2,
+                "upstream_version": 3,
                 "total": 1,
                 "changes": [{"path": "query"}],
             },

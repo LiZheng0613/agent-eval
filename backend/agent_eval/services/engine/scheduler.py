@@ -1152,13 +1152,48 @@ class BatchScheduler:
                     closed = await self._close_running_executions(db, task_id)
                     metrics = await compute_task_metrics(db, task)
                     apply_metrics_to_task(task, metrics)
-                    await db.commit()
+                    # R1-08：DB 行锁仍持有时条件定稿控制面；并发 retry_failed/resume
+                    # 必须等待本事务提交后再条件迁移 RUNNING，绝不会被迟到的无条件生效覆盖。
+                    previous_state = await control_store.get_state(task_id)
+                    transitioned = await control_store.transition(
+                        task_id,
+                        ControlState.ABORTED.value,
+                        expected={
+                            None,
+                            "RUNNING",
+                            "ABORTING",
+                            "ABORTED",
+                            "FINISHED",
+                            "FAILED",
+                        },
+                    )
+                    try:
+                        await db.commit()
+                    except Exception:
+                        await db.rollback()
+                        if transitioned:
+                            try:
+                                if previous_state is None:
+                                    await control_store.clear_if_state(
+                                        task_id,
+                                        expected=ControlState.ABORTED.value,
+                                    )
+                                elif previous_state != ControlState.ABORTED.value:
+                                    await control_store.transition(
+                                        task_id,
+                                        previous_state,
+                                        expected={ControlState.ABORTED.value},
+                                    )
+                            except Exception:
+                                logger.warning(
+                                    "abort DB 提交失败后恢复控制面失败 task=%s",
+                                    task_id,
+                                    exc_info=True,
+                                )
+                        raise
                     await emit_task_terminal_notification(task, metrics)
                     await self._publish_aborted_executions(closed)
                     await self._publish_status(task)
-                # 落库完成后把控制面定稿为 ABORTED，避免 ABORTING 永久残留——
-                # ABORTING 只应表示「仍在下发的终止意图」。
-                await control_store.set_state(task_id, ControlState.ABORTED.value)
             finally:
                 await control_store.release_lock(lock_name, token)
         self._cleanup_locks(task_id)
