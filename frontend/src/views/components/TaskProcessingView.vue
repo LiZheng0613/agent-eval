@@ -84,10 +84,13 @@ function clusterRouteQuery(): Record<string, string> {
 function switchClusterTask(taskId: number): void {
   if (!taskId || taskId === props.task.id) return
   const routeName = typeof route.name === 'string' ? route.name : 'task-detail'
+  const nextQuery: Record<string, any> = { ...route.query }
+  delete nextQuery.focus
+  delete nextQuery.triage_page
   void router.push({
     name: routeName,
     params: { ...route.params, id: String(taskId) },
-    query: { ...route.query },
+    query: nextQuery,
   })
 }
 
@@ -508,6 +511,14 @@ async function loadItems(): Promise<void> {
       page_size: pageSize.value,
     })
     if (seq !== requestSeq) return
+    if (page.value > 1 && result.items.length === 0 && result.total > 0) {
+      const clamped = Math.max(1, Math.ceil(result.total / pageSize.value))
+      if (clamped !== page.value) {
+        page.value = clamped
+        void loadItems()
+        return
+      }
+    }
     items.value = result.items
     total.value = result.total
   } catch (exc) {

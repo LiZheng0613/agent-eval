@@ -204,6 +204,11 @@ export function lastDelivery(): number | null {
   return lastDeliveryId
 }
 
+/** 登出时立即关闭通知连接，避免卸载前异步帧回写旧用户的 lastDeliveryId。 */
+export function disconnectNotificationStream(): void {
+  disconnect()
+}
+
 /** 测试与重连场景下重置游标。 */
 export function resetLastDelivery(): void {
   lastDeliveryId = null

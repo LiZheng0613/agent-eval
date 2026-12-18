@@ -81,7 +81,7 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 | **用例资产** | 8 | `search_cases`, `get_case_detail`, `manage_case`, `manage_case_governance`, `get_case_revisions`, `get_case_trend_and_compare`, `debug_case_sandbox`, `import_or_export_cases` |
 | **批量任务** | 6 | `list_tasks`, `create_task`, `get_task_progress`, `get_task_failures`, `control_task`, `update_task_config` |
 | **执行、Trace 与遥测** | 8 | `list_executions`, `get_execution_trace`, `get_execution_raw_excerpt`, `annotate_execution`, `export_results`, `get_task_failure_summary`, `get_task_export_info`, `refresh_execution_telemetry` |
-| **统一审批与用例流转** | 2 | `manage_approvals`（11 类统一审批 10 动作）, `manage_case_flow`（上游只读对比与流转查询） |
+| **统一审批与用例流转** | 2 | `manage_approvals`（11 类统一审批 10 动作）, `manage_case_flow`（上游对比、流转查询与两阶段确认 `ignore_upstream`） |
 | **环境、模型、Prompt 与底座** | 5 | `manage_environment`, `manage_environment_variables_and_debug`, `manage_model`, `manage_prompt`, `manage_telemetry_provider` |
 | **口径、候选、取数与判分器** | 4 | `manage_caliber`, `manage_candidate`, `manage_capability_and_datasource`（DataSource 仅保留 `impact/fork/deprecate`）, `manage_grader` |
 | **维护、权限审计与 Worker 运维** | 3 | `manage_maintenance`, `manage_access_and_audit`, `manage_ops_workers` |

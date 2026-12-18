@@ -7,7 +7,10 @@ import type { UserProfile } from '../types'
 import { clearAiDraftsForUser } from '../utils/aiDraftStorage'
 import { CURRENT_USER_KEY } from '../utils/lastWorkspace'
 import { isPlatformAdminProfile, isRestrictedTokenProfile } from '../utils/authIdentity'
-import { resetLastDelivery } from '../composables/useNotificationStream'
+import {
+  disconnectNotificationStream,
+  resetLastDelivery,
+} from '../composables/useNotificationStream'
 import { useDebugStore } from './debug'
 import { useWorkspaceStore } from './workspace'
 
@@ -166,6 +169,7 @@ export const useAuthStore = defineStore('auth', () => {
     // AUDIT-034：登出时清理当前用户的 AI 用例草稿（跨项目）与旧版全局固定键，杜绝换号串台。
     clearAiDraftsForUser(user.value?.id)
     setToken(null)
+    disconnectNotificationStream()
     resetLastDelivery()
     localStorage.removeItem(CURRENT_USER_KEY)
     token.value = null

@@ -90,3 +90,14 @@ test('SR-20 / SR-21 / SR-23 / SR-27 / SR-28：前端回归门控与交互契约'
   assert.match(readme, /12 Resources/)
   assert.doesNotMatch(readme, /11 Resources/)
 })
+
+test('Committer review: clearRuntimeFilters resets page, switchClusterTask strips focus/page, logout disconnects WS first', () => {
+  const workbench = read('views/cases/CaseWorkbenchView.vue')
+  assert.match(workbench, /function clearRuntimeFilters\(\): void \{[\s\S]*?page\.value = 1[\s\S]*?reloadAll\(\)/)
+
+  const taskProcessing = read('views/components/TaskProcessingView.vue')
+  assert.match(taskProcessing, /function switchClusterTask\([\s\S]*?delete nextQuery\.focus[\s\S]*?delete nextQuery\.triage_page/)
+
+  const authStore = read('stores/auth.ts')
+  assert.match(authStore, /disconnectNotificationStream\(\)\s+resetLastDelivery\(\)/)
+})

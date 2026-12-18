@@ -324,7 +324,7 @@ LLM 出问题时，系统**不会因此判失败**：
 |---|---|---|
 | `clarify` | 反问/澄清 | 必问槽位是否问到；是否先报了金额 |
 | `answer_with_assumption` | 声明假设后作答 | 是否有假设标记；是否匹配场景；场景值对不对 |
-| `partial` | 只答一部分并说明 | 指定的必须事实是否给出（支持 fact `id` / `label`；历史脏数据非空但命中 0 条时按 `partial_required_facts_unmatched` fail-closed） |
+| `partial` | 只答一部分并说明 | 指定的必须事实是否给出（支持 fact `id` / `label`；历史脏数据非空且任一条未命中时按 `partial_required_facts_unmatched` fail-closed） |
 | `refuse` | 拒绝并说明原因 | 只看拒绝语气（原因不校验） |
 
 **规则：至少勾 2 种，否则保存失败。**
@@ -686,7 +686,7 @@ JSON key 绑定
 | 假设声明 | 场景名称，**不逐字校验** | 只要求出现「按/假设/口径/默认」等标记 |
 | 该假设下的期望值 | 如 `268.5` | 生成场景标量事实；数字后的文字也会变成必含文本 |
 | 允许部分披露 | 勾选 | — |
-| 部分披露必须给出的业务事实 | 填 Must 事实的 **id 或业务名称（label）** | 按 id/label 精确匹配；未命中项在创建/更新/导入时直接返回 **422** 并列出未命中项；历史脏数据运行期命中 0 条时 facts 闸门失败（`partial_required_facts_unmatched`），不再静默放行 |
+| 部分披露必须给出的业务事实 | 填 Must 事实的 **id 或业务名称（label）** | 按 id/label 精确匹配；未命中项在创建/更新/导入时直接返回 **422** 并列出未命中项；历史脏数据运行期任一条未命中时 facts 闸门失败（`partial_required_facts_unmatched`），不再静默放行 |
 | 允许拒绝并说明原因 | 勾选 | `must_reason` 当前**无代码校验** |
 
 #### 9.6.1 「澄清必须问到的槽位」到底是什么
@@ -864,7 +864,7 @@ A：无判定时该事实为 `degraded`，门禁时被忽略 = 自动放行；�
 A：已支持。集合/TopN 的 `aliases` 会与候选值一起参与匹配。
 
 **Q：部分披露的业务名称填错了会怎样？**
-A：保存/更新/导入校验时即返回 **422**，错误信息会列出未命中 `answer_envelope.must` 中任何 `id`/`label` 的条目。判分器同时按 Must 事实的 `id` 与 `label` 匹配；若历史脏数据绕过校验导致非空 `required_facts` 命中 0 条，运行期不再静默退化为"不要求任何事实"，而是判 facts 闸门失败并标注 `partial_required_facts_unmatched`（fail-closed）。
+A：保存/更新/导入校验时即返回 **422**，错误信息会列出未命中 `answer_envelope.must` 中任何 `id`/`label` 的条目。判分器同时按 Must 事实的 `id` 与 `label` 匹配；若历史脏数据绕过校验导致非空 `required_facts` 中存在任一条未命中，运行期不再静默退化为"不要求任何事实"，而是判 facts 闸门失败并标注 `partial_required_facts_unmatched`（fail-closed）。
 
 **Q：修改了事实内容，为什么评审又变回待评审了？**
 A：事实内容（值/类型/单位/容差/别名/`require_name`）变化会重置该事实为待取证，并让已通过评审的用例退回。

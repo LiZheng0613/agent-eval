@@ -344,6 +344,7 @@ function isDebouncedTextField(key: string): boolean {
 
 function clearRuntimeFilters(): void {
   Object.assign(runtimeFilters, emptyRuntimeFilters())
+  page.value = 1
   clearSelection()
   reloadAll()
 }
