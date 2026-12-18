@@ -497,9 +497,13 @@ async def _load_pat_ticket_user(db: AsyncSession, payload: dict) -> CurrentUser:
     if ticket_scope_type != scope_type:
         raise _unauthorized("下载凭证作用域与令牌不匹配")
     db_scopes = normalize_token_scopes(row.scopes)
-    ticket_scopes = normalize_token_scopes(payload.get("scopes") or [])
     # 取交集：令牌后续收窄 scopes 时旧票据自动降权，绝不放大。
-    scopes = db_scopes & ticket_scopes if ticket_scopes else db_scopes
+    # SR-05：显式 "scopes": [] 必须 fail-closed 为空集，不得回退到 db_scopes。
+    if "scopes" in payload:
+        ticket_scopes = normalize_token_scopes(payload.get("scopes") or [])
+        scopes = db_scopes & ticket_scopes
+    else:
+        scopes = db_scopes
     if not scopes:
         raise _unauthorized("令牌未声明任何权限范围")
 

@@ -180,14 +180,15 @@ async def resolve_inbox_delivery(
     ]
 
     def _apply_project_scope(stmt: Any) -> Any:
+        if project_id is None and allowed_project_ids is None:
+            return stmt
+        # SR-07：同时传 project_id 与 allowed_project_ids 时只 JOIN 一次。
+        stmt = stmt.join(
+            NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id
+        )
         if project_id is not None:
-            stmt = stmt.join(
-                NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id
-            ).where(NotificationEvent.project_id == int(project_id))
+            stmt = stmt.where(NotificationEvent.project_id == int(project_id))
         if allowed_project_ids is not None:
-            stmt = stmt.join(
-                NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id
-            )
             if allowed_project_ids:
                 stmt = stmt.where(
                     NotificationEvent.project_id.in_(sorted(allowed_project_ids))

@@ -409,7 +409,11 @@ def _preserve_masked_ciphertexts(
         if value == "***":
             encrypted_key = f"{key_text}_encrypted"
             if encrypted_key in old_dict:
+                # 既有密文行：沿用旧密文，避免无意义重加密。
                 new[encrypted_key] = old_dict[encrypted_key]
+                new.pop(key_text, None)
+            elif encrypted_key in new:
+                # SR-06：旧明文行 + new 已含刚加密出的密文，严禁回填旧明文覆盖密文。
                 new.pop(key_text, None)
             elif key_text in old_dict:
                 new[key_text] = old_dict[key_text]

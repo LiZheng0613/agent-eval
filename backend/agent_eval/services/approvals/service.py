@@ -1673,6 +1673,7 @@ class ApprovalService:
         from_statuses: tuple[str, ...] | frozenset[str],
         new_status: str,
         conflict_message: str = "审批单已被并发处理，请刷新后重试",
+        extra_values: dict[str, Any] | None = None,
     ) -> None:
         """R1-A02：条件状态迁移 ``WHERE id=? AND status IN (?)`` + rowcount 校验。
 
@@ -1686,7 +1687,7 @@ class ApprovalService:
                 ApprovalRequest.id == approval_id,
                 ApprovalRequest.status.in_(list(from_statuses)),
             )
-            .values(status=new_status)
+            .values(status=new_status, **(extra_values or {}))
             .execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
@@ -2012,14 +2013,24 @@ class ApprovalService:
                 row.summary = (draft.summary or "")[:4000] or None
                 row.submit_note = draft.submit_note or row.submit_note
                 row.detail_json = redact_payload(draft.detail_json or {})
+            # SR-01：将 dedupe_key 与 status=PENDING 在同一条件 UPDATE 中原子落库，
+            # 唯一键冲突（并发重提 / 换键撞在途单）在 try 内捕获并返回 409。
+            try:
+                await self._transition_status(
+                    session,
+                    row,
+                    from_statuses=APPROVAL_RESUBMITTABLE_STATUSES,
+                    new_status=ApprovalStatus.PENDING.value,
+                    conflict_message="审批单状态已变更，无法重新提交",
+                    extra_values=(
+                        {"dedupe_key": draft.dedupe_key} if draft is not None else None
+                    ),
+                )
+            except IntegrityError as exc:
+                await session.rollback()
+                raise ConflictError("审批单已被并发修改，请刷新后重试") from exc
+            if draft is not None:
                 row.dedupe_key = draft.dedupe_key
-            await self._transition_status(
-                session,
-                row,
-                from_statuses=APPROVAL_RESUBMITTABLE_STATUSES,
-                new_status=ApprovalStatus.PENDING.value,
-                conflict_message="审批单状态已变更，无法重新提交",
-            )
             row.reviewer_id = None
             row.reviewer_name = None
             row.review_comment = None

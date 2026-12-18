@@ -674,6 +674,7 @@ async def _notification_ack_result(
         conditions = [
             NotificationDelivery.user_id == user_id,
             NotificationDelivery.delivery_kind == "INBOX",
+            NotificationDelivery.status != "DEAD",
             NotificationDelivery.read_at.is_(None),
         ]
         stmt = select(func.count(NotificationDelivery.id))
@@ -745,6 +746,7 @@ async def _notification_unread_count(
         conditions = [
             NotificationDelivery.user_id == user_id,
             NotificationDelivery.delivery_kind == "INBOX",
+            NotificationDelivery.status != "DEAD",
             NotificationDelivery.read_at.is_(None),
         ]
         stmt = select(func.count(NotificationDelivery.id))
@@ -864,8 +866,15 @@ async def notification_socket(
         await websocket.close(code=error_code or 4401)
         return
 
-    queue = await event_bus.subscribe_notifications(user.id)
     scope_ids = pat_notification_project_ids(user)
+    if scope_ids is not None and not scope_ids:
+        # SR-07：空范围 USER PAT 在握手阶段即一致拒绝（4401），
+        # 不再首连成功 20 秒后复验才断开。
+        await websocket.accept()
+        await websocket.close(code=4401)
+        return
+
+    queue = await event_bus.subscribe_notifications(user.id)
     try:
         replay = await _notification_initial_replay(
             user.id,

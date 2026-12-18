@@ -88,6 +88,9 @@ _NON_SECRET_EXACT_KEYS: frozenset[str] = frozenset(
         "output_tokens",
         "cached_tokens",
         "reasoning_tokens",
+        # SR-03：吊销凭据计数结构与令牌前缀属于非敏感审计字段
+        "revoked_credentials",
+        "token_prefix",
     }
 )
 
@@ -245,6 +248,9 @@ def redact_payload(value: Any) -> Any:
                     cleaned[key] = item
                 elif item is not None and item != "":
                     cleaned[key] = "***"
+                else:
+                    # SR-03：显式 None / 空串保留键位，避免静默丢字段。
+                    cleaned[key] = item
                 continue
             cleaned[str(key)] = redact_payload(item)
         return cleaned

@@ -469,7 +469,7 @@ async def revoke_invites_created_by(
         )
     rows = (
         await db.execute(
-            select(ProjectInvite).where(*conditions).with_for_update()
+            select(ProjectInvite).where(*conditions).order_by(ProjectInvite.id).with_for_update()
         )
     ).scalars().all()
     revoked = 0
@@ -537,6 +537,7 @@ async def revoke_all_user_credentials(
                 SysApiToken.user_id == int(user_id),
                 SysApiToken.revoked_at.is_(None),
             )
+            .order_by(SysApiToken.id)
             .with_for_update()
         )
     ).scalars().all()
@@ -640,6 +641,7 @@ async def cascade_project_deactivated(
                     SysApiToken.scope_type == "PROJECT",
                     SysApiToken.revoked_at.is_(None),
                 )
+                .order_by(SysApiToken.id)
                 .with_for_update()
             )
         ).scalars().all()
@@ -654,6 +656,7 @@ async def cascade_project_deactivated(
                     ProjectInvite.project_id == pid,
                     ProjectInvite.revoked_at.is_(None),
                 )
+                .order_by(ProjectInvite.id)
                 .with_for_update()
             )
         ).scalars().all()
@@ -728,17 +731,21 @@ async def cascade_domain_deactivated(
             .scalars()
             .all()
         ]
-        token_stmt = select(SysApiToken).where(
-            SysApiToken.scope_type == "PROJECT",
-            SysApiToken.revoked_at.is_(None),
-        )
         if project_ids:
-            token_stmt = token_stmt.where(SysApiToken.project_id.in_(project_ids))
+            token_stmt = (
+                select(SysApiToken)
+                .where(
+                    SysApiToken.scope_type == "PROJECT",
+                    SysApiToken.revoked_at.is_(None),
+                    SysApiToken.project_id.in_(project_ids),
+                )
+                .order_by(SysApiToken.id)
+                .with_for_update()
+            )
+            tokens = (await db.execute(token_stmt)).scalars().all()
         else:
-            token_stmt = token_stmt.where(SysApiToken.project_id.is_(None))
-        tokens = (
-            await db.execute(token_stmt.with_for_update())
-        ).scalars().all()
+            # SR-04：域下 0 个项目时不得退化为 project_id IS NULL 误吊销无关令牌。
+            tokens = []
         stamp = now()
         for token in tokens:
             token.revoked_at = stamp
@@ -762,6 +769,7 @@ async def cascade_domain_deactivated(
                     ProjectInvite.revoked_at.is_(None),
                     or_(*invite_conditions),
                 )
+                .order_by(ProjectInvite.id)
                 .with_for_update()
             )
         ).scalars().all()
@@ -837,6 +845,7 @@ async def revoke_invites_for_role(
                 ProjectInvite.role_id == int(role_id),
                 ProjectInvite.revoked_at.is_(None),
             )
+            .order_by(ProjectInvite.id)
             .with_for_update()
         )
     ).scalars().all()
@@ -1086,7 +1095,7 @@ async def redeem_invite_code(
     code_hash = hash_invite_code(raw_code)
     invite = (
         await db.execute(
-            select(ProjectInvite).where(ProjectInvite.code_hash == code_hash).with_for_update()
+            select(ProjectInvite).where(ProjectInvite.code_hash == code_hash).order_by(ProjectInvite.id).with_for_update()
         )
     ).scalar_one_or_none()
     if invite is None:

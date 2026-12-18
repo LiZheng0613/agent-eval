@@ -84,6 +84,7 @@ _AUDIT_NON_SENSITIVE_KEYS: frozenset[str] = frozenset(
         "estimated_tokens",
         "revoked_tokens",
         "revoked_credentials",
+        "token_prefix",
         # R7-A03：LLM / 统计类 token 键与审批白名单保持同一口径
         "simulator_tokens",
         "judge_tokens",

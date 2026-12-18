@@ -9,10 +9,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_eval.core.authz import effective_permissions, is_platform_admin
+from agent_eval.core.authz import effective_permissions, get_current_project, is_platform_admin
 from agent_eval.core.client_ip import resolve_client_ip
 from agent_eval.core.config import settings
-from agent_eval.core.context import CurrentUser, current_project_id_var
+from agent_eval.core.context import CurrentUser, ProjectInfo, current_project_id_var
 from agent_eval.core.control_store import control_store
 from agent_eval.core.exceptions import AppError, NotFoundError
 from agent_eval.core.logging import get_logger
@@ -334,6 +334,7 @@ async def export_preflight(
     target: Literal["task_results", "task_rounds", "case_executions"] = Query(...),
     target_id: int = Query(..., gt=0),
     user: CurrentUser = Depends(get_current_user),
+    _project: ProjectInfo = Depends(get_current_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, object]:
     """R4-A08：MCP 工具签发短时下载票据前的权限与目标存在性预检。

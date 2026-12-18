@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.authz import get_current_project
-from agent_eval.core.context import CurrentUser, ProjectInfo
+from agent_eval.core.context import CurrentUser, ProjectInfo, current_project_var
 from agent_eval.core.security import get_current_user
 from agent_eval.db.session import get_db
 from agent_eval.schemas.approval import (
@@ -38,7 +38,9 @@ async def _optional_project(
     project_id_header = (request.headers.get("X-Project-Id") or "").strip()
     project_code_header = (request.headers.get("X-Project-Code") or "").strip()
     if not project_id_header and not project_code_header:
-        return None
+        # SR-02：无头请求保留 get_current_user 已绑定的项目上下文
+        # （PROJECT PAT 或默认项目 JWT），而不是无条件丢弃为 None。
+        return current_project_var.get()
     return await get_current_project(request=request, user=user, db=db)
 
 
