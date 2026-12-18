@@ -347,3 +347,62 @@ async def test_r05_mcp_preview_and_debug_chat_validate_case_id_before_unmask(
         )
     assert exc.value.status_code == 422
     assert client.calls == []
+
+
+def test_r02_triage_write_scope_normalizes_tz_and_validates_range() -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from pydantic import ValidationError as PydanticValidationError
+
+    from agent_eval.core.schedule_time import normalize_local
+    from agent_eval.schemas.triage import TriageBulkIn, TriageUpdateIn
+    from agent_eval.services.triage.service import (
+        _execution_in_time_window,
+        _resolve_write_scope,
+    )
+
+    aware_since = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+    aware_until = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    expected_since = normalize_local(aware_since)
+    expected_until = normalize_local(aware_until)
+    assert expected_since is not None and expected_since.tzinfo is None
+    assert expected_until is not None and expected_until.tzinfo is None
+
+    upd = TriageUpdateIn.model_validate(
+        {
+            "stage": "IN_PROGRESS",
+            "version": 1,
+            "since": "2026-12-18T10:00:00Z",
+            "until": "2026-12-18T12:00:00Z",
+            "environment_id": 0,
+        }
+    )
+    assert upd.since == expected_since and upd.since.tzinfo is None
+    assert upd.until == expected_until and upd.until.tzinfo is None
+    env_id, since, until = _resolve_write_scope(upd)
+    assert env_id == 0 and since == expected_since and until == expected_until
+    assert _execution_in_time_window(
+        SimpleNamespace(finished_at=expected_since), since, until
+    )
+
+    bulk = TriageBulkIn.model_validate(
+        {
+            "execution_ids": [1],
+            "action": "progress",
+            "range": "24h",
+            "since": "2026-12-18T10:00:00Z",
+        }
+    )
+    assert bulk.range_key == "24h"
+    assert bulk.since == expected_since and bulk.since.tzinfo is None
+
+    with pytest.raises(PydanticValidationError):
+        TriageUpdateIn.model_validate({"stage": "IN_PROGRESS", "version": 1, "range": "1d"})
+
+    with pytest.raises(PydanticValidationError):
+        TriageBulkIn.model_validate({"execution_ids": [1], "action": "progress", "range": "99d"})
+
+    with pytest.raises(PydanticValidationError):
+        TriageUpdateIn.model_validate({"stage": "IN_PROGRESS", "version": 1, "environment_id": -1})
+

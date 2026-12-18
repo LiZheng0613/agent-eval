@@ -5,8 +5,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from agent_eval.core.schedule_time import normalize_local
 from agent_eval.schemas.case import CaseExecutionItem
 from agent_eval.schemas.common import ORMModel
 
@@ -85,10 +86,15 @@ class _TriageScopeIn(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
 
-    environment_id: int | None = None
-    range_key: str | None = Field(default=None, alias="range")
+    environment_id: int | None = Field(default=None, ge=0)
+    range_key: Literal["24h", "7d", "30d"] | None = Field(default=None, alias="range")
     since: datetime | None = None
     until: datetime | None = None
+
+    @field_validator("since", "until", mode="after")
+    @classmethod
+    def _normalize_scope_datetime(cls, value: datetime | None) -> datetime | None:
+        return normalize_local(value)
 
 
 class TriageUpdateIn(_TriageScopeIn):

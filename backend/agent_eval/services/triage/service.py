@@ -24,6 +24,7 @@ from agent_eval.core.audit import write_audit
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.event_bus import event_bus
 from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationError
+from agent_eval.core.schedule_time import normalize_local
 from agent_eval.core.search import (
     json_array_keyword_condition,
     keyword_condition,
@@ -105,7 +106,9 @@ def _resolve_write_scope(
 ) -> tuple[int | None, datetime | None, datetime | None]:
     """R-02：解析写操作的作用域（环境 + 时间窗），与读路径使用同一口径。"""
     since, until = _resolve_time_window(
-        payload.range_key, payload.since, payload.until
+        payload.range_key,
+        normalize_local(payload.since),
+        normalize_local(payload.until),
     )
     return payload.environment_id, since, until
 
