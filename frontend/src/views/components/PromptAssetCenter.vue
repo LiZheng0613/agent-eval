@@ -48,9 +48,19 @@ const canWriteTemplate = computed(() => {
 const canShareTemplateToDomain = computed(
   () => canPublishDomain.value && canInProject('prompt:write'),
 )
-const canRollbackTemplate = computed(
-  () => canWriteTemplate.value && canInProject('prompt:rollback'),
-)
+const canRollbackTemplate = computed(() => {
+  const scope = props.template?.scope_type
+  // R1-12：回滚仅需 prompt:rollback（PLATFORM 需平台管理员、DOMAIN 需域维护权），
+  // 不额外要求 prompt:write，对齐后端路由与 PromptsView 权限门控。
+  return (
+    canInProject('prompt:rollback') &&
+    (scope === 'PLATFORM'
+      ? auth.isAdmin
+      : scope === 'DOMAIN'
+        ? canPublishDomain.value
+        : true)
+  )
+})
 
 const versions = computed(() =>
   [...(props.template?.versions ?? [])].sort((a, b) => b.version - a.version),
@@ -135,7 +145,7 @@ watch(
             申请项目共享
           </button>
 <button
-        v-if="template.scope_type === 'STAGE' && template.forked_from_id"
+        v-if="template.scope_type === 'STAGE' && template.forked_from_id && canWriteTemplate"
         class="btn-ghost btn-xs"
         :class="template.upstream_updated ? 'text-amber-700' : ''"
         :title="template.upstream_updated ? `共享源已更新至 v${template.upstream_version}，点击同步最新内容` : '本地已是最新版本'"

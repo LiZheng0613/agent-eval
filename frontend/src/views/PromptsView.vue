@@ -68,7 +68,7 @@ function insertIntoPrompt(
   })
 }
 const auth = useAuthStore()
-const { canInProject } = usePermissions()
+const { canInProject, canDomain } = usePermissions()
 const workspace = useWorkspaceStore()
 const confirm = useConfirm()
 
@@ -127,7 +127,11 @@ const canManageDomain = computed(
   () =>
     auth.isAdmin ||
     Boolean(workspace.currentProject?.can_manage_domain) ||
-    canInProject('domain:asset_write'),
+    canDomain('domain:asset_write'),
+)
+// R2-05：待共享候选采纳入口同时需要域管理能力与当前项目 prompt:write（后端发布接口要求）。
+const canAdoptDomainCandidate = computed(
+  () => canManageDomain.value && canInProject('prompt:write'),
 )
 
 const sandboxOpen = ref(false)
@@ -465,6 +469,11 @@ async function loadImpact(): Promise<void> {
 
 async function syncUpstream(): Promise<void> {
   if (!detail.value) return
+  // R2-04：同步更新后端要求 prompt:write，入口与按钮门控保持一致。
+  if (!canInProject('prompt:write')) {
+    toast.error('没有同步更新 Prompt 的权限')
+    return
+  }
   try {
     const result = (await onboardingApi.assets.syncUpstream('prompts', detail.value.id)) as { changed_fields?: string[] }
     toast.success(`已同步共享源更新：${(result.changed_fields ?? []).length} 个字段变更`)
@@ -577,12 +586,20 @@ async function loadDomainCandidates(): Promise<void> {
 }
 
 async function openDomainCandidates(): Promise<void> {
+  if (!canAdoptDomainCandidate.value) {
+    toast.error('没有共享到项目的权限')
+    return
+  }
   candidateOpen.value = true
   candidateKeyword.value = ''
   void loadDomainCandidates()
 }
 
 async function adoptCandidate(candidate: PromptDomainCandidate): Promise<void> {
+  if (!canInProject('prompt:write')) {
+    toast.error('没有共享到项目的权限')
+    return
+  }
   const ok = await confirm({
     title: '共享到项目',
     message: `确认将 ${candidate.project_name || candidate.project_code || '对侧团队'} 的「${candidate.name}」共享到项目？`,
@@ -805,7 +822,7 @@ onMounted(() => {
       description="用户模拟器、LLM 裁判、AI 用例编写与失败追问自检模板的版本管理、引用影响分析与沙盒试跑。"
     >
       <template #actions>
-        <button v-if="canManageDomain" class="btn-ghost" @click="openDomainCandidates">
+        <button v-if="canAdoptDomainCandidate" class="btn-ghost" @click="openDomainCandidates">
           待共享候选
         </button>
         <button v-if="canInProject('prompt:write')" class="btn-primary" @click="openCreate">
@@ -1093,6 +1110,7 @@ onMounted(() => {
                     审批中
                   </span>
                   <button
+                    v-if="canInProject('prompt:write')"
                     class="btn-primary btn-xs"
                     :disabled="adoptingId === item.id || candidatePendingIds[item.id]"
                     @click="adoptCandidate(item)"

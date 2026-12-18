@@ -71,7 +71,15 @@ function ensureSnapshotClusterContext(): void {
     | null
   if (!snapshot) return
   const cluster = routeClusterQuery()
-  if (!Object.keys(cluster).length) return
+  if (!Object.keys(cluster).length) {
+    // R1-11：当前路由无 cluster_* 时清除缓存快照残留的旧聚类上下文，
+    // 避免命中缓存后回灌到 taskBackQuery() 返回链接。
+    if (snapshot.cluster !== undefined) {
+      delete snapshot.cluster
+      saveExecutionQueueSnapshot(snapshot)
+    }
+    return
+  }
   const existing = snapshotClusterQuery()
   const same =
     Object.keys(cluster).length === Object.keys(existing).length &&

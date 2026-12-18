@@ -847,10 +847,13 @@ async function openAssignUnassigned(): Promise<void> {
     let nextPage = 1
     let expected = 1
     while (ids.length < expected && nextPage <= 25) {
+      // R2-02：与 loadSummary / triageBaseQuery 同口径透传时间窗与环境筛选（含 0=未绑定）。
       const result = await api.tasks.triageItems(props.task.id, {
         scope: 'actionable',
         stage: 'UNASSIGNED',
         assignee: 'unassigned',
+        range: triageRange.value || undefined,
+        environment_id: environmentId.value ?? undefined,
         page: nextPage,
         page_size: 200,
       })
@@ -859,7 +862,13 @@ async function openAssignUnassigned(): Promise<void> {
       if (!result.items.length) break
       nextPage += 1
     }
-    await openAssign(ids.slice(0, 5000), 'BALANCE')
+    const selected = ids.slice(0, 5000)
+    if (expected > 5000 || ids.length > selected.length) {
+      toast.info(
+        `共 ${expected} 条未处理用例，超出单次分配上限，本次仅选中前 ${selected.length} 条；请缩小时间窗或环境筛选后分批处理`,
+      )
+    }
+    await openAssign(selected, 'BALANCE')
   } catch (exc) {
     toast.error(errorMessage(exc))
   }

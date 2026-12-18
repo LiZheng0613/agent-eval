@@ -227,6 +227,7 @@ import PromptsView from '../../src/views/PromptsView.vue'
 import { useAuthStore } from '../../src/stores/auth'
 import { useWorkspaceStore } from '../../src/stores/workspace'
 import { useBreadcrumbStore } from '../../src/stores/breadcrumb'
+import { useToastStore } from '../../src/stores/toast'
 import { router as appRouter } from '../../src/router'
 import {
   applyFacetSelection,
@@ -709,6 +710,60 @@ describe('A5-06 DOMAIN/STAGE Prompt 双门控', () => {
       rollback.findAll('button').some((item) => item.text().includes('回滚到此版本')),
     ).toBe(true)
   })
+
+  it('R1-12 仅持 prompt:rollback 的 DOMAIN 维护者可见回滚按钮（无需 prompt:write）', () => {
+    const pinia = setupDomainMaintainer(['prompt:rollback', 'prompt:read'])
+    const domain = track(
+      mount(PromptAssetCenter, {
+        props: { template: makePromptTemplate('DOMAIN'), loading: false },
+        global: { plugins: [pinia] },
+      }),
+    )
+    const buttons = domain.findAll('button').map((item) => item.text())
+    expect(buttons.some((label) => label.includes('回滚到此版本'))).toBe(true)
+  })
+
+  it('R2-04 只读成员不可见“同步更新”，持有 prompt:write 才显示', () => {
+    const pinia = setupDomainMaintainer(['prompt:read'])
+    const readonly = track(
+      mount(PromptAssetCenter, {
+        props: {
+          template: makePromptTemplate('STAGE', {
+            forked_from_id: 5,
+            upstream_updated: true,
+            upstream_version: 3,
+          }),
+          loading: false,
+        },
+        global: { plugins: [pinia] },
+      }),
+    )
+    expect(
+      readonly.findAll('button').some((item) => item.text().includes('同步更新')),
+    ).toBe(false)
+
+    const workspace = useWorkspaceStore()
+    workspace.currentProject = {
+      ...(workspace.currentProject as never),
+      permissions: ['prompt:write', 'prompt:read'],
+    } as never
+    const writable = track(
+      mount(PromptAssetCenter, {
+        props: {
+          template: makePromptTemplate('STAGE', {
+            forked_from_id: 5,
+            upstream_updated: true,
+            upstream_version: 3,
+          }),
+          loading: false,
+        },
+        global: { plugins: [pinia] },
+      }),
+    )
+    expect(
+      writable.findAll('button').some((item) => item.text().includes('同步更新')),
+    ).toBe(true)
+  })
 })
 
 describe('A4-05 前端 PAT 预设只读 scopes 补齐 stats:read', () => {
@@ -946,6 +1001,196 @@ describe('A5-04 / A5-05 TaskProcessingView 聚类上下文清理与 Trace 往返
     expect(router.currentRoute.value.query.cluster_task_ids).toBe('1,2')
     expect(wrapper.exists()).toBe(true)
   })
+
+  it('R1-11 TraceView 无聚类 URL 命中旧缓存快照时清除 snapshot.cluster 且返回链接不携带 cluster_*', async () => {
+    const router = taskRouter()
+    const baseQuery =
+      'from=processing&eq_source=triage&eq_task=1&triage_view=table&triage_page=1&triage_size=50&triage_scope=actionable&triage_issue_type=SYSTEM&triage_tag=%E6%94%AF%E4%BB%98&focus=11'
+    mocks.executions.get.mockResolvedValue({
+      id: 11,
+      task_id: 1,
+      case_id: 101,
+      case_code: 'CASE-101',
+      case_name: '待分派用例',
+      status: 'COMPLETED',
+      source: 'BATCH',
+      started_at: '2026-12-12T09:00:00',
+      finished_at: '2026-12-12T09:01:00',
+      latency_ms: 1200,
+      environment_name: null,
+      max_turns: null,
+      simulator_template_version: null,
+      judge_template_version: null,
+      rule_result: null,
+      judge_result: null,
+      error_message: null,
+      case_snapshot: {},
+      trace_uid: 'trace-11',
+      trace_expired: false,
+      turns: [],
+      judges: [],
+      raw_request_response: [],
+      telemetry_status: 'NONE',
+      telemetry: null,
+    })
+    mocks.tasks.get.mockResolvedValue({
+      id: 1,
+      code: 'TASK-1',
+      name: '演示任务',
+      status: 'COMPLETED',
+    })
+
+    const mountTrace = async (withCluster: boolean) => {
+      await router.push(
+        `/p/demo/traces/11?execution=11&${baseQuery}${withCluster ? '&cluster_tasks=5&cluster_failures=30&cluster_task_ids=1,2' : ''}`,
+      )
+      await router.isReady()
+      const pinia = createPinia()
+      setActivePinia(pinia)
+      const workspace = useWorkspaceStore()
+      workspace.currentProject = {
+        id: 7,
+        code: 'demo',
+        name: 'Demo',
+        permissions: ['execution:read'],
+      } as never
+      const wrapper = track(
+        mount(TraceView, {
+          global: {
+            plugins: [pinia, router],
+            stubs: {
+              CaseTraceInspector: true,
+              ExecutionQueueDrawer: true,
+              ExecutionNav: true,
+              teleport: true,
+            },
+          },
+        }),
+      )
+      await flushPromises()
+      await flushPromises()
+      return wrapper
+    }
+    const readSnapshots = () =>
+      Array.from({ length: sessionStorage.length }, (_, index) =>
+        sessionStorage.key(index),
+      )
+        .map((key) => (key ? sessionStorage.getItem(key) : null))
+        .filter((value): value is string => Boolean(value && value.includes('"source":"triage"')))
+        .map(
+          (value) =>
+            JSON.parse(value) as { cluster?: Record<string, string> },
+        )
+
+    const first = await mountTrace(true)
+    expect(
+      readSnapshots().some((snap) => snap.cluster?.cluster_tasks === '5'),
+    ).toBe(true)
+    first.unmount()
+    mounted.splice(mounted.indexOf(first), 1)
+
+    await mountTrace(false)
+    expect(readSnapshots().every((snap) => snap.cluster === undefined)).toBe(true)
+    const breadcrumb = useBreadcrumbStore()
+    const taskTrail = breadcrumb.trail.find((item) => item.label === '任务视图')
+    expect(taskTrail?.to).toBeTruthy()
+    const backParams = new URL(taskTrail!.to!, 'http://localhost').searchParams
+    expect(backParams.get('cluster_tasks')).toBeNull()
+    expect(backParams.get('cluster_failures')).toBeNull()
+    expect(backParams.get('cluster_task_ids')).toBeNull()
+  })
+
+  it('R2-02 分配未处理透传时间窗与环境筛选（含 0）且超 5000 条显式提示', async () => {
+    const router = taskRouter()
+    await router.push(
+      '/p/demo/tasks/1?tab=processing&triage_range=7d&triage_env_id=0',
+    )
+    await router.isReady()
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const workspace = useWorkspaceStore()
+    workspace.currentProject = {
+      id: 7,
+      code: 'demo',
+      name: 'Demo',
+      permissions: ['task:triage', 'execution:read'],
+    } as never
+    mocks.tasks.triageItems.mockResolvedValueOnce({
+      items: mocks.items,
+      total: 1,
+      page: 1,
+      page_size: 200,
+    })
+    const wrapper = track(
+      mount(TaskProcessingView, {
+        props: { task: taskFixture() },
+        global: { plugins: [pinia, router], stubs: { teleport: true } },
+      }),
+    )
+    await flushPromises()
+    mocks.tasks.triageItems.mockClear()
+    mocks.tasks.triageItems.mockResolvedValueOnce({
+      items: mocks.items,
+      total: 1,
+      page: 1,
+      page_size: 200,
+    })
+    const assignButton = wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('分配未处理'))
+    expect(assignButton).toBeTruthy()
+    await assignButton!.trigger('click')
+    await flushPromises()
+    expect(mocks.tasks.triageItems).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        scope: 'actionable',
+        stage: 'UNASSIGNED',
+        assignee: 'unassigned',
+        range: '7d',
+        environment_id: 0,
+        page: 1,
+        page_size: 200,
+      }),
+    )
+
+    // 超大 total：循环拉取 25 页后明确提示仅选中前 5000 条
+    const toast = useToastStore()
+    mocks.tasks.triageItems.mockClear()
+    mocks.tasks.triageSummary.mockResolvedValue({
+      ...mocks.summary,
+      unassigned: 6000,
+      counts: { ...mocks.summary.counts, unassigned: 6000 },
+    })
+    mocks.tasks.triageItems.mockImplementation(
+      async (_taskId: number, params: any) => {
+        const page = Number(params?.page || 1)
+        return {
+          items: Array.from({ length: 200 }, (_, index) => ({
+            ...mocks.items[0],
+            execution: {
+              ...mocks.items[0].execution,
+              id: (page - 1) * 200 + index + 1,
+            },
+          })),
+          total: 6000,
+          page,
+          page_size: 200,
+        }
+      },
+    )
+    await wrapper.vm.$nextTick()
+    const reloaded = wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('分配未处理'))
+    expect(reloaded).toBeTruthy()
+    await reloaded!.trigger('click')
+    await flushPromises()
+    expect(mocks.tasks.triageItems).toHaveBeenCalledTimes(25)
+    expect(
+      toast.items.some((item) => item.message.includes('仅选中前 5000 条')),
+    ).toBe(true)
+  })
 })
 
 describe('Item 35 PromptsView resetFiltersForReload 回归', () => {
@@ -1102,5 +1347,127 @@ describe('Item 35 PromptsView resetFiltersForReload 回归', () => {
     await vi.advanceTimersByTimeAsync(400)
     await flushPromises()
     expect(mocks.prompts.list).toHaveBeenCalledTimes(5)
+  })
+})
+
+describe('R2-05 PromptsView 待共享候选/采纳项目写权与域权限口径', () => {
+  const candidate = {
+    id: 77,
+    code: 'CAND-77',
+    name: '候选模板',
+    description: '',
+    template_type: 'USER_SIMULATOR',
+    project_stage: 'QA',
+    project_code: 'ask-bill-qa',
+    current_version: 1,
+    updated_at: '2026-12-12T00:00:00',
+  }
+
+  function setupView(
+    projectPermissions: string[],
+    domainPermissions: string[],
+    canManageDomain = false,
+  ) {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const auth = useAuthStore()
+    auth.user = {
+      id: 2,
+      username: 'domain_user',
+      display_name: 'Domain User',
+      roles: ['PLATFORM_MEMBER'],
+      permissions: [],
+      must_change_password: false,
+    } as never
+    const workspace = useWorkspaceStore()
+    const project = {
+      id: 1,
+      domain_id: 1,
+      code: 'ask-bill-dev',
+      name: 'DEV',
+      stage: 'DEV',
+      permissions: projectPermissions,
+      can_manage_domain: canManageDomain,
+    }
+    workspace.domains = [
+      {
+        domain: { id: 1, code: 'ask-bill', name: '问账' },
+        domain_role: 'DOMAIN_QA_LEAD',
+        domain_permissions: domainPermissions,
+        projects: [project],
+      },
+    ] as never
+    workspace.currentProject = project as never
+    return pinia
+  }
+
+  it('canManageDomain 使用 canDomain(domain:asset_write)，项目权限同名不误放行；采纳按钮/入口受 prompt:write 门控', async () => {
+    mocks.prompts.list.mockResolvedValue({ items: [], total: 0 })
+    mocks.prompts.domainCandidates.mockResolvedValue([candidate])
+
+    const piniaWrongScope = setupView(
+      ['domain:asset_write', 'prompt:write', 'prompt:read'],
+      [],
+      false,
+    )
+    const wrongScope = track(
+      mount(PromptsView, {
+        attachTo: document.body,
+        global: { plugins: [piniaWrongScope], stubs: { teleport: true } },
+      }),
+    )
+    await flushPromises()
+    expect(
+      wrongScope.findAll('button').some((item) => item.text().trim() === '待共享候选'),
+    ).toBe(false)
+
+    const piniaNoWrite = setupView(
+      ['prompt:read'],
+      ['domain:asset_write'],
+      false,
+    )
+    const noWrite = track(
+      mount(PromptsView, {
+        attachTo: document.body,
+        global: { plugins: [piniaNoWrite], stubs: { teleport: true } },
+      }),
+    )
+    await flushPromises()
+    expect(
+      noWrite.findAll('button').some((item) => item.text().trim() === '待共享候选'),
+    ).toBe(false)
+
+    const piniaWritable = setupView(
+      ['prompt:write', 'prompt:read'],
+      ['domain:asset_write'],
+      false,
+    )
+    const writable = track(
+      mount(PromptsView, {
+        attachTo: document.body,
+        global: { plugins: [piniaWritable], stubs: { teleport: true } },
+      }),
+    )
+    await flushPromises()
+    const entry = writable
+      .findAll('button')
+      .find((item) => item.text().trim() === '待共享候选')
+    expect(entry).toBeTruthy()
+    await entry!.trigger('click')
+    await flushPromises()
+    expect(
+      writable.findAll('button').some((item) => item.text().trim() === '共享到项目'),
+    ).toBe(true)
+
+    const workspace = useWorkspaceStore()
+    workspace.currentProject = {
+      ...(workspace.currentProject as never),
+      permissions: ['prompt:read'],
+    } as never
+    await nextTick()
+    await flushPromises()
+    expect(
+      writable.findAll('button').some((item) => item.text().trim() === '共享到项目'),
+    ).toBe(false)
   })
 })
