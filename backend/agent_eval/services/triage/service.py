@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import String, and_, case, cast, func, literal, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -23,7 +24,11 @@ from agent_eval.core.audit import write_audit
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.event_bus import event_bus
 from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationError
-from agent_eval.core.search import split_keywords
+from agent_eval.core.search import (
+    json_array_keyword_condition,
+    keyword_condition,
+    split_keywords,
+)
 from agent_eval.db.base import now
 from agent_eval.models.case_triage import CaseTriage, CaseTriageEvent
 from agent_eval.models.enums import ExecutionIssueType, ExecutionStatus
@@ -534,6 +539,330 @@ def _case_dict(row: Any) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------- #
+# A3-07：Triage 查询/统计 SQL 下推（与虚拟只读派生口径 100% 等价）
+# --------------------------------------------------------------------------- #
+@dataclass
+class _TriageSQLExpressions:
+    """过滤/排序/聚合共用的 Triage 有效字段 SQL 表达式。"""
+
+    stage: Any
+    assignee: Any
+    auto_assigned: Any
+    priority: Any
+    due_at: Any
+    issue_type: Any
+    triage_root_cause: Any
+    triage_note: Any
+    first_tag: Any
+    error_kind: Any
+    error_code: Any
+
+
+def _sql_trimmed(expr: Any) -> Any:
+    """等价 Python ``str(value or \"\").strip()``。"""
+    return func.regexp_replace(
+        func.coalesce(expr, ""),
+        r"^\s+|\s+$",
+        "",
+        "g",
+    )
+
+
+def _sql_norm_upper(expr: Any) -> Any:
+    """等价 Python ``str(value or \"\").strip().upper()``。"""
+    return func.upper(_sql_trimmed(expr))
+
+
+def _resolve_owner_username_sql(members: dict[str, dict]) -> Any:
+    """把 ``_resolve_owner_username`` 的负责人解析规则下推为 SQL CASE。"""
+    owner_value = _sql_trimmed(TestCase.owner)
+    whens: list[tuple[Any, str]] = []
+    # 1) 直接命中 username 优先。
+    for username in members:
+        whens.append((owner_value == username, username))
+    display_counts: dict[str, list[str]] = {}
+    for username, info in members.items():
+        display_counts.setdefault(str(info.get("display_name") or ""), []).append(username)
+    unique_display = {
+        display: usernames[0]
+        for display, usernames in display_counts.items()
+        if len(usernames) == 1
+    }
+    # 2) 唯一 display_name 精确匹配。
+    for display, username in unique_display.items():
+        if display:
+            whens.append((owner_value == display, username))
+    # 3) 去掉最后一个 '-' 前缀后的唯一 display_name 尾段匹配。
+    tail_expr = _sql_trimmed(func.regexp_replace(owner_value, r"^.*-", ""))
+    for display, username in unique_display.items():
+        if display:
+            whens.append(
+                (and_(tail_expr != "", tail_expr == display), username)
+            )
+    if not whens:
+        return cast(literal(None), String)
+    return case(*whens, else_=cast(literal(None), String))
+
+
+def _build_triage_expressions(
+    members: dict[str, dict], timestamp: datetime
+) -> _TriageSQLExpressions:
+    """构造物化 CaseTriage 与只读虚拟默认值的统一有效字段表达式。"""
+    triage_exists = CaseTriage.id.is_not(None)
+    owner_username = _resolve_owner_username_sql(members)
+    virtual_priority = case(
+        (ExecutionRecord.status == ExecutionStatus.ERROR.value, "P0"),
+        (
+            and_(
+                ExecutionRecord.total_score.is_not(None),
+                ExecutionRecord.total_score < 60,
+            ),
+            "P1",
+        ),
+        else_="P2",
+    )
+    virtual_hours = case(
+        (ExecutionRecord.status == ExecutionStatus.ERROR.value, 8),
+        (
+            and_(
+                ExecutionRecord.total_score.is_not(None),
+                ExecutionRecord.total_score < 60,
+            ),
+            24,
+        ),
+        else_=72,
+    )
+    virtual_due_at = func.coalesce(
+        ExecutionRecord.finished_at, ExecutionRecord.started_at, timestamp
+    ) + func.make_interval(0, 0, 0, 0, virtual_hours)
+    virtual_stage = case(
+        (owner_username.is_not(None), "IN_PROGRESS"), else_="UNASSIGNED"
+    )
+    stage = case((triage_exists, CaseTriage.stage), else_=virtual_stage)
+    assignee = case((triage_exists, CaseTriage.assignee), else_=owner_username)
+    auto_assigned = case(
+        (triage_exists, CaseTriage.auto_assigned),
+        else_=owner_username.is_not(None),
+    )
+    priority = case((triage_exists, CaseTriage.priority), else_=virtual_priority)
+    due_at = case((triage_exists, CaseTriage.due_at), else_=virtual_due_at)
+    triage_root_cause = case(
+        (triage_exists, CaseTriage.root_cause),
+        else_=ExecutionRecord.manual_root_cause,
+    )
+    triage_note = case(
+        (triage_exists, CaseTriage.note), else_=ExecutionRecord.manual_note
+    )
+    manual_issue_raw = case(
+        (
+            and_(
+                ExecutionRecord.manual_issue_type.is_not(None),
+                ExecutionRecord.manual_issue_type != "",
+            ),
+            ExecutionRecord.manual_issue_type,
+        ),
+        (
+            and_(
+                triage_exists,
+                CaseTriage.issue_type.is_not(None),
+                CaseTriage.issue_type != "",
+            ),
+            CaseTriage.issue_type,
+        ),
+        else_=literal(""),
+    )
+    issue_type = _sql_norm_upper(manual_issue_raw)
+    tags_json = cast(TestCase.tags, JSONB)
+    safe_tags = case(
+        (func.jsonb_typeof(tags_json) == "array", tags_json),
+        else_=cast(literal("[]"), JSONB),
+    )
+    first_tag = func.nullif(
+        _sql_trimmed(func.jsonb_extract_path_text(safe_tags, "0")), ""
+    )
+    error_kind = _sql_norm_upper(ExecutionRecord.error_kind)
+    error_code_raw = case(
+        (
+            and_(
+                ExecutionRecord.error_kind.is_not(None),
+                ExecutionRecord.error_kind != "",
+            ),
+            ExecutionRecord.error_kind,
+        ),
+        (
+            and_(
+                ExecutionRecord.status.is_not(None),
+                ExecutionRecord.status != "",
+            ),
+            ExecutionRecord.status,
+        ),
+        else_=literal(""),
+    )
+    error_code = _sql_norm_upper(error_code_raw)
+    return _TriageSQLExpressions(
+        stage=stage,
+        assignee=assignee,
+        auto_assigned=auto_assigned,
+        priority=priority,
+        due_at=due_at,
+        issue_type=issue_type,
+        triage_root_cause=triage_root_cause,
+        triage_note=triage_note,
+        first_tag=first_tag,
+        error_kind=error_kind,
+        error_code=error_code,
+    )
+
+
+def _triage_joined(stmt: Any) -> Any:
+    return (
+        stmt.select_from(ExecutionRecord)
+        .outerjoin(CaseTriage, CaseTriage.execution_id == ExecutionRecord.id)
+        .join(TestCase, TestCase.id == ExecutionRecord.case_id)
+    )
+
+
+def _triage_exec_conditions(
+    task_id: int,
+    *,
+    since: datetime | None,
+    until: datetime | None,
+    environment_id: int | None,
+) -> list[Any]:
+    has_time_window = since is not None or until is not None
+    conditions = [
+        ExecutionRecord.task_id == task_id,
+        ExecutionRecord.status.in_(TRIAGE_STATUSES),
+        ExecutionRecord.id.in_(
+            _latest_exec_subquery(
+                task_id,
+                environment_id=environment_id,
+                since=since,
+                until=until,
+                failure_only=has_time_window,
+            )
+        ),
+    ]
+    if environment_id is not None:
+        if int(environment_id) == 0:
+            conditions.append(ExecutionRecord.environment_id.is_(None))
+        else:
+            conditions.append(
+                ExecutionRecord.environment_id == int(environment_id)
+            )
+    return conditions
+
+
+def _triage_filter_conditions(
+    task: BatchTask,
+    exprs: _TriageSQLExpressions,
+    *,
+    scope: str,
+    stage: str | None,
+    assignee: str | None,
+    issue_type: str | None,
+    issue_type_unset: bool,
+    tag: str | None,
+    tag_unset: bool,
+    priority: str | None,
+    keyword: str | None,
+    error_code: str | None,
+    error_kind: str | None,
+    mine: bool,
+    actor_username: str | None,
+) -> list[Any]:
+    conditions: list[Any] = []
+    # actionable（默认）= 全部需处理项（含已关闭）；其他 scope = 仅未关闭。
+    if scope != "actionable":
+        conditions.append(exprs.stage.in_(OPEN_STAGES))
+    if stage:
+        conditions.append(exprs.stage == stage)
+    if assignee == "unassigned":
+        conditions.append(exprs.assignee.is_(None))
+    elif assignee:
+        conditions.append(exprs.assignee == assignee)
+    wanted_issue = issue_type.strip().upper() if issue_type else None
+    if issue_type_unset:
+        conditions.append(exprs.issue_type.in_(("", "UNKNOWN")))
+    elif wanted_issue:
+        if wanted_issue == "UNKNOWN":
+            conditions.append(exprs.issue_type.in_(("", "UNKNOWN")))
+        else:
+            conditions.append(exprs.issue_type == wanted_issue)
+    if tag_unset:
+        conditions.append(exprs.first_tag.is_(None))
+    elif tag:
+        conditions.append(exprs.first_tag == tag)
+    if priority:
+        conditions.append(exprs.priority == priority)
+    if mine and actor_username:
+        conditions.append(exprs.assignee == actor_username)
+    if keyword:
+        columns: list[Any] = [
+            ExecutionRecord.error_kind,
+            ExecutionRecord.error_message,
+            ExecutionRecord.manual_issue_type,
+            ExecutionRecord.manual_root_cause,
+            ExecutionRecord.manual_note,
+            exprs.triage_root_cause,
+            exprs.triage_note,
+            TestCase.code,
+            TestCase.name,
+            TestCase.description,
+            TestCase.owner,
+        ]
+        for value in (task.code, task.name):
+            if value is not None and str(value) != "":
+                columns.append(literal(str(value)))
+        keyword_cond = keyword_condition(columns, keyword)
+        if keyword_cond is not None:
+            tag_cond = json_array_keyword_condition(TestCase.tags, keyword)
+            conditions.append(
+                or_(keyword_cond, tag_cond) if tag_cond is not None else keyword_cond
+            )
+    wanted_error_kind = error_kind.strip().upper() if error_kind else None
+    if wanted_error_kind:
+        conditions.append(exprs.error_kind == wanted_error_kind)
+    wanted_error_code = error_code.strip().upper() if error_code else None
+    if wanted_error_code:
+        conditions.append(exprs.error_code == wanted_error_code)
+    return conditions
+
+
+def _triage_order_by(exprs: _TriageSQLExpressions) -> list[Any]:
+    stage_order = case(
+        *[(exprs.stage == key, value) for key, value in STAGE_ORDER.items()],
+        else_=9,
+    )
+    priority_order = case(
+        *[(exprs.priority == key, value) for key, value in PRIORITY_ORDER.items()],
+        else_=9,
+    )
+    due_flag = case((exprs.due_at.is_not(None), 0), else_=1)
+    tie = func.coalesce(CaseTriage.id, ExecutionRecord.id)
+    return [
+        stage_order.asc(),
+        priority_order.asc(),
+        due_flag.asc(),
+        exprs.due_at.asc().nulls_last(),
+        tie.asc(),
+        ExecutionRecord.id.asc(),
+    ]
+
+
+def _triage_open_overdue_conditions(
+    exprs: _TriageSQLExpressions, timestamp: datetime
+) -> tuple[Any, Any]:
+    open_cond = exprs.stage.in_(OPEN_STAGES)
+    overdue_cond = and_(
+        open_cond,
+        exprs.due_at.is_not(None),
+        exprs.due_at < timestamp,
+    )
+    return open_cond, overdue_cond
+
+
 async def _load_triage_entries(
     db: AsyncSession,
     task: BatchTask,
@@ -763,35 +1092,51 @@ async def triage_summary(
     environment_id: int | None = None,
 ) -> TriageSummaryOut:
     task_id = int(task.id)
-    entries = await _load_triage_entries(
+    effective_since, effective_until = _resolve_time_window(range_key, since, until)
+    has_time_window = effective_since is not None or effective_until is not None
+    await _ensure_triage_rows(
         db,
         task,
         allow_write=allow_write,
-        range_key=range_key,
-        since=since,
-        until=until,
+        since=effective_since,
+        until=effective_until,
         environment_id=environment_id,
-        defer_self_check=True,
+        failure_only=has_time_window,
     )
     timestamp = now()
+    members = await _active_members(db, int(task.project_id))
+    exprs = _build_triage_expressions(members, timestamp)
+    _open_cond, overdue_cond = _triage_open_overdue_conditions(exprs, timestamp)
+    stmt = _triage_joined(
+        select(
+            exprs.stage.label("stage"),
+            func.count().label("total"),
+            func.sum(case((exprs.auto_assigned.is_(True), 1), else_=0)).label(
+                "auto_assigned"
+            ),
+            func.sum(case((overdue_cond, 1), else_=0)).label("overdue"),
+        )
+    ).where(
+        *_triage_exec_conditions(
+            task_id,
+            since=effective_since,
+            until=effective_until,
+            environment_id=environment_id,
+        )
+    ).group_by(exprs.stage)
+    rows = (await db.execute(stmt)).all()
     counts = TriageStageCounts()
     auto_assigned = 0
     overdue = 0
     total = 0
-    for entry in entries:
-        triage = entry.triage
-        total += 1
-        if bool(triage.auto_assigned):
-            auto_assigned += 1
-        if (
-            triage.stage in OPEN_STAGES
-            and triage.due_at is not None
-            and triage.due_at < timestamp
-        ):
-            overdue += 1
-        key = str(triage.stage).lower()
+    for stage, count, auto_count, overdue_count in rows:
+        row_count = int(count or 0)
+        total += row_count
+        auto_assigned += int(auto_count or 0)
+        overdue += int(overdue_count or 0)
+        key = str(stage).lower()
         if hasattr(counts, key):
-            setattr(counts, key, getattr(counts, key) + 1)
+            setattr(counts, key, getattr(counts, key) + row_count)
     closed = counts.done + counts.ignored
     return TriageSummaryOut(
         task_id=task_id,
@@ -831,73 +1176,100 @@ async def triage_items(
     environment_id: int | None = None,
 ) -> tuple[list[TriageItemOut], int]:
     task_id = int(task.id)
-    entries = await _load_triage_entries(
+    effective_since, effective_until = _resolve_time_window(range_key, since, until)
+    has_time_window = effective_since is not None or effective_until is not None
+    await _ensure_triage_rows(
         db,
         task,
         allow_write=allow_write,
-        range_key=range_key,
-        since=since,
-        until=until,
+        since=effective_since,
+        until=effective_until,
         environment_id=environment_id,
+        failure_only=has_time_window,
     )
-    wanted_issue = issue_type.strip().upper() if issue_type else None
-    wanted_error_code = error_code.strip().upper() if error_code else None
-    wanted_error_kind = error_kind.strip().upper() if error_kind else None
-    filtered: list[_TriageEntry] = []
-    for entry in entries:
-        triage = entry.triage
-        # 工作队列（默认）= 全部未关闭的需处理项（待分派 / 处理中 / 待复核）。
-        # actionable = 全部需处理项（含已关闭），保持既有契约。
-        if scope != "actionable" and triage.stage not in OPEN_STAGES:
-            continue
-        if stage and triage.stage != stage:
-            continue
-        if assignee == "unassigned":
-            if triage.assignee is not None:
-                continue
-        elif assignee and triage.assignee != assignee:
-            continue
-        effective_issue = _effective_issue_type(entry)
-        if issue_type_unset:
-            # R2-A31：与 BatchFailure 同口径——空归属 / UNKNOWN 都视为未定位；
-            # 按有效归属判定后与 manual_issue_type 互斥。
-            if effective_issue not in ("", "UNKNOWN"):
-                continue
-        elif wanted_issue:
-            if wanted_issue == "UNKNOWN":
-                # R1-A33：BatchFailure 将空归属归并为 UNKNOWN；下钻同时匹配空值与 UNKNOWN。
-                if effective_issue not in ("", "UNKNOWN"):
-                    continue
-            elif effective_issue != wanted_issue:
-                continue
-        if tag_unset:
-            if _first_tag(entry) is not None:
-                continue
-        elif tag and _first_tag(entry) != tag:
-            continue
-        if priority and triage.priority != priority:
-            continue
-        if mine and actor_username and triage.assignee != actor_username:
-            continue
-        if keyword and not _keyword_matches(entry, task, keyword):
-            continue
-        if wanted_error_kind:
-            current_kind = str(entry.execution.error_kind or "").strip().upper()
-            if current_kind != wanted_error_kind:
-                continue
-        if wanted_error_code:
-            current_code = (
-                str(entry.execution.error_kind or entry.execution.status or "")
-                .strip()
-                .upper()
+    timestamp = now()
+    members = await _active_members(db, int(task.project_id))
+    exprs = _build_triage_expressions(members, timestamp)
+    base_conditions = [
+        *_triage_exec_conditions(
+            task_id,
+            since=effective_since,
+            until=effective_until,
+            environment_id=environment_id,
+        ),
+        *_triage_filter_conditions(
+            task,
+            exprs,
+            scope=scope,
+            stage=stage,
+            assignee=assignee,
+            issue_type=issue_type,
+            issue_type_unset=issue_type_unset,
+            tag=tag,
+            tag_unset=tag_unset,
+            priority=priority,
+            keyword=keyword,
+            error_code=error_code,
+            error_kind=error_kind,
+            mine=mine,
+            actor_username=actor_username,
+        ),
+    ]
+    total = int(
+        await db.scalar(
+            _triage_joined(select(func.count())).where(*base_conditions)
+        )
+        or 0
+    )
+    offset = max(0, (int(page) - 1) * int(page_size))
+    limit = max(0, int(page_size))
+    # SR-15：triage 视图不使用的大 JSONB 列按需 defer，显著降低当前页加载内存。
+    deferred_columns = [
+        defer(ExecutionRecord.case_snapshot),
+        defer(ExecutionRecord.rule_result),
+        defer(ExecutionRecord.judge_result),
+        defer(ExecutionRecord.answer_grading),
+        defer(ExecutionRecord.fact_results),
+        defer(ExecutionRecord.diagnostics),
+    ]
+    page_stmt = (
+        _triage_joined(select(ExecutionRecord, CaseTriage, TestCase))
+        .where(*base_conditions)
+        .order_by(*_triage_order_by(exprs))
+        .limit(limit)
+        .offset(offset)
+        .options(*deferred_columns)
+    )
+    rows = (await db.execute(page_stmt)).all() if total > 0 and limit > 0 else []
+    entries: list[_TriageEntry] = []
+    for execution, triage, case_row in rows:
+        case_info = _case_dict(case_row)
+        if triage is None:
+            virtual = _build_virtual_triage(
+                task,
+                execution,
+                case_row.owner,
+                members,
+                _stable_triage_timestamp(execution),
             )
-            if current_code != wanted_error_code:
-                continue
-        filtered.append(entry)
-    filtered.sort(key=_entry_sort_key)
-    total = len(filtered)
-    page_entries = filtered[(page - 1) * page_size : page * page_size]
-    case_ids = {int(entry.triage.case_id) for entry in page_entries}
+            entries.append(
+                _TriageEntry(
+                    execution=execution,
+                    triage=virtual,
+                    case=case_info,
+                    is_virtual=True,
+                )
+            )
+        else:
+            entries.append(
+                _TriageEntry(
+                    execution=execution,
+                    triage=triage,
+                    case=case_info,
+                    is_virtual=False,
+                )
+            )
+    case_ids = {int(entry.triage.case_id) for entry in entries}
     attempt_counts: dict[int, int] = {}
     if case_ids:
         attempt_counts = {
@@ -920,21 +1292,45 @@ async def triage_items(
             entry.case,
             attempt_counts.get(int(entry.triage.case_id), 1),
         )
-        for entry in page_entries
+        for entry in entries
     ]
-    return items, int(total)
+    return items, total
 
 
 async def triage_assignees(
     db: AsyncSession, task: BatchTask, *, allow_write: bool = True
 ) -> list[TriageAssigneeOut]:
+    task_id = int(task.id)
     project_id = int(task.project_id)
-    entries = await _load_triage_entries(
-        db, task, allow_write=allow_write, defer_self_check=True
-    )
+    await _ensure_triage_rows(db, task, allow_write=allow_write)
     members = await _active_members(db, project_id)
     timestamp = now()
-    stats: dict[str, dict] = defaultdict(
+    exprs = _build_triage_expressions(members, timestamp)
+    open_cond, overdue_cond = _triage_open_overdue_conditions(exprs, timestamp)
+    stmt = _triage_joined(
+        select(
+            exprs.assignee.label("assignee"),
+            func.count().label("total"),
+            func.sum(case((open_cond, 1), else_=0)).label("open"),
+            func.sum(
+                case((exprs.stage == "IN_PROGRESS", 1), else_=0)
+            ).label("in_progress"),
+            func.sum(
+                case((exprs.stage == "PENDING_VERIFY", 1), else_=0)
+            ).label("pending_verify"),
+            func.sum(case((exprs.stage == "DONE", 1), else_=0)).label("done"),
+            func.sum(case((exprs.stage == "IGNORED", 1), else_=0)).label("ignored"),
+            func.sum(case((overdue_cond, 1), else_=0)).label("overdue"),
+        )
+    ).where(
+        *_triage_exec_conditions(
+            task_id, since=None, until=None, environment_id=None
+        ),
+        exprs.assignee.is_not(None),
+        exprs.assignee != "",
+    ).group_by(exprs.assignee)
+    rows = (await db.execute(stmt)).all()
+    stats: dict[str, dict[str, int]] = defaultdict(
         lambda: {
             "open": 0,
             "in_progress": 0,
@@ -945,29 +1341,17 @@ async def triage_assignees(
             "total": 0,
         }
     )
-    for entry in entries:
-        triage = entry.triage
-        assignee = triage.assignee
-        if not assignee:
-            continue
-        bucket = stats[str(assignee)]
-        bucket["total"] += 1
-        if (
-            triage.stage in OPEN_STAGES
-            and triage.due_at is not None
-            and triage.due_at < timestamp
-        ):
-            bucket["overdue"] += 1
-        if triage.stage in OPEN_STAGES:
-            bucket["open"] += 1
-        if triage.stage == "IN_PROGRESS":
-            bucket["in_progress"] += 1
-        elif triage.stage == "PENDING_VERIFY":
-            bucket["pending_verify"] += 1
-        elif triage.stage == "DONE":
-            bucket["done"] += 1
-        elif triage.stage == "IGNORED":
-            bucket["ignored"] += 1
+    for row in rows:
+        username = str(row.assignee)
+        stats[username] = {
+            "open": int(row.open or 0),
+            "in_progress": int(row.in_progress or 0),
+            "pending_verify": int(row.pending_verify or 0),
+            "done": int(row.done or 0),
+            "ignored": int(row.ignored or 0),
+            "overdue": int(row.overdue or 0),
+            "total": int(row.total or 0),
+        }
     result = []
     for username, member in members.items():
         bucket = stats.get(username, {})
@@ -1377,9 +1761,9 @@ async def bulk_triage(
                         CaseTriage.stage.in_(OPEN_STAGES),
                         CaseTriage.assignee.is_not(None),
                         ExecutionRecord.status.in_(TRIAGE_STATUSES),
-                        # SR-15：BALANCE 仅按每用例最新终态（FINISHED_STATUSES）统计在办负载，
-                        # 避免已修复 PASS 的历史项扭曲均衡。
-                        CaseTriage.execution_id.in_(_latest_exec_subquery(task_id)),
+                        # A3-08：BALANCE 负载与可写行统一按作用域最新失败口径统计
+                        # （计入跨环境未关闭项，而非仅全局每用例最新终态）。
+                        CaseTriage.execution_id.in_(_latest_scope_triage_subquery(task_id)),
                     )
                     .group_by(CaseTriage.assignee)
                 )
@@ -1500,62 +1884,73 @@ async def triage_clusters(
     until: datetime | None = None,
     environment_id: int | None = None,
 ) -> list[TriageClusterOut]:
-    entries = await _load_triage_entries(
+    task_id = int(task.id)
+    effective_since, effective_until = _resolve_time_window(range_key, since, until)
+    has_time_window = effective_since is not None or effective_until is not None
+    await _ensure_triage_rows(
         db,
         task,
         allow_write=allow_write,
-        range_key=range_key,
-        since=since,
-        until=until,
+        since=effective_since,
+        until=effective_until,
         environment_id=environment_id,
-        defer_self_check=True,
+        failure_only=has_time_window,
     )
     timestamp = now()
-    groups: dict[tuple[str, str | None], dict] = {}
-    for entry in entries:
-        triage = entry.triage
-        # R1-A33：与 BatchFailure 口径对齐，空归属归并为 UNKNOWN，保证下钻
-        # ``issue_type=UNKNOWN`` 的 items 数量与聚类总数一致。
-        issue = _effective_issue_type(entry) or "UNKNOWN"
-        tag = _first_tag(entry)
-        key = (issue, tag)
-        group = groups.setdefault(
-            key,
-            {
-                "issue_type": issue,
-                "tag": tag,
-                "total": 0,
-                "open": 0,
-                "closed": 0,
-                "unassigned": 0,
-                "overdue": 0,
-                "owners": set(),
-            },
+    members = await _active_members(db, int(task.project_id))
+    exprs = _build_triage_expressions(members, timestamp)
+    issue_expr = case(
+        (or_(exprs.issue_type.is_(None), exprs.issue_type == ""), "UNKNOWN"),
+        else_=exprs.issue_type,
+    )
+    tag_expr = exprs.first_tag
+    open_cond, overdue_cond = _triage_open_overdue_conditions(exprs, timestamp)
+    closed_cond = or_(
+        exprs.stage.is_(None), exprs.stage.not_in(OPEN_STAGES)
+    )
+    unassigned_cond = and_(
+        open_cond,
+        or_(exprs.assignee.is_(None), exprs.assignee == ""),
+    )
+    owner_filter = and_(exprs.assignee.is_not(None), exprs.assignee != "")
+    owners_agg = func.array_agg(exprs.assignee.distinct()).filter(owner_filter)
+    stmt = _triage_joined(
+        select(
+            issue_expr.label("issue_type"),
+            tag_expr.label("tag"),
+            func.count().label("total"),
+            func.sum(case((open_cond, 1), else_=0)).label("open"),
+            func.sum(case((closed_cond, 1), else_=0)).label("closed"),
+            func.sum(case((unassigned_cond, 1), else_=0)).label("unassigned"),
+            func.sum(case((overdue_cond, 1), else_=0)).label("overdue"),
+            owners_agg.label("owners"),
         )
-        group["total"] += 1
-        if triage.stage in OPEN_STAGES:
-            group["open"] += 1
-            if not triage.assignee:
-                group["unassigned"] += 1
-            if triage.due_at and triage.due_at < timestamp:
-                group["overdue"] += 1
-        else:
-            group["closed"] += 1
-        if triage.assignee:
-            group["owners"].add(triage.assignee)
-    result = [
-        TriageClusterOut(
-            key=f"{issue}|{tag or ''}",
-            issue_type=group["issue_type"],
-            tag=group["tag"],
-            total=group["total"],
-            open=group["open"],
-            closed=group["closed"],
-            unassigned=group["unassigned"],
-            overdue=group["overdue"],
-            owners=sorted(group["owners"]),
+    ).where(
+        *_triage_exec_conditions(
+            task_id,
+            since=effective_since,
+            until=effective_until,
+            environment_id=environment_id,
         )
-        for (issue, tag), group in groups.items()
-    ]
+    ).group_by(issue_expr, tag_expr)
+    rows = (await db.execute(stmt)).all()
+    result = []
+    for row in rows:
+        issue = str(row.issue_type)
+        tag = row.tag
+        owners = sorted({str(item) for item in (row.owners or []) if item})
+        result.append(
+            TriageClusterOut(
+                key=f"{issue}|{tag or ''}",
+                issue_type=issue,
+                tag=tag,
+                total=int(row.total or 0),
+                open=int(row.open or 0),
+                closed=int(row.closed or 0),
+                unassigned=int(row.unassigned or 0),
+                overdue=int(row.overdue or 0),
+                owners=owners,
+            )
+        )
     result.sort(key=lambda item: (-item.total, item.key))
     return result

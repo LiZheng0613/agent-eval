@@ -179,6 +179,18 @@ async def _enqueue_locked(
     # 延迟导入避免 scheduler ↔ queue 的循环依赖。
     from agent_eval.services.engine.scheduler import scheduler
 
+    # A3-05：任何启动路径（含普通 PENDING）都不得把已带终止意图的任务
+    # 覆写为 RUNNING 或生成无人认领的 QUEUED 占位行。
+    if str(task.control_state or "") == ControlState.ABORTING.value or (
+        await control_store.get_state(int(task.id)) == ControlState.ABORTING.value
+    ):
+        logger.info(
+            "任务已带终止意图，拒绝入队 task=%s control_state=%s",
+            task.id,
+            task.control_state,
+        )
+        return 0
+
     case_ids = await scheduler._select_case_ids(
         db, task, retry_failed=retry_failed, resume=resume
     )
@@ -295,16 +307,25 @@ async def request_task_start(
         ):
             return False
         state = await control_store.get_state(task_id)
-        # R3-A13 / SR-13：恢复 / 失败重跑必须拒绝 ABORTING（API 返回 409），
-        # 普通 PENDING 启动与 scheduler.start 对齐，允许带 ABORTING 进入 worker 统一收口。
-        if (retry_failed or resume) and (
+        # A3-05：所有启动语义（含普通 PENDING）都拒绝 DB/Redis ABORTING，避免把终止意图
+        # 覆盖为 RUNNING 或留下 Redis=ABORTING 时无人认领的 QUEUED 卡死任务。
+        if (
             state == ControlState.ABORTING.value
             or str(task.control_state or "") == ControlState.ABORTING.value
         ):
+            logger.info(
+                "任务带终止意图，拒绝启动 task=%s redis_state=%s db_control=%s",
+                task_id,
+                state,
+                task.control_state,
+            )
             return False
         # 与内联 ``scheduler.start`` 同口径：普通启动不接受已终止的控制位；
         # 续做 / 失败重跑正是用户在终止后的显式动作，允许从 ABORTED 拉起。
-        if state == ControlState.ABORTED.value and not (retry_failed or resume):
+        if not (retry_failed or resume) and (
+            state == ControlState.ABORTED.value
+            or str(task.control_state or "") == ControlState.ABORTED.value
+        ):
             return False
         if task.start_requested_at is None:
             task.start_requested_at = now()
@@ -2336,7 +2357,11 @@ async def finalize_task(task_id: int) -> str | None:
                 task.finished_at = None
                 task.error_message = None
                 await db.commit()
-                await control_store.set_state(task_id, ControlState.RUNNING.value)
+                await control_store.transition(
+                    task_id,
+                    ControlState.RUNNING.value,
+                    expected={None, "RUNNING", "FINISHED", "FAILED", "ABORTED"},
+                )
                 logger.warning("任务收口后仍有排队重试请求，已收敛回 RUNNING task=%s", task_id)
                 return TaskStatus.RUNNING.value
             if str(task.status) == TaskStatus.ABORTED.value:
@@ -2440,10 +2465,55 @@ async def finalize_task(task_id: int) -> str | None:
         task.finished_at = now()
         metrics = await compute_task_metrics(db, task)
         apply_metrics_to_task(task, metrics)
-        # R3-A13：在任务行锁内、DB 提交前同步控制面终态，关闭「DB 已终态但控制面
-        # 仍停留在旧状态」窗口，避免并发 resume/retry 在通知等待期间丢失或误判。
-        await control_store.set_state(task_id, str(task.control_state))
-        await db.commit()
+        # A3-06：先在任务行锁内提交 DB 终态，再条件迁移 Redis 控制面；
+        # 绝不覆盖并发写入的 ABORTING（由 abort 在拿到行锁后按 DB 终态对齐）。
+        final_control_state = str(task.control_state)
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            # DB commit 失败时补偿控制面：仅当控制面仍是本次目标终态时才回退，
+            # 绝不覆盖并发 abort 写入的 ABORTING。
+            try:
+                if state is None:
+                    await control_store.clear_if_state(
+                        task_id, expected=final_control_state
+                    )
+                elif state != final_control_state:
+                    await control_store.transition(
+                        task_id,
+                        state,
+                        expected={final_control_state},
+                    )
+            except Exception:
+                logger.warning(
+                    "finalize DB 提交失败后补偿控制面失败 task=%s", task_id, exc_info=True
+                )
+            raise
+        if final_control_state == ControlState.ABORTED.value:
+            allowed_states: set[str | None] = {
+                None,
+                "RUNNING",
+                "ABORTING",
+                "ABORTED",
+                "FINISHED",
+                "FAILED",
+            }
+        else:
+            # 非 ABORTED 终态：条件迁移排除 ABORTING，保留并发终止意图。
+            allowed_states = {None, "RUNNING", "FINISHED", "FAILED", "ABORTED"}
+        transitioned = await control_store.transition(
+            task_id,
+            final_control_state,
+            expected=allowed_states,
+        )
+        if not transitioned:
+            logger.warning(
+                "控制面终态条件迁移未生效（保留并发控制状态） task=%s target=%s current=%s",
+                task_id,
+                final_control_state,
+                await control_store.get_state(task_id),
+            )
         from agent_eval.services.engine.scheduler import (
             emit_task_terminal_notification,
         )

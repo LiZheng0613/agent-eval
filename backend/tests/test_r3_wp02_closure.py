@@ -148,10 +148,12 @@ async def test_r3_a11_non_streaming_large_aggregate_rejected_with_trace() -> Non
         content="text",
         streaming=True,
     )
+    # A3-01：流式上下文 pre_aggregated 缺失时保持不拒绝、不报错；legacy_fallback
+    # 默认 false 且 fallback_content=false，因此不得回退到历史 FALLBACK_ANSWER_PATHS。
     s_answer, _s_fields, s_trace = await extractor_module.extract_response(
         streaming, {"final_answer": AGGREGATE_SPEC}
     )
-    assert s_answer == "hidden"
+    assert s_answer is None
     assert s_trace.get("final_answer", {}).get("error") != extractor_module.LARGE_EXTRACT_ERROR
 
 

@@ -21,7 +21,11 @@ from agent_eval.models.execution import ExecutionRecord, TurnTrace
 from agent_eval.models.telemetry_provider import TelemetryProvider
 from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.services.storage.hydrate import hydrate_execution_detail, load_case_snapshot
-from agent_eval.services.storage.trace_store import TraceStorageError, trace_store
+from agent_eval.services.storage.trace_store import (
+    RuntimeSecretsReadError,
+    TraceStorageError,
+    trace_store,
+)
 from agent_eval.services.telemetry import runner as telemetry_runner
 from agent_eval.services.telemetry.client import TelemetryConfigError
 from agent_eval.services.telemetry.secret_scope import (
@@ -196,6 +200,14 @@ async def _load_snapshot(
             stage=stage,
         )
         secret_values |= dynamic_secrets
+        # A3-04：旁路文件存在性同样计入 had_runtime_secrets，避免密钥轮换/损坏时
+        # 被当成「无运行期密钥」而错误删除旁路或写入 runtime_secrets_discarded。
+        runtime_secrets_present = await trace_store.execution_secrets_exist(
+            project_id=int(record.project_id),
+            ref=record.trace_blob_ref,
+            domain_code=domain_code,
+            stage=stage,
+        )
         return {
             "record": record,
             "turns": turns,
@@ -204,7 +216,7 @@ async def _load_snapshot(
             "secret_values": secret_values,
             "request_variables": request_variables,
             "trace_ref": record.trace_blob_ref,
-            "had_runtime_secrets": bool(dynamic_secrets),
+            "had_runtime_secrets": bool(dynamic_secrets) or runtime_secrets_present,
             "started_at": record.started_at,
             "finished_at": record.finished_at,
             "trace_uid": record.trace_uid,
@@ -331,91 +343,40 @@ async def _commit_result(
         had_secrets = False
         write_succeeded = False
         if trace_ref:
-            if had_runtime_secrets is None:
-                had_secrets = bool(
-                    await trace_store.read_execution_secrets(
+            # A3-04：旁路文件存在时先显式校验可读性；不可读/解密失败必须 fail-closed：
+            # 不写盘（避免未脱敏遥测落盘）、不写 runtime_secrets_discarded、不删除旁路。
+            secrets_present = await trace_store.execution_secrets_exist(
+                project_id=project_id,
+                ref=trace_ref,
+                domain_code=domain_code,
+                stage=stage,
+            )
+            sidecar_values: set[str] = set()
+            runtime_secrets_unreadable_reason: str | None = None
+            if secrets_present:
+                try:
+                    sidecar_values = await trace_store.read_execution_secrets(
                         project_id=project_id,
                         ref=trace_ref,
                         domain_code=domain_code,
                         stage=stage,
                     )
-                )
+                except RuntimeSecretsReadError as exc:
+                    runtime_secrets_unreadable_reason = f"{exc.reason}: {exc}"
+                    logger.warning(
+                        "TELEMETRY_RUNTIME_SECRETS_UNREADABLE execution=%s ref=%s reason=%s: %s",
+                        execution_id,
+                        trace_ref,
+                        exc.reason,
+                        exc,
+                    )
+            if had_runtime_secrets is None:
+                had_secrets = secrets_present or bool(sidecar_values)
             else:
-                had_secrets = bool(had_runtime_secrets)
-            payload = telemetry_runner.patches_to_payload(result.patches)
-            # R1-A29：阶段 B 写盘保留/汇总阶段 A 已写入的 track_keys（并集），
-            # 避免 telemetry_meta.tracks 被阶段 B 的空补丁清空为 []。
-            existing_tracks: set[str] = set()
-            try:
-                past = await trace_store.read_execution_trace(
-                    project_id=project_id,
-                    ref=trace_ref,
-                    domain_code=domain_code,
-                    stage=stage,
-                )
-                past_telemetry = (past or {}).get("telemetry")
-                if isinstance(past_telemetry, dict):
-                    past_meta = past_telemetry.get("telemetry_meta")
-                    if isinstance(past_meta, dict) and isinstance(
-                        past_meta.get("tracks"), list
-                    ):
-                        existing_tracks.update(
-                            str(key)
-                            for key in past_meta["tracks"]
-                            if str(key).strip()
-                        )
-            except Exception:
-                logger.debug(
-                    "读取阶段 A telemetry_meta.tracks 失败 execution=%s",
-                    execution_id,
-                    exc_info=True,
-                )
-            stage_b_tracks = {
-                str(key)
-                for patch in result.patches
-                for key in patch.tracks
-                if str(key).strip()
-            }
-            telemetry_payload = {
-                "provider_id": provider_id,
-                "telemetry_meta": telemetry_runner.result_meta(
-                    result,
-                    track_keys=sorted(existing_tracks | stage_b_tracks),
-                ),
-                "last_error": result.reason if result.status != "COMPLETE" else None,
-                "attempts": attempts,
-                "status": new_status,
-                "updated_at": datetime.now().isoformat(timespec="seconds"),
-            }
-            if new_status in {"ENRICHED", "FAILED"}:
-                # R2-P3-3：阶段 B 已收敛，显式清除阶段 A 的补拉标记，
-                # 避免冷盘残留 pending_sync_fallback=True 被后续逻辑误判。
-                telemetry_payload["pending_sync_fallback"] = False
-                # D5-02 / R2-A30：收敛即准备删除动态密钥旁路文件；若本执行确实
-                # 携带过运行期动态密钥，在冷盘根键留下「已丢弃」元数据（不含任何
-                # 密钥值）。只有该标记随 save_execution_trace 成功落盘后才允许删除
-                # 旁路文件，写盘失败必须保留 secrets（由 refresh_guard 兜底保护）。
-                if had_secrets:
-                    telemetry_payload["runtime_secrets_discarded"] = True
-            payload["telemetry"] = telemetry_payload
-            try:
-                await trace_store.save_execution_trace(
-                    project_id=project_id,
-                    execution_id=execution_id,
-                    task_id=record.task_id,
-                    trace_ref=trace_ref,
-                    payload=payload,
-                    merge=True,
-                    domain_code=domain_code,
-                    stage=stage,
-                )
-                write_succeeded = True
-            except TraceStorageError:
-                logger.warning(
-                    "遥测异步轨道写盘失败，保持可重试状态 execution=%s",
-                    execution_id,
-                    exc_info=True,
-                )
+                had_secrets = bool(had_runtime_secrets) or secrets_present
+            if runtime_secrets_unreadable_reason is not None:
+                # 与写盘失败同口径消耗重试额度；但绝不落盘未脱敏补丁、不写 discarded、
+                # 不删除旁路文件（refresh_guard 因旁路仍存在而持续拒绝重拉）。
                 if old_attempts >= len(delays):
                     new_status = "FAILED"
                     next_retry = None
@@ -424,6 +385,89 @@ async def _commit_result(
                     next_retry = now() + timedelta(
                         seconds=delays[min(old_attempts, len(delays) - 1)]
                     )
+            else:
+                payload = telemetry_runner.patches_to_payload(result.patches)
+                # R1-A29：阶段 B 写盘保留/汇总阶段 A 已写入的 track_keys（并集），
+                # 避免 telemetry_meta.tracks 被阶段 B 的空补丁清空为 []。
+                existing_tracks: set[str] = set()
+                try:
+                    past = await trace_store.read_execution_trace(
+                        project_id=project_id,
+                        ref=trace_ref,
+                        domain_code=domain_code,
+                        stage=stage,
+                    )
+                    past_telemetry = (past or {}).get("telemetry")
+                    if isinstance(past_telemetry, dict):
+                        past_meta = past_telemetry.get("telemetry_meta")
+                        if isinstance(past_meta, dict) and isinstance(
+                            past_meta.get("tracks"), list
+                        ):
+                            existing_tracks.update(
+                                str(key)
+                                for key in past_meta["tracks"]
+                                if str(key).strip()
+                            )
+                except Exception:
+                    logger.debug(
+                        "读取阶段 A telemetry_meta.tracks 失败 execution=%s",
+                        execution_id,
+                        exc_info=True,
+                    )
+                stage_b_tracks = {
+                    str(key)
+                    for patch in result.patches
+                    for key in patch.tracks
+                    if str(key).strip()
+                }
+                telemetry_payload = {
+                    "provider_id": provider_id,
+                    "telemetry_meta": telemetry_runner.result_meta(
+                        result,
+                        track_keys=sorted(existing_tracks | stage_b_tracks),
+                    ),
+                    "last_error": result.reason if result.status != "COMPLETE" else None,
+                    "attempts": attempts,
+                    "status": new_status,
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                }
+                if new_status in {"ENRICHED", "FAILED"}:
+                    # R2-P3-3：阶段 B 已收敛，显式清除阶段 A 的补拉标记，
+                    # 避免冷盘残留 pending_sync_fallback=True 被后续逻辑误判。
+                    telemetry_payload["pending_sync_fallback"] = False
+                    # D5-02 / R2-A30：收敛即准备删除动态密钥旁路文件；若本执行确实
+                    # 携带过运行期动态密钥，在冷盘根键留下「已丢弃」元数据（不含任何
+                    # 密钥值）。只有该标记随 save_execution_trace 成功落盘后才允许删除
+                    # 旁路文件，写盘失败必须保留 secrets（由 refresh_guard 兜底保护）。
+                    if had_secrets:
+                        telemetry_payload["runtime_secrets_discarded"] = True
+                payload["telemetry"] = telemetry_payload
+                try:
+                    await trace_store.save_execution_trace(
+                        project_id=project_id,
+                        execution_id=execution_id,
+                        task_id=record.task_id,
+                        trace_ref=trace_ref,
+                        payload=payload,
+                        merge=True,
+                        domain_code=domain_code,
+                        stage=stage,
+                    )
+                    write_succeeded = True
+                except TraceStorageError:
+                    logger.warning(
+                        "遥测异步轨道写盘失败，保持可重试状态 execution=%s",
+                        execution_id,
+                        exc_info=True,
+                    )
+                    if old_attempts >= len(delays):
+                        new_status = "FAILED"
+                        next_retry = None
+                    else:
+                        new_status = "PARTIAL" if result.patches else "PENDING"
+                        next_retry = now() + timedelta(
+                            seconds=delays[min(old_attempts, len(delays) - 1)]
+                        )
         record.telemetry_status = new_status
         record.telemetry_attempts = attempts
         record.telemetry_next_retry_at = next_retry
@@ -480,6 +524,31 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
     try:
         snapshot = await _load_snapshot(
             execution_id, project_id, stage, domain_id, domain_code=domain_code
+        )
+    except RuntimeSecretsReadError as exc:
+        # A3-04：运行期动态密钥旁路文件存在但不可读/解密失败：按单条可重试失败处理，
+        # 不写盘（绝不落盘未脱敏遥测）、不删除旁路文件、不写 runtime_secrets_discarded。
+        logger.warning(
+            "TELEMETRY_RUNTIME_SECRETS_UNREADABLE execution=%s ref=%s reason=%s: %s",
+            execution_id,
+            candidate.get("trace_ref"),
+            exc.reason,
+            exc,
+        )
+        return await _commit_result(
+            execution_id=execution_id,
+            project_id=project_id,
+            stage=stage,
+            domain_id=domain_id,
+            domain_code=domain_code,
+            expected_reclaim_count=int(candidate["reclaim_count"]),
+            expected_status=str(candidate["status"]),
+            expected_attempts=int(candidate.get("attempts") or 0),
+            result=telemetry_runner.TelemetryCollectResult.retry_later(
+                f"运行期密钥旁路文件不可读({exc.reason}): {exc}"[:2000]
+            ),
+            provider_id=candidate.get("provider_id"),
+            trace_ref=None,
         )
     except DecryptionError as exc:
         # AUDIT-051：底座 / 环境密文无法用当前密钥环解密（如 SECRET_KEY 轮换后未配置

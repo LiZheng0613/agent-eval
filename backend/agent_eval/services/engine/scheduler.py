@@ -1009,57 +1009,96 @@ class BatchScheduler:
         return bool(accepted)
 
     async def abort(self, task_id: int) -> None:
-        """下发任务终止指令：持任务锁避免与启动/重试状态翻转竞态。"""
+        """下发任务终止指令：持任务锁避免与启动/重试状态翻转竞态。
+
+        A3-06：所有分支都先取得 DB 行锁确认任务状态，只有任务尚未终态并已把
+        DB ``control_state`` 写成 ``ABORTING`` 后才写 Redis ``ABORTING``；若 DB
+        已是终态，则将 Redis 对齐为 ``control_state_for_status(task.status)``，
+        绝不把终态任务的控制面覆盖成 ``ABORTING``。
+        """
+        alignment_states: set[str | None] = {
+            None,
+            "RUNNING",
+            "ABORTING",
+            "ABORTED",
+            "FINISHED",
+            "FAILED",
+        }
         async with self._lock(task_id):
             if self.is_running(task_id):
-                # 先在锁内写控制面终止意图，再落库 ABORTING 保留重启后的终止意图，
-                # 等 worker 在下一次控制面轮询时自行收口。
+                async with SessionLocal() as db:
+                    task = await db.scalar(
+                        select(BatchTask)
+                        .where(BatchTask.id == task_id)
+                        .with_for_update()
+                    )
+                    if task is None:
+                        await db.rollback()
+                        return
+                    if str(task.status) in TASK_TERMINAL_STATUSES:
+                        await db.commit()
+                        await control_store.transition(
+                            task_id,
+                            control_state_for_status(str(task.status)),
+                            expected=alignment_states,
+                        )
+                        logger.info(
+                            "任务已终态，控制面对齐为 %s 而非 ABORTING task=%s status=%s",
+                            control_state_for_status(str(task.status)),
+                            task_id,
+                            task.status,
+                        )
+                        return
+                    if (
+                        task.schedule_type == TaskScheduleType.IMMEDIATE.value
+                        and task.schedule_source_id is None
+                        and max(1, int(task.repeat_rounds or 1)) > 1
+                    ):
+                        task.schedule_active = False
+                    task.control_state = ControlState.ABORTING.value
+                    await db.commit()
+                    await self._publish_status(task)
+                # DB 已确认非终态并写入 ABORTING 后才同步 Redis；条件迁移不覆盖并发终态。
                 await control_store.transition(
                     task_id,
                     ControlState.ABORTING.value,
                     expected={None, "RUNNING", "ABORTING"},
                 )
-                async with SessionLocal() as db:
-                    task = await db.scalar(
-                        select(BatchTask)
-                        .where(BatchTask.id == task_id)
-                        .with_for_update()
-                    )
-                    if task is not None and str(task.status) not in TASK_TERMINAL_STATUSES:
-                        if (
-                            task.schedule_type == TaskScheduleType.IMMEDIATE.value
-                            and task.schedule_source_id is None
-                            and max(1, int(task.repeat_rounds or 1)) > 1
-                        ):
-                            task.schedule_active = False
-                        task.control_state = ControlState.ABORTING.value
-                        await db.commit()
-                        await self._publish_status(task)
-                # M-06：拿到任务锁并落库终止意图后，幂等补写一次控制面，
-                # 覆盖 _reopen_if_active_rows 等并发路径在窗口期内写入的旧 RUNNING。
-                await control_store.set_state(task_id, ControlState.ABORTING.value)
                 logger.info("任务终止指令已下发 task=%s", task_id)
                 return
 
             # 本实例没有 worker 时，先检查是否有其他实例持有运行锁：
             # 否则直接把 DB 改成 ABORTED 会把其他实例正在跑的任务覆盖掉。
-            await control_store.transition(
-                task_id, ControlState.ABORTING.value, expected={None, "RUNNING"}
-            )
             lock_name = self._task_lock_name(task_id)
             token = uuid.uuid4().hex
             if not await control_store.acquire_lock(
                 lock_name, token, settings.task_run_lock_ttl_seconds
             ):
-                # 远端实例持有运行锁：同时在 DB 记录 ABORTING 并推送 WS 状态，
-                # 确保前端立即显示「终止中」且若远端在启动窗口内尚未写 control_store 也能感知终止。
+                # 远端实例持有运行锁：先取 DB 行锁落库终止意图，再同步控制面。
                 async with SessionLocal() as db:
                     task = await db.scalar(
                         select(BatchTask)
                         .where(BatchTask.id == task_id)
                         .with_for_update()
                     )
-                    if task is not None and str(task.status) in TASK_ACTIVE_STATUSES:
+                    if task is None:
+                        await db.rollback()
+                        return
+                    status = str(task.status)
+                    if status in TASK_TERMINAL_STATUSES:
+                        target = control_state_for_status(status)
+                        await db.commit()
+                        await control_store.transition(
+                            task_id, target, expected=alignment_states
+                        )
+                        logger.info(
+                            "远端任务已终态，控制面对齐为 %s 而非 ABORTING task=%s status=%s",
+                            target,
+                            task_id,
+                            status,
+                        )
+                        return
+                    if status in TASK_ACTIVE_STATUSES:
                         if (
                             task.schedule_type == TaskScheduleType.IMMEDIATE.value
                             and task.schedule_source_id is None
@@ -1068,10 +1107,14 @@ class BatchScheduler:
                             task.schedule_active = False
                         task.control_state = ControlState.ABORTING.value
                         await db.commit()
-                        await control_store.set_state(
-                            task_id, ControlState.ABORTING.value
+                        await control_store.transition(
+                            task_id,
+                            ControlState.ABORTING.value,
+                            expected={None, "RUNNING", "ABORTING"},
                         )
                         await self._publish_status(task)
+                    else:
+                        await db.commit()
                 logger.info(
                     "任务由其他实例执行，终止指令已下发，等待持有方收口 task=%s", task_id
                 )
@@ -1094,7 +1137,7 @@ class BatchScheduler:
                         await control_store.transition(
                             task_id,
                             control_state_for_status(str(task.status)),
-                            expected={None, "ABORTING", "RUNNING"},
+                            expected=alignment_states,
                         )
                         return
                     if (

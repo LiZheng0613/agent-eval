@@ -34,7 +34,7 @@ import zstandard as zstd
 
 from agent_eval.core.config import settings
 from agent_eval.core.context import current_secret_values_var
-from agent_eval.core.crypto import decrypt_value, encrypt_value
+from agent_eval.core.crypto import DecryptionError, decrypt_value, encrypt_value
 from agent_eval.core.logging import get_logger
 from agent_eval.core.secret_masker import mask_nested
 from agent_eval.services.capability.placeholders import redact_secrets
@@ -389,6 +389,18 @@ def _validate_team(domain_code: str | None, stage: str | None) -> tuple[str, str
 
 class TraceStorageError(RuntimeError):
     """Trace 落盘/读取失败（路径非法、文件损坏、磁盘不可写等）。"""
+
+
+class RuntimeSecretsReadError(TraceStorageError):
+    """运行期密钥旁路文件存在但不可读/损坏/解密失败（A3-04）。
+
+    与「文件不存在」严格区分：调用方据此保留旁路文件、不得按无密钥处理，
+    更不得把未脱敏的遥测落盘或写入 ``runtime_secrets_discarded``。
+    """
+
+    def __init__(self, message: str, *, reason: str = "unreadable") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -1206,7 +1218,12 @@ class TraceFileStore:
         domain_code: str | None = None,
         stage: str | None = None,
     ) -> set[str]:
-        """阶段 B 解密读取运行期动态密钥；文件缺失/损坏时退化为空集合。"""
+        """阶段 B 解密读取运行期动态密钥。
+
+        * 旁路文件**不存在**：返回空集合（兼容历史调用）；
+        * 旁路文件**存在但读取失败 / 解密失败（如密钥轮换未同步）/ JSON 损坏 /
+          结构非法**：抛 :class:`RuntimeSecretsReadError`，绝不静默退化为空集合。
+        """
         if not ref:
             return set()
         try:
@@ -1216,22 +1233,66 @@ class TraceFileStore:
             return await asyncio.to_thread(self._read_secrets_sync, path)
         except FileNotFoundError:
             return set()
-        except Exception:
+        except RuntimeSecretsReadError as exc:
+            logger.warning(
+                "运行期密钥旁路文件不可读 execution_ref=%s reason=%s: %s",
+                ref,
+                exc.reason,
+                exc,
+            )
+            raise
+        except Exception as exc:
             logger.warning(
                 "运行期密钥旁路文件读取失败 execution_ref=%s", ref, exc_info=True
             )
-            return set()
+            raise RuntimeSecretsReadError(
+                f"运行期密钥旁路文件读取失败: {type(exc).__name__}: {exc}",
+                reason="unreadable",
+            ) from exc
 
     @staticmethod
     def _read_secrets_sync(path: Path) -> set[str]:
-        raw = path.read_text(encoding="utf-8")
-        plain = decrypt_value(raw)
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise
+        except Exception as exc:
+            raise RuntimeSecretsReadError(
+                f"运行期密钥旁路文件不可读: {type(exc).__name__}: {exc}",
+                reason="read_failed",
+            ) from exc
+        if not raw.strip():
+            raise RuntimeSecretsReadError(
+                "运行期密钥旁路文件为空或损坏", reason="empty_file"
+            )
+        try:
+            plain = decrypt_value(raw)
+        except DecryptionError as exc:
+            raise RuntimeSecretsReadError(
+                f"运行期密钥旁路文件解密失败: {exc}", reason="decrypt_failed"
+            ) from exc
+        except Exception as exc:
+            raise RuntimeSecretsReadError(
+                f"运行期密钥旁路文件解密失败: {type(exc).__name__}: {exc}",
+                reason="decrypt_failed",
+            ) from exc
         if not plain:
-            return set()
-        data = json.loads(plain)
+            raise RuntimeSecretsReadError(
+                "运行期密钥旁路文件解密结果为空", reason="decrypt_failed"
+            )
+        try:
+            data = json.loads(plain)
+        except Exception as exc:
+            raise RuntimeSecretsReadError(
+                f"运行期密钥旁路文件 JSON 损坏: {type(exc).__name__}: {exc}",
+                reason="invalid_json",
+            ) from exc
         values = data.get("values") if isinstance(data, dict) else None
-        if not isinstance(values, list):
-            return set()
+        if not isinstance(data, dict) or not isinstance(values, list):
+            raise RuntimeSecretsReadError(
+                "运行期密钥旁路文件结构非法（缺少 values 数组）",
+                reason="invalid_format",
+            )
         return {str(item) for item in values if item}
 
     async def execution_secrets_exist(
@@ -1242,19 +1303,27 @@ class TraceFileStore:
         domain_code: str | None = None,
         stage: str | None = None,
     ) -> bool:
-        """R2-A30：判断运行期动态密钥旁路文件是否仍存在（供重拉守卫保护）。"""
+        """R2-A30：判断运行期动态密钥旁路文件是否仍存在（供重拉守卫保护）。
+
+        保守语义：存在性检查本身失败时按「仍存在」处理，避免损坏/不可读的
+        旁路文件绕过重拉守卫（A3-04）。
+        """
         if not ref:
             return False
         try:
             path = self._secrets_path(
                 ref, project_id, domain_code=domain_code, stage=stage
             )
-            return await asyncio.to_thread(path.exists)
+            try:
+                await asyncio.to_thread(path.stat)
+                return True
+            except FileNotFoundError:
+                return False
         except Exception:
             logger.warning(
                 "运行期密钥旁路文件存在性检查失败 execution_ref=%s", ref, exc_info=True
             )
-            return False
+            return True
 
     async def delete_execution_secrets(
         self,

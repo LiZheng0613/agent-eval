@@ -359,7 +359,7 @@ def _extract_large_response(
             if _has_value(value):
                 final_answer = _as_text(value)
             else:
-                if isinstance(spec, dict) and spec.get("legacy_fallback", True):
+                if isinstance(spec, dict) and bool(spec.get("legacy_fallback", False)):
                     for path in FALLBACK_ANSWER_PATHS:
                         supported, candidate = _walk_simple_path(payload, path)
                         if supported and _has_value(candidate):
