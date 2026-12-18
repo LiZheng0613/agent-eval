@@ -635,7 +635,7 @@ export class MultiTenantFixture {
   async newContext(
     browser: Browser,
     credentials: Credentials,
-    options: { projectCode?: string; useUiLogin?: boolean } = {},
+    options: { projectCode?: string; token?: string; useUiLogin?: boolean } = {},
   ): Promise<{ context: BrowserContext; page: Page }> {
     const context = await browser.newContext({
       baseURL: FRONTEND_BASE,
@@ -646,7 +646,10 @@ export class MultiTenantFixture {
     if (options.useUiLogin) {
       await this.loginViaUi(page, credentials)
     } else {
-      await this.seedAuth(page, credentials, { projectCode: options.projectCode })
+      await this.seedAuth(page, credentials, {
+        projectCode: options.projectCode,
+        token: options.token,
+      })
     }
     return { context, page }
   }

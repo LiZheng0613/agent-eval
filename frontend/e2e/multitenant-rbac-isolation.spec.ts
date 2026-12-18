@@ -439,6 +439,7 @@ test.describe.serial('多租户 RBAC、项目切换与跨域隔离', () => {
       notifyDelayed = resolve
     })
     let interceptedDev = 0
+    let delayedCompleted = 0
     await page.route('**/api/v1/cases**', async (route) => {
       const req = route.request()
       const url = new URL(req.url())
@@ -448,7 +449,10 @@ test.describe.serial('多租户 RBAC、项目切换与跨域隔离', () => {
       if (isListOrFacets && pid === String(switchDev.id)) {
         interceptedDev += 1
         notifyDelayed()
-        await Promise.race([delayGate, new Promise((resolve) => setTimeout(resolve, 450))])
+        await Promise.race([delayGate, new Promise((resolve) => setTimeout(resolve, 10_000))])
+        await route.continue()
+        delayedCompleted += 1
+        return
       }
       await route.continue()
     })
@@ -461,8 +465,9 @@ test.describe.serial('多租户 RBAC、项目切换与跨域隔离', () => {
         ),
       ])
       expect(interceptedDev).toBeGreaterThan(0)
+      expect(delayedCompleted).toBe(0)
 
-      // Switch to QA through the real shell project switcher while DEV responses are delayed.
+      // Switch to QA through the real shell project switcher while DEV responses are still pending.
       await page.getByTitle('切换 Agent / 阶段').click()
       const menu = page.getByRole('menu')
       await expect(menu).toBeVisible()
@@ -472,8 +477,11 @@ test.describe.serial('多租户 RBAC、项目切换与跨域隔离', () => {
       const qaCode = `E2E_MT_${fx.runId.toUpperCase()}_QACASE`
       const devCode = `E2E_MT_${fx.runId.toUpperCase()}_DEVCASE`
       await expect(page.getByText(qaCode).first()).toBeVisible()
-      // Let any delayed real DEV response settle; it must never overwrite QA view.
-      await page.waitForTimeout(900)
+      // Now deterministically release the delayed real DEV response after QA is rendered;
+      // it must settle cleanly without overwriting the QA view.
+      releaseDelay()
+      await expect.poll(() => delayedCompleted, { timeout: 10_000 }).toBeGreaterThan(0)
+      await page.waitForTimeout(300)
       await expect(page.getByText(qaCode).first()).toBeVisible()
       await expect(page.getByText(devCode)).toHaveCount(0)
 
@@ -577,7 +585,7 @@ test.describe.serial('多租户 RBAC、项目切换与跨域隔离', () => {
       ])
     }
     checks.push([
-      'POST',
+      'GET',
       '/auth/export-preflight?target=task_results&target_id=' + isoTaskBId,
     ])
     for (const [method, path, data] of checks) {
