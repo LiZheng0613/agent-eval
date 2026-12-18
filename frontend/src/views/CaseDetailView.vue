@@ -119,6 +119,7 @@ const environments = ref<Environment[]>([])
 const templates = ref<PromptListItem[]>([])
 const models = ref<ModelConfig[]>([])
 const fieldDefinitions = ref<CaseFieldDefinition[]>([])
+const fieldsLoaded = ref(false)
 
 const loading = ref(true)
 const loadError = ref('')
@@ -505,6 +506,8 @@ function pendingFlowLabel(flow: ApprovalPendingMapItem): string {
 }
 
 async function loadOptions(): Promise<void> {
+  fieldsLoaded.value = false
+  let fieldRowsLoaded = false
   try {
     const [envPage, templatePage, modelPage, fieldRows] = await Promise.all([
       canInProject('environment:read')
@@ -516,12 +519,19 @@ async function loadOptions(): Promise<void> {
       canInProject('model:read')
         ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
         : Promise.resolve({ items: [] as ModelConfig[] }),
-      caseWorkbenchApi.fields().catch(() => [] as CaseFieldDefinition[]),
+      caseWorkbenchApi
+        .fields()
+        .then((rows) => {
+          fieldRowsLoaded = true
+          return rows
+        })
+        .catch(() => [] as CaseFieldDefinition[]),
     ])
     environments.value = envPage.items
     templates.value = templatePage.items
     models.value = modelPage.items
     fieldDefinitions.value = fieldRows
+    fieldsLoaded.value = fieldRowsLoaded
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -1716,6 +1726,7 @@ onBeforeUnmount(() => {
       :templates="templates"
       :models="models"
       :fields="fieldDefinitions"
+      :fields-loaded="fieldsLoaded"
       :saving="saving"
       @submit="submitCase"
     />

@@ -71,6 +71,7 @@ test('SR-20 / SR-21 / SR-23 / SR-27 / SR-28：前端回归门控与交互契约'
   const prompts = read('views/PromptsView.vue')
   assert.doesNotMatch(prompts, /preserveSelection/)
   assert.match(prompts, /scheduleKeywordSearch/)
+  assert.match(prompts, /runKeywordSearchNow/)
   assert.match(prompts, /await loadDetail\(sourceId\)/)
 
   const sidebar = read('views/cases/CaseExplorerSidebar.vue')
@@ -79,6 +80,7 @@ test('SR-20 / SR-21 / SR-23 / SR-27 / SR-28：前端回归门控与交互契约'
 
   const testCaseDrawer = read('views/components/TestCaseDrawer.vue')
   assert.match(testCaseDrawer, /props\.fieldsLoaded/)
+  assert.match(testCaseDrawer, /shouldFilterFields/)
 
   const center = read('views/components/PromptAssetCenter.vue')
   assert.match(center, /canWriteTemplate/)

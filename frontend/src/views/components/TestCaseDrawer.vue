@@ -221,6 +221,10 @@ const emit = defineEmits<{
 const toast = useToastStore()
 const confirm = useConfirm()
 
+const shouldFilterFields = computed(
+  () => props.fieldsLoaded ?? (Array.isArray(props.fields) && props.fields.length > 0),
+)
+
 const CASE_TYPES: CaseType[] = ['SINGLE', 'STATIC_MULTI', 'DYNAMIC_MULTI']
 const simulatorVersions = ref<number[]>([])
 const judgeVersions = ref<number[]>([])
@@ -1307,7 +1311,7 @@ function resetForm(): void {
         ? source.environment_id ?? null
         : props.environments[0]?.id ?? null
   // R1-A08 / SR-27：仅字段目录加载完成后过滤已停用/软删历史值；空目录或加载失败时原样保留。
-  form.custom_fields = props.fieldsLoaded
+  form.custom_fields = shouldFilterFields.value
     ? filterActiveCustomFields(source?.custom_fields, props.fields)
     : { ...(source?.custom_fields ?? {}) }
   form.query = source?.query ?? ''
@@ -1672,7 +1676,7 @@ function buildPayload(): CasePayload | null {
     priority: form.priority,
     tags: reuseListIfUnchanged(copySource.value?.tags, form.tagsText),
     environment_id: form.environment_id,
-    custom_fields: props.fieldsLoaded
+    custom_fields: shouldFilterFields.value
       ? filterActiveCustomFields(form.custom_fields, props.fields)
       : form.custom_fields,
     request_variables: requestVariables,

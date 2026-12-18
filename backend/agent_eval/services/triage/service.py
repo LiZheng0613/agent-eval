@@ -1042,6 +1042,8 @@ async def triage_events(
     if row is not None:
         execution, triage, case_row = row
         if triage is None:
+            if str(execution.status) not in TRIAGE_STATUSES:
+                raise NotFoundError("处理记录不存在")
             members = await _active_members(db, task.project_id)
             virtual = _build_virtual_triage(
                 task,

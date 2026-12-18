@@ -965,3 +965,43 @@ async def test_r2_a47_case_revisions_limit_param_validated(
                 )
                 await db.execute(delete(TestCase).where(TestCase.id == case_id))
             await db.commit()
+
+
+async def test_sr15_triage_events_rejects_pass_and_running_executions(
+    client: httpx.AsyncClient,
+) -> None:
+    marker = uuid.uuid4().hex[:8]
+    project_id = await _project_id()
+    task_id = 0
+    case_ids: list[int] = []
+    try:
+        task_id, case_ids, execution_ids = await _create_task_with_failures(
+            project_id,
+            marker,
+            [
+                {"owner": "admin", "tags": ["billing"], "status": "PASS", "total_score": 100.0},
+                {"owner": "admin", "tags": ["billing"], "status": "RUNNING", "total_score": 0.0},
+            ],
+        )
+        headers = {"X-Project-Id": str(project_id)}
+        for execution_id in execution_ids:
+            response = await client.get(
+                f"/tasks/{task_id}/triage/items/{execution_id}/events",
+                headers=headers,
+            )
+            assert response.status_code == 404, response.text
+    finally:
+        async with open_bypass_session() as db:
+            if task_id:
+                triage_ids = select(CaseTriage.id).where(CaseTriage.task_id == task_id)
+                await db.execute(
+                    delete(CaseTriageEvent).where(CaseTriageEvent.triage_id.in_(triage_ids))
+                )
+                await db.execute(delete(CaseTriage).where(CaseTriage.task_id == task_id))
+                await db.execute(
+                    delete(ExecutionRecord).where(ExecutionRecord.task_id == task_id)
+                )
+                await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            if case_ids:
+                await db.execute(delete(TestCase).where(TestCase.id.in_(case_ids)))
+            await db.commit()

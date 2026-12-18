@@ -79,6 +79,7 @@ const environments = ref<Environment[]>([])
 const templates = ref<PromptListItem[]>([])
 const models = ref<ModelConfig[]>([])
 const fields = ref<CaseFieldDefinition[]>([])
+const fieldsLoaded = ref(false)
 
 const loading = ref(true)
 const loadError = ref('')
@@ -178,6 +179,8 @@ async function loadAll(): Promise<void> {
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
+  fieldsLoaded.value = false
+  let fieldRowsLoaded = false
   try {
     const [caseData, envPage, templatePage, modelPage, fieldRows] = await Promise.all([
       api.cases.get(id),
@@ -190,7 +193,13 @@ async function loadAll(): Promise<void> {
       canInProject('model:read')
         ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
         : Promise.resolve({ items: [] as ModelConfig[] }),
-      caseWorkbenchApi.fields().catch(() => [] as CaseFieldDefinition[]),
+      caseWorkbenchApi
+        .fields()
+        .then((rows) => {
+          fieldRowsLoaded = true
+          return rows
+        })
+        .catch(() => [] as CaseFieldDefinition[]),
     ])
     if (seq !== loadSeq) return
     item.value = caseData
@@ -199,6 +208,7 @@ async function loadAll(): Promise<void> {
     templates.value = templatePage.items
     models.value = modelPage.items
     fields.value = fieldRows
+    fieldsLoaded.value = fieldRowsLoaded
   environmentId.value = caseData.environment_id ?? null
   void loadQaDebugTargets()
 } catch (exc) {
@@ -525,6 +535,7 @@ watch(
                 :templates="templates"
                 :models="models"
                 :fields="fields"
+                :fields-loaded="fieldsLoaded"
                 :saving="saving"
                 :running="running"
                 v-model:environment-id="environmentId"

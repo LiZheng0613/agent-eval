@@ -308,6 +308,15 @@ async function changeTemplatePage(next: number): Promise<void> {
 
 let keywordSearchTimer: ReturnType<typeof setTimeout> | null = null
 
+function runKeywordSearchNow(): void {
+  if (keywordSearchTimer) {
+    clearTimeout(keywordSearchTimer)
+    keywordSearchTimer = null
+  }
+  page.value = 1
+  void loadTemplates()
+}
+
 function scheduleKeywordSearch(): void {
   if (keywordSearchTimer) clearTimeout(keywordSearchTimer)
   keywordSearchTimer = setTimeout(() => {
@@ -798,7 +807,7 @@ onMounted(() => {
     <div class="grid gap-5 lg:grid-cols-[clamp(260px,26vw,340px)_minmax(0,1fr)]">
       <section class="card flex max-h-[720px] flex-col overflow-hidden">
         <div class="space-y-2 border-b border-slate-200 p-3">
-          <input v-model="keyword" class="input !py-1.5 text-xs" placeholder="搜索编码 / 名称（分号分隔多词）" @keyup.enter="page = 1; loadTemplates()" />
+          <input v-model="keyword" class="input !py-1.5 text-xs" placeholder="搜索编码 / 名称（分号分隔多词）" @keyup.enter="runKeywordSearchNow" />
           <div class="flex gap-2">
             <select v-model="typeFilter" class="input !py-1.5 text-xs" @change="page = 1; loadTemplates()">
               <SelectButton />

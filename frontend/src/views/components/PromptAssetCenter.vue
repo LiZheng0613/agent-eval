@@ -106,10 +106,10 @@ watch(
           <p v-if="template.description" class="mt-1 text-xs text-slate-500">{{ template.description }}</p>
         </div>
         <div class="flex flex-wrap gap-2">
-          <button v-if="canWriteTemplate" class="btn-primary btn-xs" @click="emit('sandbox')">沙盒试用</button>
+          <button v-if="canInProject('prompt:write')" class="btn-primary btn-xs" @click="emit('sandbox')">沙盒试用</button>
           <button v-if="canWriteTemplate" class="btn-ghost btn-xs" @click="emit('create-version')">发布新版本</button>
           <button
-            v-if="template.scope_type !== 'STAGE' && canWriteTemplate"
+            v-if="template.scope_type !== 'STAGE' && canInProject('prompt:write')"
             class="btn-ghost btn-xs"
             @click="emit('fork')"
           >
@@ -206,7 +206,7 @@ watch(
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
                 <button
-                  v-if="canWriteTemplate"
+                  v-if="canInProject('prompt:write')"
                   class="btn-ghost btn-xs"
                   @click="emit('sandbox', version.version)"
                 >
