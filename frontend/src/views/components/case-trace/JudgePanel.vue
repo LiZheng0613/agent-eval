@@ -83,6 +83,42 @@ const warnCount = computed(() => turns.value.filter((turn) => turn.verdict === '
 const failCount = computed(() => turns.value.filter((turn) => turn.verdict === 'fail').length)
 const unknownCount = computed(() => turns.value.filter((turn) => turn.verdict === 'unknown').length)
 const allUnknown = computed(() => turns.value.length > 0 && unknownCount.value === turns.value.length)
+/**
+ * 去重后的裁判数量：优先读后端聚合的 judge_count（静态多轮逐轮裁决时
+ * 每轮 × 每裁判都有 JudgeResult 行，直接数行数会把 2 轮 × 1 裁判误显为 2）。
+ */
+const distinctJudgeCount = computed(() => {
+  const rawJr = props.detail?.judge_result
+  const judgeResult =
+    rawJr && typeof rawJr === 'object' && !Array.isArray(rawJr)
+      ? (rawJr as Record<string, unknown>)
+      : null
+  const rawQuality = judgeResult?.quality
+  const quality =
+    rawQuality && typeof rawQuality === 'object' && !Array.isArray(rawQuality)
+      ? (rawQuality as Record<string, unknown>)
+      : null
+  const rawCount = judgeResult?.judge_count ?? quality?.judge_count
+  if (typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount > 0) {
+    return rawCount
+  }
+  const names = (props.detail?.judges ?? []).map((judge) => judge.model_name).filter(Boolean)
+  return new Set(names).size
+})
+const judgeAgreement = computed<number | null>(() => {
+  const rawJr = props.detail?.judge_result
+  const judgeResult =
+    rawJr && typeof rawJr === 'object' && !Array.isArray(rawJr)
+      ? (rawJr as Record<string, unknown>)
+      : null
+  const rawQuality = judgeResult?.quality
+  const quality =
+    rawQuality && typeof rawQuality === 'object' && !Array.isArray(rawQuality)
+      ? (rawQuality as Record<string, unknown>)
+      : null
+  const raw = judgeResult?.agreement ?? quality?.agreement
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null
+})
 
 /**
  * 执行级结论：`pass_flag` 是后端算出的权威值 —— LEGACY 按「硬门槛全过 + 综合分 ≥ 阈值」；
@@ -420,7 +456,9 @@ const conclusionParts = computed<Array<{ text: string; strong?: boolean }>>(() =
             ? `执行因${terminationLabel.value}按硬失败判「未通过」。`
             : turns.value.some(hasFailedGate)
               ? '硬门槛未全部通过，结论为「未通过」。'
-              : '执行记录判「未通过」，但页面未看到未过的硬门槛，不推断原因。'
+              : failCount.value > 0
+                ? '存在未通过轮次，整通结论为「未通过」。'
+                : '执行记录判「未通过」，但页面未看到未过的硬门槛，不推断原因。'
         : overall.value === null
           ? '整通执行按落库判定展示，不据分数定档。'
           : contractMode
@@ -805,11 +843,11 @@ function copyConclusion(turn: TurnVM): void {
         <span v-if="warnCount" class="warnchip">部分命中 <b>{{ warnCount }}</b></span>
         <span v-if="failCount" class="failchip">未通过 <b>{{ failCount }}</b></span>
         <span v-if="unknownCount">未判定 <b>{{ unknownCount }}</b></span>
-        <span v-if="Number(detail.judge_result?.agreement) > 0">
-          双裁判一致 <b>{{ detail.judge_result?.agreement }}/{{ turns.length }}</b>
+        <span v-if="distinctJudgeCount > 1 && judgeAgreement !== null">
+          双裁判一致 <b>{{ judgeAgreement }}/{{ turns.length }}</b>
         </span>
-        <span v-else-if="detail.judges.length > 1">
-          裁判数量 <b>{{ detail.judges.length }}</b>
+        <span v-else-if="distinctJudgeCount > 1">
+          裁判数量 <b>{{ distinctJudgeCount }}</b>
         </span>
         <span v-else>评分来源 <b>单裁判</b></span>
         <span>规则失败 <b>{{ ruleFail }}</b> 条</span>

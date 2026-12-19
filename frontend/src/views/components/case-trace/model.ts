@@ -721,6 +721,16 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
     const contractOk = !contract || contract.passed >= contract.total
     const gateOk = rules.every((rule) => rule.pass) && contractOk
     const scoreValue = turnScore ?? (single ? score : null)
+    const isLast = turn.turn_index === lastIndex
+    const contractMode = detail?.grading_mode === 'ANSWER_CONTRACT'
+    const turnDimsRaw = obj(turn.dimension_scores)
+    const turnDims = turnDimsRaw
+      ? DIMENSIONS.filter((dim) => typeof turnDimsRaw[dim.key] === 'number').map((dim) => ({
+          ...dim,
+          value: Number(turnDimsRaw[dim.key]),
+        }))
+      : []
+    const turnJudgePass = typeof turn.judge_pass === 'boolean' ? turn.judge_pass : null
     let verdict: Verdict
     if (single && detail) {
       const passed = detail.pass_flag === true
@@ -734,6 +744,41 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
         // 否则本轮无判定依据，按「未判定」展示，不拿执行级 pass_flag=false 反推本轮结论。
         verdict = gateOk ? 'unknown' : 'fail'
       }
+    } else if (!single && contractMode) {
+      // 契约多轮：质量分不直接判通过/失败；末轮继承执行级契约结论，中间轮无轮次契约保持未判定
+      if (isLast) {
+        const execPassed = detail?.pass_flag === true
+        if (execPassed) {
+          verdict = 'pass'
+        } else if (scoreValue !== null && scoreValue >= passLine.value) {
+          verdict = 'warn'
+        } else {
+          verdict = 'fail'
+        }
+      } else if (rules.length || contract) {
+        verdict = gateOk ? 'pass' : 'fail'
+      } else {
+        verdict = 'unknown'
+      }
+    } else if (!single && turnJudgePass !== null) {
+      // LEGACY 多轮：优先采纳后端逐轮综合结论（含红线 / VETO / 规则否决），避免高分被误判通过
+      const dataAccuracy = turnDims.find((dim) => dim.key === 'data_accuracy')?.value ?? 0
+      if (turnJudgePass) {
+        verdict = gateOk
+          ? 'pass'
+          : scoreValue !== null && scoreValue >= passLine.value
+            ? 'warn'
+            : 'fail'
+      } else if (
+        !gateOk &&
+        scoreValue !== null &&
+        scoreValue >= passLine.value &&
+        dataAccuracy > 0
+      ) {
+        verdict = 'warn'
+      } else {
+        verdict = 'fail'
+      }
     } else if (scoreValue !== null) {
       verdict = gateOk && scoreValue >= passLine.value ? 'pass' : scoreValue >= passLine.value ? 'warn' : 'fail'
     } else if (!rules.length && !contract) {
@@ -746,14 +791,11 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
     const usage = usageOf(turn)
     const simulator = simulatorUsageOf(turn)
     const sql = turnSql(turn)
-    const isLast = turn.turn_index === lastIndex
     // 归因没有轮次字段：单轮可视为本轮；多轮统一放会话级，避免伪造归属
     const rawTurnTags = Array.isArray(turn.error_tags) ? turn.error_tags.map(String) : null
     const turnTags = rawTurnTags ?? (single ? judgeTags.filter((tag) => !SESSION_SCOPE_TAGS.has(tag)) : [])
     const sessionTags = rawTurnTags
-      ? judgeTags.filter(
-          (tag) => SESSION_SCOPE_TAGS.has(tag) || !assignedTurnTags.has(tag),
-        )
+      ? judgeTags.filter((tag) => !assignedTurnTags.has(tag))
       : single
         ? judgeTags.filter((tag) => SESSION_SCOPE_TAGS.has(tag))
         : judgeTags
@@ -761,13 +803,6 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
     const answer = turn.final_answer ?? ''
     const steps = stepsOf(turn)
     const evidence = Array.isArray(turn.evidence) ? turn.evidence : []
-    const turnDimsRaw = obj(turn.dimension_scores)
-    const turnDims = turnDimsRaw
-      ? DIMENSIONS.filter((dim) => typeof turnDimsRaw[dim.key] === 'number').map((dim) => ({
-          ...dim,
-          value: Number(turnDimsRaw[dim.key]),
-        }))
-      : []
     const turnFactsRaw = Array.isArray(turn.fact_results) ? turn.fact_results : null
     const turnFacts = turnFactsRaw ? mapFacts(turnFactsRaw) : []
     const turnJudgeReason = str(turn.judge_reason)
