@@ -85,9 +85,9 @@ class TurnGradeOutcome:
     pass_flag: bool | None
     judge_passed: bool
     rule_passed: bool
-    total_score: float
-    dimension_scores: dict[str, float]
-    error_tags: list[str]
+    total_score: float | None
+    dimension_scores: dict[str, float] | None
+    error_tags: list[str] | None
     reason: str
     policy_notes: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -823,10 +823,6 @@ def _turn_rule_passed(record: dict[str, Any]) -> bool:
     )
 
 
-def _zero_dimensions() -> dict[str, float]:
-    return {name: 0.0 for name in DIMENSION_MAX}
-
-
 async def run_static_multi_turn_judges(
     *,
     models: list[ModelContext],
@@ -886,12 +882,17 @@ async def run_static_multi_turn_judges(
                 pass_flag=None if advisory_only else False,
                 judge_passed=False,
                 rule_passed=rule_passed,
-                total_score=0.0,
-                dimension_scores=_zero_dimensions(),
-                error_tags=[],
+                # 该轮所有裁判均不可用：不得伪造 0 分，标记为缺失（None）
+                total_score=None,
+                dimension_scores=None,
+                error_tags=None,
                 reason="",
                 policy_notes=[
-                    f"裁判调用失败（共配置 {len(models)} 个），该轮裁决不可信"
+                    (
+                        f"质量分裁判不可用（共配置 {len(models)} 个），该轮不产生质量分"
+                        if advisory_only
+                        else f"裁判调用失败（共配置 {len(models)} 个），该轮裁决不可信"
+                    )
                 ],
                 errors=[message],
                 judge_tokens=0,
@@ -962,29 +963,34 @@ async def run_static_multi_turn_judges(
         outcome for grade in turn_grades for outcome in grade.outcomes
     ]
 
-    if turn_grades:
+    scored_grades = [grade for grade in turn_grades if grade.total_score is not None]
+    if scored_grades:
         total_score = round(
-            sum(grade.total_score for grade in turn_grades) / len(turn_grades), 2
+            sum(float(grade.total_score) for grade in scored_grades) / len(scored_grades), 2
         )
         dimension_scores = {
             name: round(
-                sum(grade.dimension_scores.get(name, 0.0) for grade in turn_grades)
-                / len(turn_grades),
+                sum(
+                    float((grade.dimension_scores or {}).get(name, 0.0))
+                    for grade in scored_grades
+                )
+                / len(scored_grades),
                 2,
             )
             for name in DIMENSION_MAX
         }
     else:
-        total_score = 0.0
-        dimension_scores = _zero_dimensions()
+        total_score = None
+        dimension_scores = None
 
     merged_tags: list[str] = []
     for grade in turn_grades:
-        for tag in grade.error_tags:
+        for tag in grade.error_tags or []:
             if tag not in merged_tags:
                 merged_tags.append(tag)
     policy_notes: list[str] = []
     errors: list[str] = []
+    notes: list[str] = []
     for grade in turn_grades:
         for note in grade.policy_notes:
             text = f"T{grade.turn_index}：{note}"
@@ -994,6 +1000,12 @@ async def run_static_multi_turn_judges(
             text = f"T{grade.turn_index}：{error}"
             if text not in errors:
                 errors.append(text)
+        if grade.total_score is None:
+            notes.append(
+                f"T{grade.turn_index}：质量分裁判不可用（裁判调用失败），该轮不参与质量分均值"
+            )
+    if turn_grades and not scored_grades:
+        notes.insert(0, "质量分裁判不可用：全部轮次裁判调用失败，未产生质量分与四维得分")
     if fail_fast_aborted:
         policy_notes.append("因 fail_fast 提前中断，仅评判已执行轮次，整通判为不通过")
 
@@ -1013,11 +1025,19 @@ async def run_static_multi_turn_judges(
             or (grade.pass_flag is None and grade.judge_passed)
             else "未通过"
         )
+        score_text = (
+            f"{grade.total_score}分"
+            if grade.total_score is not None
+            else "质量分不可用"
+        )
         reason_parts.append(
-            f"[T{grade.turn_index} · {grade.total_score}分 · {label}] {grade.reason}"
+            f"[T{grade.turn_index} · {score_text} · {label}] {grade.reason}"
         )
     if errors:
         reason_parts.append("【调用失败】" + "; ".join(errors))
+    failed_turns = [
+        grade.turn_index for grade in turn_grades if grade.incomplete_fatal
+    ]
     aggregate = {
         "pass": passed,
         "total_score": total_score,
@@ -1036,6 +1056,13 @@ async def run_static_multi_turn_judges(
         "turn_judge_tokens": [grade.judge_tokens for grade in turn_grades],
         "judge_count": len(models),
         "judge_total": len(models),
+        "successful_judge_count": sum(grade.judge_count for grade in turn_grades),
+        "successful_turn_count": sum(
+            1
+            for grade in turn_grades
+            if grade.judge_count > 0 and not grade.incomplete_fatal
+        ),
+        "failed_turns": failed_turns,
         "agreement": (
             sum(1 for grade in turn_grades if grade.all_judges_agree is True)
             if len(models) > 1
@@ -1043,6 +1070,7 @@ async def run_static_multi_turn_judges(
         ),
         "policy_notes": policy_notes,
         "errors": errors,
+        "notes": notes,
         "simulator_tokens": 0,
         "judge_tokens": sum(grade.judge_tokens for grade in turn_grades),
         "judge_incomplete": judge_incomplete,

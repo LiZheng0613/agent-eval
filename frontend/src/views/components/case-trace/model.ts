@@ -236,6 +236,8 @@ export interface SessionStats {
 
 export interface TraceModel {
   turns: TurnVM[]
+  /** 静态多轮会话级规则（来自 ExecutionRecord.rule_result.checks 的「会话级 · 」前缀项） */
+  sessionRules: TurnRuleVM[]
   /** 用例类型是否为单轮（来自执行快照，运行中不会因轮次尚未到达而跳变） */
   singleCase: boolean
   session: SessionStats
@@ -390,6 +392,26 @@ function dimensionsOf(detail: ExecutionDetail): Array<{ key: string; label: stri
   }))
 }
 
+function ruleVMOf(raw: unknown): TurnRuleVM {
+  const item = obj(raw) ?? {}
+  const type = str(item.type)
+  // 后端每条 check 都写 passed（真实库 146 条 rule_result 全部带该字段）；
+  // 缺失时不能默认「通过」，按未通过展示并注明字段缺失，避免页面替记录下结论。
+  const hasPassed = typeof item.passed === 'boolean'
+  const passed = hasPassed ? (item.passed as boolean) : false
+  return {
+    name: str(item.label) || RULE_LABEL[type] || type || '校验项',
+    pass: passed,
+    why:
+      str(item.reason) ||
+      (hasPassed ? (passed ? '' : '未命中') : '后端未记录 passed，页面按未通过展示'),
+    type,
+    expected: str(item.expected),
+    actual: str(item.actual),
+    evidence: str(item.evidence),
+  }
+}
+
 function rulesOf(
   turn: TurnTrace,
   detail: ExecutionDetail,
@@ -399,25 +421,7 @@ function rulesOf(
   let checks = list(check?.checks)
   // 单轮执行时允许回退到执行级规则结果（多轮无法拆分，不硬塞）
   if (!checks.length && single) checks = list(obj(detail.rule_result)?.checks)
-  const rows: TurnRuleVM[] = checks.map((raw) => {
-    const item = obj(raw) ?? {}
-    const type = str(item.type)
-    // 后端每条 check 都写 passed（真实库 146 条 rule_result 全部带该字段）；
-    // 缺失时不能默认「通过」，按未通过展示并注明字段缺失，避免页面替记录下结论。
-    const hasPassed = typeof item.passed === 'boolean'
-    const passed = hasPassed ? (item.passed as boolean) : false
-    return {
-      name: str(item.label) || RULE_LABEL[type] || type || '校验项',
-      pass: passed,
-      why:
-        str(item.reason) ||
-        (hasPassed ? (passed ? '' : '未命中') : '后端未记录 passed，页面按未通过展示'),
-      type,
-      expected: str(item.expected),
-      actual: str(item.actual),
-      evidence: str(item.evidence),
-    }
-  })
+  const rows: TurnRuleVM[] = checks.map(ruleVMOf)
   if (!rows.length && check && check.passed === false) {
     rows.push({
       name: '本轮规则校验',
@@ -755,9 +759,10 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
         } else {
           verdict = 'fail'
         }
-      } else if (rules.length || contract) {
+      } else if (contract) {
         verdict = gateOk ? 'pass' : 'fail'
       } else {
+        // 契约多轮中间轮没有轮次级契约时恒为未判定，即使存在逐轮规则检查也不臆造 pass
         verdict = 'unknown'
       }
     } else if (!single && turnJudgePass !== null) {
@@ -907,8 +912,16 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
     consistentSession: sessionIds.length <= 1,
   }
 
+  // 会话级跨轮规则：仅多轮提取，单轮已通过 rulesOf 回落读取，避免重复计入
+  const sessionRules = single
+    ? []
+    : list(obj(detail?.rule_result)?.checks)
+        .filter((raw) => str(obj(raw)?.label).startsWith('会话级 · '))
+        .map(ruleVMOf)
+
   return {
     turns: turnVMs,
+    sessionRules,
     singleCase: single,
     session,
     selfCheck,

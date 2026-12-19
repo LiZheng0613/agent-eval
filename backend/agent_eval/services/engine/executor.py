@@ -1250,6 +1250,16 @@ class CaseExecutor:
             rule_passed = bool(conversation.rule_result.get("passed"))
         if not rule_passed:
             aggregate["policy_notes"].append("规则硬校验未通过，最终判定为不通过")
+            session_failed = any(
+                isinstance(check, dict)
+                and str(check.get("label") or "").startswith("会话级 · ")
+                and check.get("passed") is False
+                for check in (conversation.rule_result or {}).get("checks") or []
+            )
+            if session_failed:
+                aggregate["policy_notes"].append(
+                    "会话级规则硬校验未通过，最终判定为不通过"
+                )
 
         passed = (
             bool(aggregate.get("pass"))
@@ -1268,9 +1278,14 @@ class CaseExecutor:
         else:
             status = ExecutionStatus.PASS if passed else ExecutionStatus.FAIL
 
+        # 最终判定同步回写聚合结果，避免 pass_flag 与 judge_result.pass 矛盾，
+        # 并保证 LEGACY 追问自检能按聚合结论正确触发。
+        aggregate["pass"] = passed
+
         base.status = status
         base.pass_flag = passed
-        base.total_score = float(aggregate.get("total_score") or 0)
+        raw_total = aggregate.get("total_score")
+        base.total_score = float(raw_total) if raw_total is not None else None
         base.judge_tokens = int(aggregate.get("judge_tokens") or 0)
         base.judge_result = aggregate
         base.judges = outcomes
@@ -1279,12 +1294,26 @@ class CaseExecutor:
             # P1-08：成功裁判数不足有效多数，裁决不完整 → 可重试 ERROR，而非静默记 PASS/FAIL
             base.status = ExecutionStatus.ERROR
             base.pass_flag = False
+            aggregate["pass"] = False
             base.error_kind = ERROR_KIND_JUDGE_UNAVAILABLE
-            base.error_message = (
-                "裁判调用不完整（成功 "
-                f"{aggregate.get('judge_count')} / 配置 {len(ctx.judge_models)}），"
-                "裁决结果不可信: " + "; ".join(aggregate.get("errors") or [])[:1500]
-            )
+            if aggregate.get("scoring_scope") == "PER_TURN":
+                successful_turns = int(aggregate.get("successful_turn_count") or 0)
+                turn_count = int(aggregate.get("turn_count") or 0)
+                failed_turns = aggregate.get("failed_turns") or []
+                failed_text = (
+                    "、".join(f"T{int(index)}" for index in failed_turns) or "无"
+                )
+                base.error_message = (
+                    f"逐轮裁判不完整（成功轮次 {successful_turns} / 总轮次 {turn_count}，"
+                    f"失败轮次 {failed_text}），裁决结果不可信: "
+                    + "; ".join(aggregate.get("errors") or [])[:1500]
+                )
+            else:
+                base.error_message = (
+                    "裁判调用不完整（成功 "
+                    f"{aggregate.get('judge_count')} / 配置 {len(ctx.judge_models)}），"
+                    "裁决结果不可信: " + "; ".join(aggregate.get("errors") or [])[:1500]
+                )
         if conversation.termination in {
             TerminationStatus.GOAL_ACHIEVED,
             TerminationStatus.GIVE_UP,
@@ -2447,20 +2476,32 @@ class CaseExecutor:
                         )
                     )
                 # 静态多轮逐轮裁决：同一围栏事务内更新各轮 TurnTrace 5 个判分裂。
+                # 质量分不可用（该轮裁判全部失败）时 5 列保持 NULL，绝不写伪 0 分。
                 for grade in redacted_turn_grades:
+                    turn_values = (
+                        {
+                            "judge_score": None,
+                            "judge_pass": None,
+                            "dimension_scores": None,
+                            "error_tags": None,
+                            "judge_reason": None,
+                        }
+                        if grade.total_score is None
+                        else {
+                            "judge_score": grade.total_score,
+                            "judge_pass": grade.pass_flag,
+                            "dimension_scores": grade.dimension_scores,
+                            "error_tags": grade.error_tags,
+                            "judge_reason": grade.reason,
+                        }
+                    )
                     await db.execute(
                         update(TurnTrace)
                         .where(
                             TurnTrace.execution_id == execution_id,
                             TurnTrace.turn_index == grade.turn_index,
                         )
-                        .values(
-                            judge_score=grade.total_score,
-                            judge_pass=grade.pass_flag,
-                            dimension_scores=grade.dimension_scores,
-                            error_tags=grade.error_tags,
-                            judge_reason=grade.reason,
-                        )
+                        .values(**turn_values)
                     )
                 record_source = str(getattr(record, "source", "") or "")
                 record_project_id = (

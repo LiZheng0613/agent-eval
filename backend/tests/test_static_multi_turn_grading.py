@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
@@ -11,9 +12,11 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 
+from agent_eval.api.v1 import tasks as tasks_api
 from agent_eval.core.context import current_secret_values_var
 from agent_eval.db.session import SessionLocal
 from agent_eval.main import app
+from agent_eval.mcp.formatter import compact_trace
 from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from agent_eval.models.gold_query import FactResult
 from agent_eval.models.test_case import TestCase as CaseModel
@@ -488,6 +491,9 @@ async def test_run_static_multi_turn_judges_incomplete_fatal(monkeypatch: Any) -
     assert aggregate["incomplete_fatal"] is True
     assert aggregate["pass"] is False
     assert aggregate["judge_incomplete"] is True
+    assert aggregate["successful_judge_count"] == 3  # T1 2 位成功 + T2 1 位成功
+    assert aggregate["successful_turn_count"] == 1
+    assert aggregate["failed_turns"] == [2]
     assert any("裁判不完整" in note for note in aggregate["policy_notes"])
     assert any("B down" in error for error in aggregate["errors"])
 
@@ -555,6 +561,136 @@ async def test_run_static_multi_turn_judges_fail_fast_and_advisory(
     assert advisory_aggregate["turn_pass_count"] == 0
     assert advisory_aggregate["turn_scores"] == [88.0, 88.0]
     assert advisory_aggregate["advisory_only"] is True
+
+
+async def test_run_static_multi_turn_judges_advisory_failures_leave_none_scores(
+    monkeypatch: Any,
+) -> None:
+    async def fake_judge_one(model: Any, prompt: str, **kwargs: Any) -> JudgeOutcome:
+        if "第 2 / 2 轮" in prompt:
+            raise LLMError("turn 2 judge down")
+        return _outcome(model, score=84, passed=True, reason="turn-1")
+
+    monkeypatch.setattr(judge_module, "_judge_one", fake_judge_one)
+    partial_aggregate, partial_grades, partial_outcomes = (
+        await run_static_multi_turn_judges(
+            models=_models(1),
+            prompt_template="评分 {{current_turn}} {{expected_answer}}",
+            snapshot=_snapshot_static(),
+            turn_records=_records(),
+            termination_status="COMPLETED",
+            strategy="AVG",
+            threshold=60,
+            advisory_only=True,
+        )
+    )
+    assert partial_grades[0].total_score == 84
+    assert partial_grades[1].total_score is None
+    assert partial_grades[1].dimension_scores is None
+    assert partial_grades[1].error_tags is None
+    assert partial_grades[1].pass_flag is None
+    assert partial_aggregate["total_score"] == 84
+    assert partial_aggregate["turn_scores"] == [84, None]
+    assert any("T2" in note and "质量分裁判不可用" in note for note in partial_aggregate["notes"])
+    assert [outcome.turn_index for outcome in partial_outcomes] == [1]
+
+    async def all_fail(model: Any, prompt: str, **kwargs: Any) -> JudgeOutcome:
+        raise LLMError("all judge down")
+
+    monkeypatch.setattr(judge_module, "_judge_one", all_fail)
+    aggregate, grades, outcomes = await run_static_multi_turn_judges(
+        models=_models(1),
+        prompt_template="评分 {{current_turn}} {{expected_answer}}",
+        snapshot=_snapshot_static(),
+        turn_records=_records(),
+        termination_status="COMPLETED",
+        strategy="AVG",
+        threshold=60,
+        advisory_only=True,
+    )
+    assert all(grade.total_score is None for grade in grades)
+    assert all(grade.dimension_scores is None for grade in grades)
+    assert all(grade.error_tags is None for grade in grades)
+    assert all(grade.pass_flag is None for grade in grades)
+    assert aggregate["total_score"] is None
+    assert aggregate["dimension_scores"] is None
+    assert aggregate["turn_scores"] == [None, None]
+    assert aggregate["successful_judge_count"] == 0
+    assert any("质量分裁判不可用" in note for note in aggregate["notes"])
+    assert outcomes == []
+
+
+def test_export_payloads_and_mcp_compact_trace_keep_turn_grading_fields() -> None:
+    dims = _dims(94)
+    turn = SimpleNamespace(
+        turn_index=2,
+        input_source="STATIC",
+        query="查超套费",
+        simulator_thought=None,
+        simulator_status=None,
+        hidden_context_released=None,
+        rendered_prompt=None,
+        request_payload={"method": "POST"},
+        response_raw={"mode": "json"},
+        final_answer="超套费 27 元",
+        session_id="sess-1",
+        intent=None,
+        generated_sql=None,
+        api_params=None,
+        raw_db_data={"overage_fee": 27},
+        tool_calls=None,
+        evidence=None,
+        ttft_ms=10.0,
+        latency_ms=20.0,
+        rule_check={"passed": True, "checks": []},
+        simulator_prompt_tokens=0,
+        simulator_completion_tokens=0,
+        judge_score=94.0,
+        judge_pass=True,
+        dimension_scores=dims,
+        error_tags=["无"],
+        judge_reason="本轮理由",
+        created_at=None,
+        telemetry_tracks=None,
+    )
+    turn_payload = tasks_api._turn_payload(turn)
+    assert turn_payload["judge_score"] == 94.0
+    assert turn_payload["judge_pass"] is True
+    assert turn_payload["dimension_scores"] == dims
+    assert turn_payload["error_tags"] == ["无"]
+    assert turn_payload["judge_reason"] == "本轮理由"
+
+    judge = SimpleNamespace(
+        model_config_id=1,
+        model_name="Judge-A",
+        pass_flag=True,
+        total_score=94.0,
+        dimension_scores=dims,
+        error_tags=[],
+        reason="ok",
+        judge_prompt="prompt",
+        raw_response={"pass": True},
+        prompt_tokens=10,
+        completion_tokens=5,
+        turn_index=2,
+        created_at=None,
+    )
+    judge_payload = tasks_api._judge_payload(judge)
+    assert judge_payload["turn_index"] == 2
+    assert judge_payload["total_score"] == 94.0
+
+    detail = {
+        "turns": [turn_payload],
+        "judges": [judge_payload],
+    }
+    compacted = compact_trace(detail)
+    compacted_turn = compacted["turns"][0]
+    assert compacted_turn["judge_score"] == 94.0
+    assert compacted_turn["judge_pass"] is True
+    assert compacted_turn["dimension_scores"] == dims
+    assert compacted_turn["error_tags"] == ["无"]
+    assert compacted_turn["judge_reason"] == "本轮理由"
+    assert compacted["judges"][0]["turn_index"] == 2
 
 
 def test_self_check_and_turn_grade_redaction() -> None:
@@ -738,6 +874,21 @@ async def test_executor_static_multi_legacy_persists_and_exposes_api(
             assert item["judge_reason"]
             assert isinstance(item["error_tags"], list)
         assert sorted(item["turn_index"] for item in detail["judges"]) == [1, 2]
+
+        compare_response = await api_client.get(
+            f"/cases/compare/runs?run_a={execution_id}&run_b={execution_id}"
+        )
+        assert compare_response.status_code == 200, compare_response.text
+        compare = compare_response.json()
+        for side_name in ("left", "right"):
+            compare_turns = compare[side_name]["turns"]
+            assert len(compare_turns) == 2
+            for item in compare_turns:
+                assert item["judge_score"] == 94.0
+                assert item["judge_pass"] is True
+                assert set(item["dimension_scores"].keys()) == set(DIM_MAX)
+                assert isinstance(item["error_tags"], list)
+                assert item["judge_reason"]
 
         raw_response = await api_client.get(f"/executions/{execution_id}/raw")
         assert raw_response.status_code == 200, raw_response.text
@@ -932,4 +1083,272 @@ def test_fail_fast_rule_merge_unit_path() -> None:
     merged = merge_rule_results([turn1], session_result=None)
     assert merged.passed is False
     assert [check.label for check in merged.checks] == ["T1 · 账单总额"]
+
+
+async def _fetch_execution_bundle(
+    execution_id: int,
+) -> tuple[ExecutionRecord, list[TurnTrace], list[JudgeResult]]:
+    async with SessionLocal() as db:
+        record = await db.get(ExecutionRecord, execution_id)
+        assert record is not None
+        turns = (
+            (
+                await db.execute(
+                    select(TurnTrace)
+                    .where(TurnTrace.execution_id == execution_id)
+                    .order_by(TurnTrace.turn_index)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        judges = (
+            (
+                await db.execute(
+                    select(JudgeResult)
+                    .where(JudgeResult.execution_id == execution_id)
+                    .order_by(JudgeResult.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    return record, list(turns), list(judges)
+
+
+def _answer_contract_snapshot(base: dict[str, Any]) -> dict[str, Any]:
+    snapshot = copy.deepcopy(base)
+    snapshot.update(
+        {
+            "grading_mode": "ANSWER_CONTRACT",
+            "input_type": "CLEAR",
+            "response_contract": None,
+            "as_of": "2026-10",
+            "answer_envelope": {
+                "must": [
+                    {
+                        "id": "overage_fee",
+                        "kind": "scalar",
+                        "label": "超套费",
+                        "value": 27.0,
+                        "tolerance": 0.01,
+                    }
+                ],
+                "may": [],
+                "must_not": [],
+                "extras_policy": "lenient",
+            },
+        }
+    )
+    return snapshot
+
+
+@pytest.mark.asyncio
+async def test_executor_static_multi_session_rule_failure_syncs_judge_result_and_self_check() -> None:
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    if not await _mocks_ready():
+        pytest.skip("Mock LLM / Mock Target 不可用")
+    case_id, base_snapshot = await _demo_snapshot("DEMO-STATIC-001")
+    snapshot = copy.deepcopy(base_snapshot)
+    snapshot["session_expected"] = {
+        **(snapshot.get("session_expected") or {}),
+        "expected_rules": {"must_contain": ["会话级绝对不存在的校验关键字XYZ"]},
+    }
+    execution_id: int | None = None
+    try:
+        execution_id = await CaseExecutor().execute(
+            case_id=case_id,
+            case_version=1,
+            snapshot=snapshot,
+            source="SANDBOX",
+            enable_self_check=True,
+        )
+        record, turns, judges = await _fetch_execution_bundle(execution_id)
+        assert record.status == "FAIL"
+        assert record.pass_flag is False
+        assert record.judge_result is not None
+        assert record.judge_result["pass"] is False
+        assert any(
+            "会话级规则硬校验未通过" in str(note)
+            for note in record.judge_result.get("policy_notes") or []
+        )
+        assert record.rule_result is not None
+        assert record.rule_result["passed"] is False
+        assert any(
+            str(item.get("label", "")).startswith("会话级 · ")
+            and item.get("passed") is False
+            for item in record.rule_result.get("checks") or []
+        )
+        assert len(turns) == 2
+        assert all(turn.judge_pass is True for turn in turns)
+        assert len(judges) == 2
+        assert all(judge.pass_flag is True for judge in judges)
+        assert record.self_check is not None
+        assert record.self_check.get("status") == "DONE"
+    finally:
+        await _cleanup_execution(execution_id)
+
+
+@pytest.mark.asyncio
+async def test_executor_static_multi_answer_contract_quality_failures_are_unavailable(
+    monkeypatch: Any,
+) -> None:
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    if not await _mocks_ready():
+        pytest.skip("Mock LLM / Mock Target 不可用")
+    case_id, base_snapshot = await _demo_snapshot("DEMO-STATIC-001")
+    snapshot = _answer_contract_snapshot(base_snapshot)
+    original_judge_one = judge_module._judge_one
+
+    async def always_fail(model: Any, prompt: str, **kwargs: Any) -> JudgeOutcome:
+        raise LLMError("judge down")
+
+    execution_ids: list[int] = []
+    try:
+        monkeypatch.setattr(judge_module, "_judge_one", always_fail)
+        all_fail_id = await CaseExecutor().execute(
+            case_id=case_id, case_version=1, snapshot=snapshot, source="SANDBOX"
+        )
+        execution_ids.append(all_fail_id)
+        record, turns, judges = await _fetch_execution_bundle(all_fail_id)
+        assert record.status == "PASS", record.error_message
+        assert record.pass_flag is True
+        assert record.answer_grading is not None
+        assert record.answer_grading["passed"] is True
+        assert record.judge_result is not None
+        quality = record.judge_result["quality"]
+        assert quality["total_score"] is None
+        assert quality["dimension_scores"] is None
+        assert any("质量分裁判不可用" in note for note in quality.get("notes") or [])
+        assert judges == []
+        for turn in turns:
+            assert turn.judge_score is None
+            assert turn.judge_pass is None
+            assert turn.dimension_scores is None
+            assert turn.error_tags is None
+            assert turn.judge_reason is None
+
+        async def fail_turn2(model: Any, prompt: str, **kwargs: Any) -> JudgeOutcome:
+            if "第 2 / 2 轮" in prompt:
+                raise LLMError("turn 2 judge down")
+            return await original_judge_one(model, prompt, **kwargs)
+
+        monkeypatch.setattr(judge_module, "_judge_one", fail_turn2)
+        partial_fail_id = await CaseExecutor().execute(
+            case_id=case_id, case_version=1, snapshot=snapshot, source="SANDBOX"
+        )
+        execution_ids.append(partial_fail_id)
+        partial_record, partial_turns, partial_judges = await _fetch_execution_bundle(
+            partial_fail_id
+        )
+        assert partial_record.status == "PASS", partial_record.error_message
+        assert partial_record.pass_flag is True
+        assert partial_record.answer_grading is not None
+        assert partial_record.answer_grading["passed"] is True
+        assert partial_turns[0].judge_score is not None
+        assert partial_turns[0].judge_score > 0
+        assert partial_turns[1].judge_score is None
+        assert partial_turns[1].judge_pass is None
+        assert partial_turns[1].dimension_scores is None
+        assert partial_turns[1].error_tags is None
+        assert partial_turns[1].judge_reason is None
+        assert [judge.turn_index for judge in partial_judges] == [1]
+        partial_quality = partial_record.judge_result["quality"]
+        assert partial_quality["total_score"] == partial_turns[0].judge_score
+        assert partial_quality["dimension_scores"] == partial_turns[0].dimension_scores
+        assert partial_quality["turn_scores"] == [partial_turns[0].judge_score, None]
+        assert any(
+            "T2" in note and "质量分裁判不可用" in note
+            for note in partial_quality.get("notes") or []
+        )
+    finally:
+        for execution_id in execution_ids:
+            await _cleanup_execution(execution_id)
+
+
+@pytest.mark.asyncio
+async def test_executor_static_multi_fail_fast_interrupts_and_skips_session_rules() -> None:
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    if not await _mocks_ready():
+        pytest.skip("Mock LLM / Mock Target 不可用")
+    case_id, base_snapshot = await _demo_snapshot("DEMO-STATIC-001")
+    snapshot = copy.deepcopy(base_snapshot)
+    snapshot["fail_fast"] = True
+    snapshot["turns"][0]["expected_rules"] = {
+        "must_contain": ["第一轮绝对不存在的fail_fast关键字"]
+    }
+    execution_id: int | None = None
+    try:
+        execution_id = await CaseExecutor().execute(
+            case_id=case_id, case_version=1, snapshot=snapshot, source="SANDBOX"
+        )
+        record, turns, judges = await _fetch_execution_bundle(execution_id)
+        assert record.status == "FAIL"
+        assert record.pass_flag is False
+        assert record.judge_result is not None
+        assert record.judge_result["pass"] is False
+        assert record.judge_result["turn_count"] == 1
+        assert any(
+            "fail_fast" in str(note)
+            for note in record.judge_result.get("policy_notes") or []
+        )
+        assert len(turns) == 1
+        assert turns[0].judge_score is not None
+        assert len(judges) == 1
+        assert record.rule_result is not None
+        labels = [item["label"] for item in record.rule_result.get("checks") or []]
+        assert labels and all(label.startswith("T1 · ") for label in labels)
+        assert not any(label.startswith("会话级 · ") for label in labels)
+    finally:
+        await _cleanup_execution(execution_id)
+
+
+@pytest.mark.asyncio
+async def test_executor_static_multi_incomplete_fatal_reports_turn_counts(
+    monkeypatch: Any,
+) -> None:
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    if not await _mocks_ready():
+        pytest.skip("Mock LLM / Mock Target 不可用")
+    case_id, snapshot = await _demo_snapshot("DEMO-STATIC-001")
+    original_judge_one = judge_module._judge_one
+
+    async def fail_turn2(model: Any, prompt: str, **kwargs: Any) -> JudgeOutcome:
+        if "第 2 / 2 轮" in prompt:
+            raise LLMError("T2 judge down")
+        return await original_judge_one(model, prompt, **kwargs)
+
+    execution_id: int | None = None
+    try:
+        monkeypatch.setattr(judge_module, "_judge_one", fail_turn2)
+        execution_id = await CaseExecutor().execute(
+            case_id=case_id, case_version=1, snapshot=snapshot, source="SANDBOX"
+        )
+        record, turns, judges = await _fetch_execution_bundle(execution_id)
+        assert record.status == "ERROR"
+        assert record.pass_flag is False
+        assert record.error_kind == "JUDGE_UNAVAILABLE"
+        message = record.error_message or ""
+        assert "逐轮裁判不完整（成功轮次 1 / 总轮次 2" in message
+        assert "失败轮次 T2" in message
+        assert "成功 1 / 配置 1" not in message
+        assert record.judge_result is not None
+        assert record.judge_result["pass"] is False
+        assert record.judge_result["successful_judge_count"] == 1
+        assert record.judge_result["successful_turn_count"] == 1
+        assert record.judge_result["failed_turns"] == [2]
+        assert len(turns) == 2
+        assert turns[0].judge_score is not None
+        assert turns[1].judge_score is None
+        assert turns[1].judge_pass is None
+        assert turns[1].dimension_scores is None
+        assert turns[1].error_tags is None
+        assert turns[1].judge_reason is None
+        assert [judge.turn_index for judge in judges] == [1]
+    finally:
+        await _cleanup_execution(execution_id)
 

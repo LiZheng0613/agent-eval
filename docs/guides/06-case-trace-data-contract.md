@@ -212,13 +212,13 @@ ExecutionRecord（执行级）
 | 反问 | 是否反问、反问内容、用户回复 | `intent === 'CLARIFY'`、`final_answer`、`error_tags` | 无独立字段，已注明 |
 | Agent 调用链 | 步骤、工具、耗时、args/result | `tool_calls` | ⚠️ 依赖接口 |
 | SQL | 生成 SQL | `generated_sql` → `response_body.data.generated_sql` | ✅ 两处兜底 |
-| 流程裁决 | 输入 / 调用 / 返回 / 校验、裁判 Prompt、原始返回 | `judges` | ✅ 会话级 |
+| 流程裁决 | 输入 / 调用 / 返回 / 校验、裁判 Prompt、原始返回 | `judges` | ✅ 静态多轮按 `turn_index` 归属本轮；动态多轮为会话级 |
 
 ### 5.5 派生与上下文（`context`）
 
 | 展示项 | 来源 | 现状 |
 | --- | --- | --- |
-| 追问自检（状态 / 触发原因 / 结论 / prompt / raw） | `detail.self_check` | ⚠️ 无 `turn_index` |
+| 追问自检（状态 / 触发原因 / 结论 / prompt / raw） | `detail.self_check` | ✅ `turn_index` 已落库（老数据可为空） |
 | 会话级判定上下文（综合分 / 通过轮 / 最低轮 / 归因数 / 会话一致性） | 前端聚合 | ✅ |
 | 执行快照（版本 / 尝试 / 环境 / 起止 / 模型 / 阈值） | `ExecutionDetail` | ✅，阈值口径待修 |
 | 请求变量 | `case_snapshot.request_variables` | ✅ |

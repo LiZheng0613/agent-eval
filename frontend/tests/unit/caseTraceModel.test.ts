@@ -274,3 +274,91 @@ test('LEGACY 多轮无 judge_pass 的历史数据保持旧口径（结构化回�
   assert.equal(model.turns[0].verdict, 'pass')
   assert.equal(model.turns[1].verdict, 'fail')
 })
+
+test('静态多轮会话级 expected_rules 检查提取到 model.sessionRules，单轮不重复计入', () => {
+  const detail = makeDetail({
+    pass_flag: false,
+    rule_result: {
+      passed: false,
+      checks: [
+        {
+          label: '会话级 · 超套费',
+          passed: false,
+          type: 'amount',
+          expected: '27',
+          actual: '0',
+          reason: '未命中会话级金额',
+        },
+        {
+          label: '会话级 · 账单总额',
+          passed: true,
+          type: 'amount',
+          expected: '268.5',
+          actual: '268.5',
+        },
+      ],
+    },
+    turns: [
+      makeTurn(1, { judge_score: 94, judge_pass: true, dimension_scores: DIMS_GOOD }),
+      makeTurn(2, { judge_score: 94, judge_pass: true, dimension_scores: DIMS_GOOD }),
+    ],
+  })
+  const model = buildTraceModel(detail)
+  assert.equal(model.sessionRules.length, 2)
+  assert.equal(model.sessionRules[0].name, '会话级 · 超套费')
+  assert.equal(model.sessionRules[0].pass, false)
+  assert.equal(model.sessionRules[0].expected, '27')
+  assert.equal(model.sessionRules[0].actual, '0')
+  assert.equal(model.sessionRules[1].pass, true)
+  // 逐轮 rules 只来自 turn.rule_check，不重复塞入会话级检查
+  assert.equal(model.turns[0].rules.length, 0)
+  assert.equal(model.turns[1].rules.length, 0)
+
+  const single = buildTraceModel({
+    ...detail,
+    case_snapshot: { case_type: 'SINGLE', query: '单轮', expected_answer: '单轮期望' },
+    turns: [makeTurn(1, { judge_score: 94, judge_pass: true, dimension_scores: DIMS_GOOD })],
+  })
+  assert.equal(single.sessionRules.length, 0)
+})
+
+test('ANSWER_CONTRACT 多轮中间轮存在规则检查但无轮次级契约时恒为 unknown', () => {
+  const detail = makeDetail({
+    grading_mode: 'ANSWER_CONTRACT',
+    pass_flag: true,
+    turns: [
+      makeTurn(1, {
+        judge_score: 90,
+        judge_pass: null,
+        dimension_scores: DIMS_GOOD,
+        rule_check: {
+          passed: true,
+          checks: [{ label: '中间轮规则', passed: true, type: 'amount' }],
+        },
+      }),
+      makeTurn(2, {
+        judge_score: 92,
+        judge_pass: null,
+        dimension_scores: DIMS_GOOD,
+        rule_check: {
+          passed: true,
+          checks: [{ label: '末轮规则', passed: true, type: 'amount' }],
+        },
+      }),
+    ],
+    judge_result: {
+      mode: 'ANSWER_CONTRACT',
+      passed: true,
+      quality: { total_score: 91, dimension_scores: DIMS_GOOD, judge_count: 1 },
+    },
+    answer_grading: {
+      passed: true,
+      pass_threshold: 60,
+      gates: { safety: true, behavior: true, facts: true, extras: true },
+      total_score: 100,
+    },
+  })
+  const model = buildTraceModel(detail)
+  assert.equal(model.turns[0].verdict, 'unknown')
+  assert.equal(model.turns[1].verdict, 'pass')
+})

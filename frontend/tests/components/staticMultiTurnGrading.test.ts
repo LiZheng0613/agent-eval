@@ -335,8 +335,15 @@ describe('静态多轮逐轮判分前端组件', () => {
     expect(wrapper.html()).not.toContain('T1-JUDGE-PROMPT-ONLY')
   })
 
-  it('TurnDrawer：无轮次级裁判记录时回落到 turn_index=null 的会话级记录', async () => {
+  it('TurnDrawer：动态多轮无轮次级裁判记录时回落到 turn_index=null 的会话级记录', async () => {
     const detail = makeDetail({
+      case_snapshot: {
+        case_type: 'DYNAMIC_MULTI',
+        turns: [
+          { index: 1, expected_answer: 'T1 期望' },
+          { index: 2, expected_answer: 'T2 期望' },
+        ],
+      },
       judges: [
         makeJudge(1, {
           model_name: 'Session-Judge',
@@ -349,7 +356,6 @@ describe('静态多轮逐轮判分前端组件', () => {
         threshold: 60,
         pass: true,
         judge_count: 1,
-        scoring_scope: 'PER_TURN',
         turn_count: 2,
       },
     })
@@ -381,5 +387,142 @@ describe('静态多轮逐轮判分前端组件', () => {
     await nextTick()
     expect(wrapper.html()).toContain('SESSION-PROMPT-ONLY')
     expect(wrapper.html()).toContain('SESSION-RAW-ONLY')
+  })
+
+  it('JudgePanel：会话级规则失败纳入计数、失败门槛卡片与结论文案', () => {
+    const detail = makeDetail({
+      pass_flag: false,
+      status: 'FAIL',
+      rule_result: {
+        passed: false,
+        checks: [
+          {
+            label: '会话级 · 超套费',
+            passed: false,
+            type: 'amount',
+            expected: '27',
+            actual: '0',
+            reason: '会话级金额未命中',
+          },
+          {
+            label: '会话级 · 账单总额',
+            passed: true,
+            type: 'amount',
+            expected: '268.5',
+            actual: '268.5',
+          },
+        ],
+      },
+      judge_result: {
+        threshold: 60,
+        pass: false,
+        scoring_scope: 'PER_TURN',
+        turn_count: 2,
+        judge_count: 1,
+      },
+      turns: [
+        makeTurn(1, {
+          judge_score: 94,
+          judge_pass: true,
+          dimension_scores: GOOD_DIMS,
+          judge_reason: 'T1 通过',
+        }),
+        makeTurn(2, {
+          judge_score: 94,
+          judge_pass: true,
+          dimension_scores: GOOD_DIMS,
+          judge_reason: 'T2 通过',
+        }),
+      ],
+      judges: [makeJudge(1), makeJudge(2)],
+    })
+    const wrapper = mountJudgePanel(detail)
+    const text = wrapper.text()
+    expect(text).toContain('规则失败 1 条')
+    expect(text).toContain('规则 1/2')
+    expect(text).toContain('会话级 · 超套费')
+    expect(text).toContain('会话级规则')
+    expect(text).toContain('期望 27')
+    expect(text).toContain('实际 0')
+    expect(text).toContain('会话级规则硬校验未通过')
+    expect(text).not.toContain('未看到未过的硬门槛')
+  })
+
+  it('TurnDrawer：静态多轮逐轮模式某轮无裁判行时不借用会话级或他轮 Prompt/原始返回', async () => {
+    const detail = makeDetail({
+      pass_flag: false,
+      status: 'FAIL',
+      judge_result: {
+        threshold: 60,
+        pass: false,
+        scoring_scope: 'PER_TURN',
+        turn_count: 2,
+        judge_count: 1,
+      },
+      turns: [
+        makeTurn(1, {
+          judge_score: 94,
+          judge_pass: true,
+          dimension_scores: GOOD_DIMS,
+          judge_reason: 'T1 裁判理由',
+        }),
+        makeTurn(2, {
+          judge_score: null,
+          judge_pass: null,
+          dimension_scores: null,
+          judge_reason: null,
+        }),
+      ],
+      judges: [
+        makeJudge(1, {
+          model_name: 'Judge-T1',
+          judge_prompt: 'T1-JUDGE-PROMPT-ONLY',
+          raw_response: { marker: 'T1-RAW-ONLY' },
+          turn_index: 1,
+        }),
+        makeJudge(2, {
+          model_name: 'Session-Judge',
+          judge_prompt: 'SESSION-PROMPT-ONLY',
+          raw_response: { marker: 'SESSION-RAW-ONLY' },
+          turn_index: null,
+        }),
+      ],
+    })
+    const model = buildTraceModel(detail as never)
+    const openRows = reactive(new Set<string>())
+    const wrapper = mount(TurnDrawer, {
+      props: {
+        open: true,
+        turn: model.turns[1] as never,
+        turns: model.turns as never,
+        model: model as never,
+        detail: detail as never,
+        section: 'judge',
+        evidTab: 'judge',
+        focusTag: null,
+        openRows,
+        onToggleRow: (key: string) => openRows.add(key),
+      },
+      global: {
+        plugins: [createPinia()],
+        stubs: { teleport: true },
+      },
+    })
+    expect(wrapper.text()).toContain('本轮暂无裁判记录')
+    expect(wrapper.text()).not.toContain('会话级结论 · 未拆分到本轮')
+    expect(wrapper.text()).not.toContain('（会话级，不归属本轮）')
+    expect(wrapper.html()).not.toContain('T1-JUDGE-PROMPT-ONLY')
+    expect(wrapper.html()).not.toContain('SESSION-PROMPT-ONLY')
+
+    await wrapper.setProps({ section: 'evid', evidTab: 'judge' })
+    await nextTick()
+    const evidText = wrapper.text()
+    expect(evidText).toContain('轮次级 · 逐轮裁决')
+    expect(evidText).not.toContain('整通一次裁决')
+    expect(evidText).toContain('本轮暂无裁判记录')
+    expect(wrapper.html()).not.toContain('T1-JUDGE-PROMPT-ONLY')
+    expect(wrapper.html()).not.toContain('SESSION-PROMPT-ONLY')
+    expect(wrapper.html()).not.toContain('T1-RAW-ONLY')
+    expect(wrapper.html()).not.toContain('SESSION-RAW-ONLY')
   })
 })
