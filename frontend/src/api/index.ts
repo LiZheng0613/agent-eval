@@ -762,8 +762,16 @@ export const api = {
       http.post<TriageBulkResult>(`/tasks/${id}/triage/bulk`, payload),
     triageAssignees: (id: number) =>
       http.get<TriageAssignee[]>(`/tasks/${id}/triage/assignees`),
-    triageEvents: (id: number, executionId: number) =>
-      http.get<TriageEvent[]>(`/tasks/${id}/triage/items/${executionId}/events`),
+    triageEvents: (
+      id: number,
+      executionId: number,
+      query?: {
+        environment_id?: number
+        range?: string
+        since?: string
+        until?: string
+      },
+    ) => http.get<TriageEvent[]>(`/tasks/${id}/triage/items/${executionId}/events`, query),
     triageClusters: (
       id: number,
       query?: {

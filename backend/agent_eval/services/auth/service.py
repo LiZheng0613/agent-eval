@@ -800,9 +800,14 @@ async def set_user_domain_roles(
     )
 
     user = await get_user(db, user_id)
+    pre_target_is_admin = await _is_system_admin(db, user.id)
     await _ensure_can_manage_target_user(db, actor, user.id)
-    # A1-06：全局加锁顺序先锁定目标用户行（ORDER BY id）。
+    # A-11：全局加锁顺序先锁定目标用户行（ORDER BY id），锁后复核管理员身份与层级。
     await _lock_user_rows_for_update(db, [int(user.id)])
+    post_target_is_admin = await _is_system_admin(db, user.id)
+    if post_target_is_admin != pre_target_is_admin:
+        raise ConflictError("账号管理员角色已变更，请刷新后重试")
+    await _ensure_can_manage_target_user(db, actor, user.id)
     before = {int(member.domain_id): (member, domain, role) for member, domain, role in await user_domain_assignments(db, user_id)}
     target: dict[int, int] = {}
     target_roles: dict[int, SysRole] = {}
@@ -1562,6 +1567,8 @@ async def set_user_roles(
         [int(user.id)],
         include_active_admins=bool(pre_was_admin and not will_admin),
     )
+    # A-11：锁后再复核一次操作者层级，防止目标在锁前检查后被并发提升为管理员。
+    await _ensure_can_manage_target_user(db, actor, user.id)
     was_admin = await _is_system_admin(db, user.id)
     if was_admin and not will_admin and not pre_was_admin:
         raise ConflictError("账号管理员角色已变更，请刷新后重试")

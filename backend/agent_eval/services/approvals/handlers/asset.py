@@ -353,7 +353,7 @@ class AssetHandler(ApprovalHandler):
         # A-03：先持有源资产行锁并 populate_existing 重读最新行，再复核版本与摘要漂移；
         # 校验必须在任何写入之前完成，避免发布已漂移的新版本。
         locked_source = await lock_asset_row(
-            db, spec, int(approval.resource_id), allow_bypass=True
+            db, spec, int(approval.resource_id), allow_bypass=True, required=False
         )
         if (
             locked_source is None

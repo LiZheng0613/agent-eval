@@ -2086,3 +2086,644 @@ async def test_b10_label_validation_casefold_and_disabled_suffix() -> None:
     with pytest.raises(ValidationError):
         _validate_label("说明(已停用)")
     assert _validate_label("自定义字段A") == "自定义字段A"
+
+
+# --------------------------------------------------------------------------- #
+# WP4（Committer Review 13 项回归）
+# --------------------------------------------------------------------------- #
+async def test_wp4_a03_missing_asset_execute_marks_stale_not_notfound(
+    monkeypatch,
+) -> None:
+    svc = ApprovalService()
+    suffix = _sfx()
+
+    async def _always_fresh(self, db, approval):
+        return False
+
+    async with open_bypass_session() as db:
+        dev = await _project_row(db)
+        admin = await _admin_user(db)
+        requester = await _new_user(db, prefix=f"wp4a03req_{suffix}")
+        await db.commit()
+        approval = ApprovalRequest(
+            kind=ApprovalKind.ASSET_PUBLISH.value,
+            category="ASSET",
+            status=ApprovalStatus.PENDING.value,
+            target_scope="DOMAIN",
+            source_domain_id=int(dev.domain_id),
+            target_domain_id=int(dev.domain_id),
+            source_project_id=int(dev.id),
+            target_project_id=None,
+            resource_type="caliber",
+            resource_id=987654321,
+            resource_code="missing-caliber",
+            source_version=1,
+            source_hash="deadbeef",
+            title="WP4 A03 missing asset",
+            requested_by_id=int(requester.id),
+            requested_by_name=requester.username,
+            dedupe_key=f"WP4-A03-{suffix}",
+            detail_json={},
+        )
+        db.add(approval)
+        await db.commit()
+        approval_id = int(approval.id)
+        try:
+            monkeypatch.setattr(AssetHandler, "stale", _always_fresh)
+            with pytest.raises(ConflictError):
+                await svc.approve(approval_id, user=admin)
+            await db.refresh(approval)
+            assert approval.status == ApprovalStatus.STALE.value
+        finally:
+            await db.execute(
+                delete(ApprovalRequest).where(ApprovalRequest.id == approval_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == requester.id))
+            await db.commit()
+
+
+async def test_wp4_a11_role_mutations_lock_before_reevaluating_actor(
+    monkeypatch,
+) -> None:
+    suffix = _sfx()
+    async with open_bypass_session() as db:
+        admin_role_id = await _role_id(db, "SYSTEM_ADMIN")
+        platform_member_id = await _role_id(db, "PLATFORM_MEMBER")
+        target_roles = await _new_user(db, prefix=f"wp4a11roles_{suffix}")
+        target_domain = await _new_user(db, prefix=f"wp4a11domain_{suffix}")
+        await db.commit()
+        roles_target_id = int(target_roles.id)
+        domain_target_id = int(target_domain.id)
+        orig_lock = auth_service._lock_user_rows_for_update
+
+        async def _hook_promote(session, user_ids, _target=roles_target_id, **kwargs):
+            if _target in [int(item) for item in user_ids]:
+                await session.execute(
+                    sys_user_role.insert().values(
+                        user_id=_target, role_id=admin_role_id
+                    )
+                )
+                await session.flush()
+            await orig_lock(session, user_ids, **kwargs)
+
+        actor = CurrentUser(
+            id=900001,
+            username=f"wp4a11actor_{suffix}",
+            display_name="actor",
+            roles=frozenset(),
+            permissions=frozenset(ALL_PERMISSION_CODES),
+            platform_permissions=frozenset({"user:write"}),
+            is_admin=False,
+        )
+        monkeypatch.setattr(auth_service, "_lock_user_rows_for_update", _hook_promote)
+        try:
+            with pytest.raises(ForbiddenError):
+                await auth_service.set_user_roles(
+                    db,
+                    user_id=roles_target_id,
+                    role_ids=[platform_member_id],
+                    actor=actor,
+                )
+        finally:
+            await db.rollback()
+        assert (
+            await db.scalar(
+                select(sys_user_role.c.user_id).where(
+                    sys_user_role.c.user_id == roles_target_id
+                )
+            )
+            is None
+        )
+
+        async def _hook_promote_domain(
+            session, user_ids, _target=domain_target_id, **kwargs
+        ):
+            if _target in [int(item) for item in user_ids]:
+                await session.execute(
+                    sys_user_role.insert().values(
+                        user_id=_target, role_id=admin_role_id
+                    )
+                )
+                await session.flush()
+            await orig_lock(session, user_ids, **kwargs)
+
+        admin = await _admin_user(db)
+        monkeypatch.setattr(
+            auth_service, "_lock_user_rows_for_update", _hook_promote_domain
+        )
+        try:
+            with pytest.raises(ConflictError):
+                await auth_service.set_user_domain_roles(
+                    db,
+                    user_id=domain_target_id,
+                    assignments=[],
+                    actor=admin,
+                )
+        finally:
+            await db.rollback()
+        monkeypatch.setattr(auth_service, "_lock_user_rows_for_update", orig_lock)
+        for uid in (roles_target_id, domain_target_id):
+            await db.execute(
+                delete(sys_user_role).where(sys_user_role.c.user_id == uid)
+            )
+        await db.execute(
+            delete(SysUser).where(SysUser.id.in_([roles_target_id, domain_target_id]))
+        )
+        await db.commit()
+
+
+async def test_wp4_a05_submit_existing_checks_project_and_candidate_scope() -> None:
+    svc = ApprovalService()
+    suffix = _sfx()
+    async with open_bypass_session() as db:
+        dev = await _project_row(db)
+        qa = await _project_row(db, QA_CODE)
+        owner = await _new_user(db, prefix=f"wp4a05_{suffix}")
+        candidate = CaseCandidate(
+            project_id=int(qa.id),
+            raw_question="cross project candidate",
+            draft={"case_type": "SINGLE", "name": "cross", "query": "q"},
+            status="NEW",
+        )
+        db.add(candidate)
+        await db.commit()
+        candidate_id = int(candidate.id)
+        pat_dev = CurrentUser(
+            id=int(owner.id),
+            username=owner.username,
+            display_name=owner.display_name,
+            roles=frozenset(),
+            permissions=frozenset(),
+            platform_permissions=frozenset(),
+            is_admin=False,
+            project_id=int(dev.id),
+            token_scopes=frozenset(ALL_PERMISSION_CODES),
+            is_pat=True,
+            token_scope_type="PROJECT",
+        )
+        pat_qa = CurrentUser(
+            id=int(owner.id),
+            username=owner.username,
+            display_name=owner.display_name,
+            roles=frozenset(),
+            permissions=frozenset(),
+            platform_permissions=frozenset(),
+            is_admin=False,
+            project_id=int(qa.id),
+            token_scopes=frozenset(ALL_PERMISSION_CODES),
+            is_pat=True,
+            token_scope_type="PROJECT",
+        )
+        try:
+            with pytest.raises(ForbiddenError):
+                await svc.submit(
+                    kind="CASE_PROMOTION",
+                    payload={"case_ids": [1]},
+                    user=pat_qa,
+                    project=ProjectInfo(
+                        id=int(dev.id),
+                        code=dev.code,
+                        stage=dev.stage,
+                        domain_id=int(dev.domain_id),
+                    ),
+                )
+            with pytest.raises(ForbiddenError):
+                await svc.submit(
+                    kind="CASE_TRANSFER",
+                    payload={"candidate_id": candidate_id},
+                    user=pat_dev,
+                    project=ProjectInfo(
+                        id=int(dev.id),
+                        code=dev.code,
+                        stage=dev.stage,
+                        domain_id=int(dev.domain_id),
+                    ),
+                )
+            await db.refresh(candidate)
+            assert candidate.status == "NEW"
+            pending = await db.scalar(
+                select(ApprovalRequest.id).where(
+                    ApprovalRequest.resource_id == candidate_id,
+                    ApprovalRequest.kind.in_(["CASE_TRANSFER", "CASE_PROMOTION"]),
+                )
+            )
+            assert pending is None
+        finally:
+            await db.execute(
+                delete(ApprovalRequest).where(
+                    ApprovalRequest.requested_by_id == int(owner.id)
+                )
+            )
+            await db.execute(
+                delete(CaseCandidate).where(CaseCandidate.id == candidate_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == owner.id))
+            await db.commit()
+
+
+async def test_wp4_a01_domain_and_project_member_mutations_recheck_after_lock(
+    monkeypatch,
+) -> None:
+    from agent_eval.services.workspaces import onboarding as onboarding_service
+
+    suffix = _sfx()
+    async with open_bypass_session() as db:
+        dev = await _project_row(db)
+        admin = await _admin_user(db)
+        dev_id = int(dev.id)
+        domain_id = int(dev.domain_id)
+        viewer_role = await _role_id(db, "DOMAIN_VIEWER")
+        project_viewer = await _role_id(db, "PROJECT_VIEWER")
+        admin_role = await _role_id(db, "SYSTEM_ADMIN")
+        target_disable = await _new_user(db, prefix=f"wp4a01dis_{suffix}")
+        target_admin = await _new_user(db, prefix=f"wp4a01adm_{suffix}")
+        target_project = await _new_user(db, prefix=f"wp4a01prj_{suffix}")
+        member = ProjectMember(
+            project_id=dev_id, user_id=int(target_project.id), role_id=project_viewer
+        )
+        db.add(member)
+        await db.commit()
+        disable_id = int(target_disable.id)
+        admin_target_id = int(target_admin.id)
+        project_target_id = int(target_project.id)
+        member_id = int(member.id)
+        created_user_ids = [disable_id, admin_target_id, project_target_id]
+
+        orig_user_lock = onboarding_service.lock_user_rows_for_update
+
+        async def _hook_disable(session, *args, **kwargs):
+            await orig_user_lock(session, *args, **kwargs)
+            await session.execute(
+                update(SysUser)
+                .where(SysUser.id == disable_id)
+                .values(status="DISABLED")
+            )
+            await session.flush()
+
+        monkeypatch.setattr(
+            onboarding_service, "lock_user_rows_for_update", _hook_disable
+        )
+        try:
+            with pytest.raises(NotFoundError):
+                await onboarding_service.upsert_domain_member(
+                    db,
+                    domain_id=domain_id,
+                    user_id=disable_id,
+                    role_id=viewer_role,
+                    actor=admin,
+                )
+        finally:
+            await db.rollback()
+        assert (
+            await db.scalar(
+                select(DomainMember.id).where(
+                    DomainMember.user_id == disable_id,
+                    DomainMember.domain_id == domain_id,
+                )
+            )
+            is None
+        )
+
+        async def _hook_admin(session, *args, **kwargs):
+            await session.execute(
+                sys_user_role.insert().values(
+                    user_id=admin_target_id, role_id=admin_role
+                )
+            )
+            await session.flush()
+            await orig_user_lock(session, *args, **kwargs)
+
+        monkeypatch.setattr(
+            onboarding_service, "lock_user_rows_for_update", _hook_admin
+        )
+        try:
+            with pytest.raises(ForbiddenError):
+                await onboarding_service.upsert_domain_member(
+                    db,
+                    domain_id=domain_id,
+                    user_id=admin_target_id,
+                    role_id=viewer_role,
+                    actor=admin,
+                )
+        finally:
+            await db.rollback()
+        await db.execute(
+            delete(sys_user_role).where(sys_user_role.c.user_id == admin_target_id)
+        )
+        await db.commit()
+
+        domain_member = DomainMember(
+            domain_id=domain_id, user_id=admin_target_id, role_id=viewer_role
+        )
+        db.add(domain_member)
+        await db.commit()
+        domain_member_id = int(domain_member.id)
+
+        async def _hook_admin_remove(session, *args, **kwargs):
+            await session.execute(
+                sys_user_role.insert().values(
+                    user_id=admin_target_id, role_id=admin_role
+                )
+            )
+            await session.flush()
+            await orig_user_lock(session, *args, **kwargs)
+
+        monkeypatch.setattr(
+            onboarding_service, "lock_user_rows_for_update", _hook_admin_remove
+        )
+        try:
+            with pytest.raises(ForbiddenError):
+                await onboarding_service.remove_domain_member(
+                    db, domain_id=domain_id, user_id=admin_target_id, actor=admin
+                )
+        finally:
+            await db.rollback()
+        assert await db.get(DomainMember, domain_member_id) is not None
+        await db.execute(delete(DomainMember).where(DomainMember.id == domain_member_id))
+        await db.execute(
+            delete(sys_user_role).where(sys_user_role.c.user_id == admin_target_id)
+        )
+        await db.commit()
+
+        orig_project_lock = workspaces_api.lock_project_row_for_update
+
+        async def _hook_disable_domain(session, project_id, **kwargs):
+            await session.execute(
+                update(AgentDomain)
+                .where(AgentDomain.id == domain_id)
+                .values(is_active=False)
+            )
+            await session.flush()
+            await orig_project_lock(session, project_id, **kwargs)
+
+        monkeypatch.setattr(
+            workspaces_api, "lock_project_row_for_update", _hook_disable_domain
+        )
+        try:
+            with pytest.raises(NotFoundError):
+                await workspaces_api.add_member(
+                    dev_id,
+                    workspaces_api.MemberCreate(
+                        user_id=project_target_id, role_code="PROJECT_RUNNER"
+                    ),
+                    db=db,
+                    user=admin,
+                )
+        finally:
+            await db.rollback()
+        assert (
+            await db.scalar(
+                select(ProjectMember.id).where(
+                    ProjectMember.project_id == dev_id,
+                    ProjectMember.user_id == project_target_id,
+                )
+            )
+            == member_id
+        )
+
+        async def _hook_disable_project(session, project_id, **kwargs):
+            await session.execute(
+                update(Project).where(Project.id == dev_id).values(is_active=False)
+            )
+            await session.flush()
+            await orig_project_lock(session, project_id, **kwargs)
+
+        monkeypatch.setattr(
+            workspaces_api, "lock_project_row_for_update", _hook_disable_project
+        )
+        try:
+            with pytest.raises(NotFoundError):
+                await workspaces_api.update_member(
+                    dev_id,
+                    member_id,
+                    SimpleNamespace(role_code="PROJECT_RUNNER", role_id=None),
+                    db=db,
+                    user=admin,
+                )
+        finally:
+            await db.rollback()
+        assert await db.scalar(
+            select(ProjectMember.role_id).where(ProjectMember.id == member_id)
+        ) == project_viewer
+        monkeypatch.setattr(
+            workspaces_api, "lock_project_row_for_update", orig_project_lock
+        )
+        monkeypatch.setattr(
+            onboarding_service, "lock_user_rows_for_update", orig_user_lock
+        )
+        await db.execute(
+            delete(ProjectMember).where(ProjectMember.id == member_id)
+        )
+        await db.execute(delete(SysUser).where(SysUser.id.in_(created_user_ids)))
+        await db.commit()
+
+
+async def test_wp4_a07_domain_member_role_covers_uses_derived_snapshot() -> None:
+    from agent_eval.services.approvals.handlers.access import _member_role_covers
+
+    async with open_bypass_session() as db:
+        viewer_id = await _role_id(db, "DOMAIN_VIEWER")
+        dev_lead_id = await _role_id(db, "DOMAIN_DEV_LEAD")
+        viewer = await db.get(SysRole, viewer_id)
+        dev_lead = await db.get(SysRole, dev_lead_id)
+        assert viewer is not None and dev_lead is not None
+        assert await _member_role_covers(db, viewer_id, dev_lead) is False
+        assert await _member_role_covers(db, dev_lead_id, viewer) is True
+
+
+async def test_wp4_b07_l2_asset_write_invalidates_project_and_domain_epochs(
+    client,
+) -> None:
+    from agent_eval.core.cache import read_cache
+
+    suffix = _sfx()
+    async with open_bypass_session() as db:
+        dev = await _project_row(db)
+        dev_id = int(dev.id)
+        domain_id = int(dev.domain_id)
+    before_project = await read_cache.get_epoch("l2_p", dev_id)
+    before_domain = await read_cache.get_epoch("l2_d", domain_id)
+    before_platform = await read_cache.get_epoch("l2", "platform")
+    code = f"WP4-B07-MODEL-{suffix}"
+    resp = await client.post(
+        "/models",
+        headers={"X-Project-Id": str(dev_id)},
+        json={
+            "code": code,
+            "name": "wp4 l2 model",
+            "role": "JUDGE",
+            "connection_type": "OPENAI_COMPATIBLE",
+            "provider": "openai-compatible",
+            "base_url": "https://api.example.com/v1",
+            "model_name": "mock-judge",
+            "api_key": "sk-wp4",
+            "is_active": True,
+            "scope": "STAGE",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    model_id = int(resp.json()["id"])
+    try:
+        assert await read_cache.get_epoch("l2_p", dev_id) > before_project
+        assert await read_cache.get_epoch("l2_d", domain_id) > before_domain
+        assert await read_cache.get_epoch("l2", "platform") > before_platform
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(ModelConfig).where(ModelConfig.id == model_id))
+            await db.commit()
+
+
+async def test_wp4_b01_candidate_promote_cannot_bypass_freeze_with_pending(
+    client,
+) -> None:
+    suffix = _sfx()
+    async with open_bypass_session() as db:
+        dev = await _project_row(db)
+        dev_id = int(dev.id)
+        role = await _new_role(
+            db,
+            code=f"WP4_B01_ROLE_{suffix}",
+            scope="PROJECT",
+            perms=("candidate:read", "candidate:promote"),
+        )
+        user = await _new_user(
+            db, prefix=f"wp4b01_{suffix}", password="FreezePass123!"
+        )
+        username = user.username
+        db.add(
+            ProjectMember(
+                project_id=dev_id, user_id=int(user.id), role_id=int(role.id)
+            )
+        )
+        await db.commit()
+        user_id = int(user.id)
+        role_id = int(role.id)
+    headers = {"X-Project-Id": str(dev_id)}
+    cand_resp = await client.post(
+        "/candidates",
+        headers=headers,
+        json={
+            "raw_question": "伪造冻结版本",
+            "draft": {
+                "case_type": "SINGLE",
+                "query": "q",
+                "name": "wp4 freeze bypass",
+            },
+        },
+    )
+    assert cand_resp.status_code == 200, cand_resp.text
+    cand_id = int(cand_resp.json()["id"])
+    login = await client.post(
+        "/auth/login",
+        json={"username": username, "password": "FreezePass123!"},
+    )
+    assert login.status_code == 200, login.text
+    token = login.json()["access_token"]
+    try:
+        resp = await client.post(
+            f"/candidates/{cand_id}/promote",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Project-Id": str(dev_id),
+            },
+            json={
+                "name": "wp4 freeze bypass",
+                "case": {"dataset_version": "v9", "review_status": "PENDING"},
+            },
+        )
+        assert resp.status_code == 403, resp.text
+        async with open_bypass_session() as db:
+            candidate = await db.get(CaseCandidate, cand_id)
+            assert candidate is not None and candidate.status == "NEW"
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(CaseCandidate).where(CaseCandidate.id == cand_id))
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == user_id)
+            )
+            await db.execute(
+                delete(sys_role_permission).where(
+                    sys_role_permission.c.role_id == role_id
+                )
+            )
+            await db.execute(delete(SysRole).where(SysRole.id == role_id))
+            await db.execute(delete(SysUser).where(SysUser.id == user_id))
+            await db.commit()
+
+
+async def test_wp4_b02_pull_and_sync_high_risk_normalize_pending_review() -> None:
+    suffix = _sfx()
+    async with open_bypass_session() as db:
+        dev = await _project_row(db)
+        qa = await _project_row(db, QA_CODE)
+        admin = await _admin_user(db)
+        lineage = uuid.uuid4().hex
+        qa_case = await _new_case(
+            db,
+            project_id=int(qa.id),
+            code=f"WP4-B02-QA-{suffix}",
+            risk_level="HIGH",
+            review_status="PENDING",
+            dataset_version=None,
+            lineage_key=lineage,
+            case_tier="QA_BASELINE",
+        )
+        dev_case = await _new_case(
+            db,
+            project_id=int(dev.id),
+            code=f"WP4-B02-DEV-{suffix}",
+            risk_level="LOW",
+            review_status="NOT_REQUIRED",
+            dataset_version="v1",
+            lineage_key=lineage,
+            case_tier="DEV_WORKING",
+        )
+        await db.commit()
+        qa_case_id = int(qa_case.id)
+        dev_case_id = int(dev_case.id)
+        dev_id = int(dev.id)
+        try:
+            pulled = await case_flow_service.pull_subset_from_qa(
+                dev_id,
+                [qa_case_id],
+                operator=admin,
+                conflict_policy="overwrite",
+            )
+            assert pulled.updated == 1
+            await db.refresh(dev_case)
+            assert dev_case.risk_level == "HIGH"
+            assert dev_case.review_status == "PENDING"
+            assert dev_case.reviewed_by is None
+            assert dev_case.dataset_version is None
+            latest_rev = await db.scalar(
+                select(TestCaseRevision)
+                .where(TestCaseRevision.case_id == dev_case_id)
+                .order_by(TestCaseRevision.version.desc())
+                .limit(1)
+            )
+            assert latest_rev is not None and "风险等级 HIGH" in (latest_rev.summary or "")
+
+            dev_case.risk_level = "LOW"
+            dev_case.review_status = "NOT_REQUIRED"
+            dev_case.dataset_version = "v1"
+            dev_case.reviewed_by = "legacy"
+            await db.commit()
+            synced = await case_flow_service.sync_from_upstream(
+                dev_case_id, operator=admin
+            )
+            assert synced["version"] == 3
+            await db.refresh(dev_case)
+            assert dev_case.risk_level == "HIGH"
+            assert dev_case.review_status == "PENDING"
+            assert dev_case.reviewed_by is None
+            assert dev_case.dataset_version is None
+        finally:
+            await db.execute(
+                delete(TestCaseRevision).where(
+                    TestCaseRevision.case_id.in_([qa_case_id, dev_case_id])
+                )
+            )
+            await db.execute(
+                delete(TestCase).where(TestCase.id.in_([qa_case_id, dev_case_id]))
+            )
+            await db.commit()

@@ -988,3 +988,262 @@ async def test_d08_mcp_validates_before_confirmation_ticket() -> None:
         assert exc.value.status_code == 422, exc.value
     # 无效请求不得触发后端读取/回滚或确认票据签发。
     assert client.calls == []
+
+
+# --------------------------------------------------------------------------- #
+# WP4（Committer Review 13 项回归）
+# --------------------------------------------------------------------------- #
+def test_wp4_d04_markdown_lists_ranges_and_true_negatives() -> None:
+    from agent_eval.services import name_binding
+    from agent_eval.services.grading.normalize import iter_numbers
+
+    markdown = "问题如下\n- 100\n- 200\n- 3"
+    assert [str(value) for value in iter_unnegated_numbers(markdown)] == [
+        "100",
+        "200",
+        "3",
+    ]
+    assert contains_any_unnegated(markdown, ["100"]) == "100"
+    assert contains_any_unnegated(markdown, ["-100"]) is None
+    assert "-" not in name_binding._normalize_numeric_text(markdown)
+    for dash in ("-", "−", "－", "—"):
+        text = f"问题如下\n{dash} 100\n{dash} 200\n{dash} 3"
+        assert [str(value) for value in iter_unnegated_numbers(text)] == [
+            "100",
+            "200",
+            "3",
+        ], text
+    spans = name_binding.money_spans("问题如下\n- 100元\n- 200元")
+    assert [span.value for span in spans] == [100.0, 200.0]
+
+    for text in ("10-20", "10 - 20", "10 -20"):
+        assert [str(value) for value in iter_unnegated_numbers(text)] == [
+            "10",
+            "20",
+        ], text
+        assert contains_any_unnegated(text, ["20"]) == "20", text
+        assert contains_any_unnegated(text, ["-20"]) is None, text
+
+    for text in ("利润-10元", "答案-10", "增长-10%", "变化 -10", "-10"):
+        assert [str(value) for value in iter_numbers(text)] == ["-10"], text
+        assert iter_unnegated_numbers(text) == [Decimal(-10)], text
+        assert contains_any_unnegated(text, ["-10"]) == "-10", text
+        assert contains_any_unnegated(text, ["10"]) is None, text
+
+
+def test_wp4_d04_unnegated_flag_tokens_and_zero_width_minus() -> None:
+    from agent_eval.services import name_binding
+    from agent_eval.services.grading.normalize import iter_numbers
+
+    for text in ("run -v", "参数：-v", "-v"):
+        assert contains_any_unnegated(text, ["-v"]) == "-v", text
+
+    text = "数值-\u200b10？"
+    assert iter_unnegated_numbers(text) == [Decimal(-10)]
+    assert [str(value) for value in iter_numbers(text)] == ["-10"]
+    assert contains_any_unnegated(text, ["-10"]) == "-10"
+    assert contains_any_unnegated(text, ["10"]) is None
+    spans = name_binding.money_spans("数值-\u200b10元")
+    assert [span.value for span in spans] == [-10.0]
+
+
+@pytest.mark.asyncio
+async def test_wp4_c01_partial_annotation_and_triage_writes_preserve_other_manual_fields(
+    client: httpx.AsyncClient,
+) -> None:
+    suffix = _sfx()
+    task_id = 0
+    case_ids: list[int] = []
+    execution_ids: list[int] = []
+    triage_ids: list[int] = []
+    try:
+        async with open_bypass_session() as db:
+            dev = await _dev_project(db)
+            project_id = int(dev.id)
+            case = await _new_case(db, project_id, f"WP4-C01-{suffix}")
+            task = BatchTask(
+                project_id=project_id,
+                code=f"WP4-C01-T-{suffix}",
+                name=f"WP4 C01 {suffix}",
+                status="COMPLETED",
+                control_state="FINISHED",
+                case_ids=[int(case.id)],
+                total_cases=1,
+                finished_cases=1,
+                fail_count=1,
+                concurrency=1,
+                schedule_type="IMMEDIATE",
+                schedule_active=False,
+                created_by="admin",
+                started_at=now() - timedelta(minutes=3),
+                finished_at=now() - timedelta(minutes=2),
+            )
+            db.add(task)
+            await db.flush()
+            execution = ExecutionRecord(
+                project_id=project_id,
+                trace_uid=f"wp4-c01-{suffix}",
+                task_id=task.id,
+                case_id=case.id,
+                case_version=1,
+                source="BATCH",
+                status="FAIL",
+                pass_flag=False,
+                total_score=20.0,
+                manual_issue_type="ENVIRONMENT",
+                manual_root_cause="legacy root",
+                manual_note="legacy note",
+                marked_by="admin",
+                marked_at=now(),
+                started_at=now() - timedelta(minutes=2),
+                finished_at=now() - timedelta(minutes=1),
+            )
+            db.add(execution)
+            await db.flush()
+            triage = CaseTriage(
+                project_id=project_id,
+                task_id=task.id,
+                execution_id=execution.id,
+                case_id=case.id,
+                stage="IN_PROGRESS",
+                assignee="admin",
+                case_owner="admin",
+                assign_source="OWNER",
+                auto_assigned=True,
+                priority="P1",
+                issue_type="DATA",
+                root_cause="old root",
+                note="old note",
+                version=1,
+                created_by="system",
+                updated_by="system",
+            )
+            db.add(triage)
+            await db.flush()
+            db.add(
+                CaseTriageEvent(
+                    project_id=project_id,
+                    triage_id=triage.id,
+                    action="CREATE",
+                    to_stage="IN_PROGRESS",
+                    actor="system",
+                    note="init",
+                )
+            )
+            await db.commit()
+            task_id, case_id, execution_id, triage_id, project_id = (
+                int(task.id),
+                int(case.id),
+                int(execution.id),
+                int(triage.id),
+                int(project_id),
+            )
+            case_ids.append(case_id)
+            execution_ids.append(execution_id)
+            triage_ids.append(triage_id)
+
+        headers = {"X-Project-Id": str(project_id)}
+        # 1) 执行标注部分字段更新不得清空省略字段，且只同步变化的 CaseTriage 字段。
+        resp = await client.patch(
+            f"/executions/{execution_id}/annotation",
+            headers=headers,
+            json={"manual_note": "partial note"},
+        )
+        assert resp.status_code == 200, resp.text
+        async with open_bypass_session() as db:
+            execution = await db.get(ExecutionRecord, execution_id)
+            triage = await db.get(CaseTriage, triage_id)
+            assert execution is not None and triage is not None
+            assert execution.manual_issue_type == "ENVIRONMENT"
+            assert execution.manual_root_cause == "legacy root"
+            assert execution.manual_note == "partial note"
+            assert triage.note == "partial note"
+            assert triage.issue_type == "DATA"
+            assert triage.root_cause == "old root"
+            assert triage.version == 2
+            assert execution.marked_by == "admin"
+
+        # 2) 批量关闭只写 issue_type 时，不能用陈旧 triage.root_cause 覆盖其他人工字段。
+        bulk = await client.post(
+            f"/tasks/{task_id}/triage/bulk",
+            headers=headers,
+            json={
+                "execution_ids": [execution_id],
+                "action": "close",
+                "issue_type": "SYSTEM",
+            },
+        )
+        assert bulk.status_code == 200, bulk.text
+        async with open_bypass_session() as db:
+            execution = await db.get(ExecutionRecord, execution_id)
+            triage = await db.get(CaseTriage, triage_id)
+            assert execution is not None and triage is not None
+            assert execution.manual_issue_type == "SYSTEM"
+            assert execution.manual_root_cause == "legacy root"
+            assert execution.manual_note == "partial note"
+            assert triage.root_cause == "old root"
+            assert triage.version == 3
+
+        # 3) 单条分诊只更新 root_cause 时，不得用 triage 旧值覆盖执行表其他人工字段。
+        async with open_bypass_session() as db:
+            await db.execute(
+                ExecutionRecord.__table__.update()
+                .where(ExecutionRecord.id == execution_id)
+                .values(
+                    manual_issue_type="ENVIRONMENT",
+                    manual_note="keep note",
+                )
+            )
+            await db.commit()
+        save = await client.patch(
+            f"/tasks/{task_id}/triage/items/{execution_id}",
+            headers=headers,
+            json={"root_cause": "drawer root", "version": 3},
+        )
+        assert save.status_code == 200, save.text
+        async with open_bypass_session() as db:
+            execution = await db.get(ExecutionRecord, execution_id)
+            triage = await db.get(CaseTriage, triage_id)
+            assert execution is not None and triage is not None
+            assert triage.root_cause == "drawer root"
+            assert execution.manual_root_cause == "drawer root"
+            assert execution.manual_issue_type == "ENVIRONMENT"
+            assert execution.manual_note == "keep note"
+    finally:
+        await _cleanup_task_tree(
+            task_id,
+            case_ids,
+            execution_ids,
+            project_id=locals().get("project_id"),
+            triage_ids=triage_ids,
+        )
+
+
+@pytest.mark.asyncio
+async def test_wp4_c02_historical_team_prefix_must_match_domain_and_stage(
+    tmp_path,
+) -> None:
+    store = TraceFileStore()
+    project_id = 43201
+    execution_id = 801
+    invalid_prefixes = (
+        f"Bad_Domain/qa/p_{project_id}/2026-01/t_1/exec_{execution_id}.json.zst",
+        f"old.domain/qa/p_{project_id}/2026-01/t_1/exec_{execution_id}.json.zst",
+        f"old-domain/staging/p_{project_id}/2026-01/t_1/exec_{execution_id}.json.zst",
+    )
+    for ref in invalid_prefixes:
+        path = store.root / ref
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"data")
+        try:
+            with pytest.raises(TraceStorageError):
+                await store.delete_execution_trace(
+                    project_id=project_id,
+                    ref=ref,
+                    domain_code="new-domain",
+                    stage="dev",
+                )
+            assert path.exists()
+        finally:
+            path.unlink(missing_ok=True)
+    _ = tmp_path

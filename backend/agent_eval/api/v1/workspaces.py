@@ -1003,6 +1003,15 @@ async def add_member(
     ).scalar_one_or_none()
     if project_row is None or not project_row.is_active:
         raise NotFoundError("项目不存在或已停用")
+    domain_row = (
+        await db.execute(
+            select(AgentDomain)
+            .where(AgentDomain.id == int(project_row.domain_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if domain_row is None or not domain_row.is_active:
+        raise NotFoundError("项目所属业务域不存在或已停用")
     exists = (
         await db.execute(
             select(ProjectMember.id).where(
@@ -1082,17 +1091,26 @@ async def update_member(
     ).scalar_one_or_none()
     if member is None or member.project_id != project_id:
         raise NotFoundError("项目成员不存在")
-    # A-01：锁后重读成员 / 目标账号并重新执行平台管理员与层级复核，防止并发晋升窗口越权。
-    member = (
+    # A-01：锁后重读项目 / 业务域，防止向并发停用项目或业务域写入成员角色，
+    # 并复核目标账号仍非平台管理员与操作者层级未变化。
+    project_row = (
         await db.execute(
-            select(ProjectMember)
-            .where(ProjectMember.id == member_id)
-            .with_for_update()
+            select(Project)
+            .where(Project.id == int(project_id))
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
-    if member is None or member.project_id != project_id:
-        raise NotFoundError("项目成员不存在")
+    if project_row is None or not project_row.is_active:
+        raise NotFoundError("项目不存在或已停用")
+    domain_row = (
+        await db.execute(
+            select(AgentDomain)
+            .where(AgentDomain.id == int(project_row.domain_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if domain_row is None or not domain_row.is_active:
+        raise NotFoundError("项目所属业务域不存在或已停用")
     target_account = (
         await db.execute(
             select(SysUser)

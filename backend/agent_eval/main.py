@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from agent_eval.api.v1.router import api_router
-from agent_eval.core.asset_scope import invalidate_current_l2_cache
+from agent_eval.core.asset_scope import bump_l2_cache_epochs, invalidate_current_l2_cache
 from agent_eval.core.audit import audit_mutation_middleware, strip_channel_header
 from agent_eval.core.cache import read_cache
 from agent_eval.core.config import settings
@@ -248,7 +248,28 @@ async def l2_asset_cache_invalidation_middleware(request: Request, call_next):
         )
     ):
         try:
-            await invalidate_current_l2_cache()
+            # B-07：BaseHTTPMiddleware 子任务会隔离 ContextVar，优先读鉴权依赖写入的
+            # Request.state，并以当前上下文兜底，确保 l2_p / l2_d / platform 三层都失效。
+            pid = getattr(request.state, "project_id", None)
+            did = getattr(request.state, "domain_id", None)
+            info = current_project_var.get()
+            if info is not None:
+                if pid is None:
+                    pid = int(info.id)
+                if did is None and info.domain_id is not None:
+                    did = int(info.domain_id)
+            if pid is None:
+                pid = current_project_id_var.get()
+            if did is None:
+                did = current_domain_id_var.get()
+            if pid is not None or did is not None:
+                await bump_l2_cache_epochs(
+                    project_id=int(pid) if pid is not None else None,
+                    domain_id=int(did) if did is not None else None,
+                    platform=True,
+                )
+            else:
+                await invalidate_current_l2_cache()
         except Exception:
             logger.exception("L2 资产缓存失效失败 path=%s", path)
     elif (

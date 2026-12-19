@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -48,56 +49,69 @@ def _normalize_numeric_signs(text: str) -> str:
     return str(text or "").translate(_NUMERIC_SIGN_TRANSLATE)
 
 
-def _is_unary_numeric_sign(raw: str, number_start: int) -> bool:
-    """与 ``grading.normalize._is_unary_numeric_sign`` 同口径（避免模块循环导入）。"""
-    if number_start <= 0 or raw[number_start - 1] not in _NUMERIC_SIGN_CHARS:
+def _is_invisible_char(char: str) -> bool:
+    if char.isspace():
         return False
-    sign_idx = number_start - 1
-    prev_idx = sign_idx - 1
-    while prev_idx >= 0 and raw[prev_idx].isspace():
-        prev_idx -= 1
-    if prev_idx < 0:
-        return True
-    prev = raw[prev_idx]
-    return not (
-        prev.isdigit()
-        or (prev.isascii() and prev.isalpha())
-        or prev in ")]}%"
-    )
+    return unicodedata.category(char) in {"Cf", "Cc", "Cs"}
 
 
 def _is_unary_sign_at(raw: str, sign_index: int) -> bool:
+    """与 ``grading.normalize._is_unary_sign_at`` 同口径（避免模块循环导入）。"""
+    if sign_index < 0 or sign_index >= len(raw):
+        return False
+    if raw[sign_index] not in _NUMERIC_SIGN_CHARS:
+        return False
+    next_idx = sign_index + 1
+    while next_idx < len(raw) and _is_invisible_char(raw[next_idx]):
+        next_idx += 1
+    if next_idx >= len(raw) or not raw[next_idx].isdigit():
+        return False
     prev_idx = sign_index - 1
-    while prev_idx >= 0 and raw[prev_idx].isspace():
+    while (
+        prev_idx >= 0
+        and raw[prev_idx].isspace()
+        and raw[prev_idx] not in "\n\r"
+    ):
         prev_idx -= 1
     if prev_idx < 0:
         return True
     prev = raw[prev_idx]
+    if prev in "\n\r":
+        return True
     return not (
         prev.isdigit()
         or (prev.isascii() and prev.isalpha())
         or prev in ")]}%"
     )
+
+
+def _is_unary_numeric_sign(raw: str, number_start: int) -> bool:
+    """兼容入口：``number_start`` 为符号后一位。"""
+    return _is_unary_sign_at(raw, number_start - 1)
 
 
 def _normalize_numeric_text(text: str) -> str:
     """归一符号并把区间连字符（非一元负号）置为空格，仍保持与原文 1:1 长度。"""
     normalized = _normalize_numeric_signs(text)
     chars = list(normalized)
-    for index, char in enumerate(chars):
+    for index, char in enumerate(normalized):
         if char != "-":
             continue
         digit_pos = index + 1
-        while digit_pos < len(chars) and chars[digit_pos].isspace():
+        while digit_pos < len(normalized) and (
+            normalized[digit_pos].isspace()
+            or _is_invisible_char(normalized[digit_pos])
+        ):
             digit_pos += 1
-        if digit_pos >= len(chars) or not chars[digit_pos].isdigit():
+        if digit_pos >= len(normalized) or not normalized[digit_pos].isdigit():
             continue
         if not _is_unary_sign_at(normalized, index):
             chars[index] = " "
             continue
-        # 一元负号与数字间允许空白：将负号移动到数字紧邻位置，保持长度不变。
+        # 一元负号与数字间允许零宽不可见字符：将负号移动到数字紧邻位置，保持长度不变。
         if digit_pos != index + 1:
-            chars[index] = " "
+            for pos in range(index, digit_pos - 1):
+                chars[pos] = " "
             chars[digit_pos - 1] = "-"
     return "".join(chars)
 

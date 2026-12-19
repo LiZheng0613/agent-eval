@@ -324,12 +324,14 @@ function currentTriageQuery(): TriageQueueQuery {
 
 // R-02：写操作（PATCH / bulk / BALANCE）携带与当前列表一致的环境与时间窗作用域，
 // 避免时间窗/环境筛选下钻的处理项在写路径被误判为非最新失败。
-function triageWriteScope(): Pick<
-  TriageUpdatePayload,
-  'environment_id' | 'range' | 'since' | 'until'
-> {
+function triageWriteScope(): {
+  environment_id?: number
+  range?: string
+  since?: string
+  until?: string
+} {
   return {
-    environment_id: environmentId.value,
+    environment_id: environmentId.value === null ? undefined : environmentId.value,
     range: triageRange.value || undefined,
     ...(summaryWindowSince.value ? { since: summaryWindowSince.value } : {}),
     ...(summaryWindowUntil.value ? { until: summaryWindowUntil.value } : {}),
@@ -701,7 +703,11 @@ async function loadEvents(executionId: number): Promise<void> {
   const seq = ++eventSeq
   drawerLoading.value = true
   try {
-    const result = await api.tasks.triageEvents(props.task.id, executionId)
+    const result = await api.tasks.triageEvents(
+      props.task.id,
+      executionId,
+      triageWriteScope(),
+    )
     if (seq !== eventSeq || drawerItem.value?.execution.id !== executionId) return
     drawerEvents.value = result
   } catch (exc) {

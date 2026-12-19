@@ -1955,8 +1955,21 @@ async def pull_subset_from_qa(
                 paired.upstream_case_id = qa_case.id
                 paired.upstream_revision_version = qa_case.current_version
                 paired.updated_by = operator.username
+                # B-02：跨阶段 UPDATE 合并复制 HIGH 风险时同步归一化为 PENDING，
+                # 避免 preserve_local 保留 NOT_REQUIRED 制造 HIGH + NOT_REQUIRED。
+                high_review_required = (
+                    str(paired.risk_level or "").upper() == "HIGH"
+                    and str(paired.review_status or "").upper() == "NOT_REQUIRED"
+                )
+                if high_review_required:
+                    paired.review_status = "PENDING"
+                    paired.reviewed_by = None
+                    paired.dataset_version = None
                 paired.current_version += 1
                 await db.flush()
+                summary = f"从 QA 用例 {qa_case.code} 同步最新快照"
+                if high_review_required:
+                    summary += "；风险等级 HIGH，评审状态自动置为待评审"
                 db.add(
                     TestCaseRevision(
                         case_id=paired.id,
@@ -1964,7 +1977,7 @@ async def pull_subset_from_qa(
                         version=paired.current_version,
                         change_type="UPDATE",
                         operator=operator.username,
-                        summary=f"从 QA 用例 {qa_case.code} 同步最新快照",
+                        summary=summary,
                         snapshot=build_snapshot(paired),
                     )
                 )
@@ -2148,8 +2161,20 @@ async def sync_from_upstream(
         dev_case.case_tier = "DEV_WORKING"
         dev_case.upstream_revision_version = qa_case.current_version
         dev_case.updated_by = operator.username
+        # B-02：与 pull 覆盖分支同口径，复制 HIGH 风险时必须归一化为待评审。
+        high_review_required = (
+            str(dev_case.risk_level or "").upper() == "HIGH"
+            and str(dev_case.review_status or "").upper() == "NOT_REQUIRED"
+        )
+        if high_review_required:
+            dev_case.review_status = "PENDING"
+            dev_case.reviewed_by = None
+            dev_case.dataset_version = None
         dev_case.current_version += 1
         await db.flush()
+        summary = f"同步 QA 用例 {qa_case.code} v{qa_case.current_version}"
+        if high_review_required:
+            summary += "；风险等级 HIGH，评审状态自动置为待评审"
         db.add(
             TestCaseRevision(
                 case_id=dev_case.id,
@@ -2157,7 +2182,7 @@ async def sync_from_upstream(
                 version=dev_case.current_version,
                 change_type="UPDATE",
                 operator=operator.username,
-                summary=f"同步 QA 用例 {qa_case.code} v{qa_case.current_version}",
+                summary=summary,
                 snapshot=build_snapshot(dev_case),
             )
         )

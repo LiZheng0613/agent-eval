@@ -324,10 +324,17 @@ async def promote_candidate(
     except PydanticValidationError as exc:
         raise ValidationError(f"转正用例字段校验失败: {exc.errors()[0].get('msg', exc)}") from exc
     case_data = validated.model_dump()
+    explicit_fields = set((candidate.draft or {}).keys()) | set(
+        (payload.case or {}).keys()
+    )
+    # B-01/B-03：先按调用方显式传入字段执行 RBAC（与 create_case / import_cases
+    # 同口径），再清空非 APPROVED 状态不得携带的冻结版本，禁止用 PENDING 掩盖伪造冻结。
+    _enforce_case_workflow_rbac(
+        user, case_data, explicit_fields=explicit_fields
+    )
     if str(case_data.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
         case_data["dataset_version"] = None
         case_data["reviewed_by"] = None
-    _enforce_case_workflow_rbac(user, case_data)
     await _validate_references(db, case_data, user=user)
     _validate_strategy(case_data)
     ensure_review_gate(case_data)

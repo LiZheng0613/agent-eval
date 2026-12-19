@@ -4,12 +4,18 @@ from __future__ import annotations
 
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import write_audit
 from agent_eval.core.context import CurrentUser, ProjectInfo
-from agent_eval.core.exceptions import ApprovalSourceStaleError, ValidationError
+from agent_eval.core.exceptions import (
+    ApprovalSourceStaleError,
+    ForbiddenError,
+    ValidationError,
+)
+from agent_eval.core.project_scope import assert_token_project_access
 from agent_eval.db.session import open_bypass_session
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import CaseCandidate
@@ -41,9 +47,47 @@ class CaseFlowHandler(ApprovalHandler):
     ) -> list[Any] | None:
         if project is None:
             raise ValidationError("缺少项目上下文，无法提交用例流转申请")
+        project_id = int(project.id)
+        # A-05：在真正创建审批 / 变更候选前即校验当前令牌与项目上下文一致，
+        # 避免越出当前项目后再从返回行上补救。
+        if user.project_id is not None and int(user.project_id) != project_id:
+            raise ForbiddenError(
+                "API Token 已锁定其他项目，禁止跨项目提交用例流转申请",
+                code="APPROVAL_PROJECT_LOCKED",
+            )
+        try:
+            assert_token_project_access(user, project_id)
+        except HTTPException as exc:
+            raise ForbiddenError(
+                str(exc.detail), code="APPROVAL_PROJECT_LOCKED"
+            ) from exc
         candidate_id = payload.get("candidate_id")
         ids: list[int] = []
         if isinstance(candidate_id, int):
+            # A-05：candidate_id 分支必须以当前项目校验候选归属，防止 A 项目上下文
+            # 携带 B 项目候选 ID 触发跨项目转交 / 生成不可见审批单。
+            candidate = await db.get(CaseCandidate, candidate_id)
+            candidate_project_id: int | None = None
+            if candidate is not None:
+                candidate_project_id = int(candidate.project_id)
+            else:
+                # db 可能受 RLS 限制看不到其他项目候选；再以受控 bypass 复核归属。
+                async with open_bypass_session() as bypass:
+                    candidate_project_id = await bypass.scalar(
+                        select(CaseCandidate.project_id).where(
+                            CaseCandidate.id == candidate_id
+                        )
+                    )
+                if candidate_project_id is not None:
+                    candidate_project_id = int(candidate_project_id)
+            if (
+                candidate_project_id is not None
+                and candidate_project_id != project_id
+            ):
+                raise ForbiddenError(
+                    "候选坏例不属于当前项目，禁止跨项目转交",
+                    code="APPROVAL_PROJECT_LOCKED",
+                )
             outcome = await case_flow_service.transfer_candidate_to_dev(
                 candidate_id,
                 operator=user,
@@ -57,7 +101,7 @@ class CaseFlowHandler(ApprovalHandler):
             if not case_ids:
                 raise ValidationError("case_ids 至少选择一条用例")
             outcomes = await case_flow_service.submit_promotion(
-                int(project.id),
+                project_id,
                 case_ids,
                 operator=user,
                 note=payload.get("note"),

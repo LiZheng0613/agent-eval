@@ -1000,11 +1000,23 @@ async def annotate_execution(
         .with_for_update()
     )
     changed_fields = payload.model_fields_set
+    # C-01：部分 PATCH 只更新请求中出现的字段，未出现字段保留执行记录现有值，
+    # 避免省略字段被静默置空并与物化 CaseTriage 分叉。
     new_issue_type = (
-        payload.manual_issue_type.value if payload.manual_issue_type else None
+        (payload.manual_issue_type.value if payload.manual_issue_type else None)
+        if "manual_issue_type" in changed_fields
+        else record.manual_issue_type
     )
-    new_root_cause = payload.manual_root_cause
-    new_note = payload.manual_note
+    new_root_cause = (
+        payload.manual_root_cause
+        if "manual_root_cause" in changed_fields
+        else record.manual_root_cause
+    )
+    new_note = (
+        payload.manual_note
+        if "manual_note" in changed_fields
+        else record.manual_note
+    )
     has_annotation = any(
         (
             new_issue_type,
@@ -1051,7 +1063,7 @@ async def annotate_execution(
                     to_stage=triage.stage,
                     action="ANNOTATE_SYNC",
                     actor=operator,
-                    note=new_note,
+                    note=triage.note,
                     created_at=datetime.now(),
                 )
             )

@@ -1071,4 +1071,55 @@ describe('终极审查域 E（E-01..E-08）回归', () => {
     expect(domainPayload).toMatchObject({ domain_ids: [201], reason: '需要访问权限' })
     expect((reasonInput.element as HTMLTextAreaElement).value).toBe('')
   })
+
+  it('C-03 分诊时间线查询透传当前环境与时间窗作用域并过滤 null 环境', async () => {
+    mocks.api.tasks.triageSummary.mockResolvedValue({
+      ...summaryFixture,
+      window_since: '2026-12-18T00:00:00',
+      window_until: '2026-12-19T00:00:00',
+    })
+    mocks.api.tasks.triageItems.mockResolvedValue({
+      items: [triageItem(11)],
+      total: 1,
+      page: 1,
+      page_size: 50,
+    })
+    mocks.api.tasks.triageAssignees.mockResolvedValue(assigneesFixture)
+    mocks.api.tasks.triageClusters.mockResolvedValue([])
+    mocks.api.tasks.triageEvents.mockResolvedValue([])
+
+    const { wrapper } = await mountProcessingAt(
+      '/p/demo/tasks/1?tab=processing&triage_view=board&triage_range=24h&triage_env_id=0',
+    )
+    const article = wrapper.find('article')
+    expect(article.exists()).toBe(true)
+    await article.trigger('click')
+    await flushPromises()
+    const call = mocks.api.tasks.triageEvents.mock.calls.at(-1)!
+    expect(call[0]).toBe(1)
+    expect(call[1]).toBe(11)
+    expect(call[2]).toEqual({
+      environment_id: 0,
+      range: '24h',
+      since: '2026-12-18T00:00:00',
+      until: '2026-12-19T00:00:00',
+    })
+
+    mocks.api.tasks.triageSummary.mockResolvedValue({
+      ...summaryFixture,
+      window_since: null,
+      window_until: null,
+    })
+    mocks.api.tasks.triageEvents.mockClear()
+    const second = await mountProcessingAt(
+      '/p/demo/tasks/1?tab=processing&triage_view=board',
+    )
+    const secondArticle = second.wrapper.find('article')
+    expect(secondArticle.exists()).toBe(true)
+    await secondArticle.trigger('click')
+    await flushPromises()
+    const secondQuery = mocks.api.tasks.triageEvents.mock.calls.at(-1)![2]
+    expect(secondQuery.environment_id).toBeUndefined()
+    expect(secondQuery.range).toBeUndefined()
+  })
 })

@@ -330,14 +330,26 @@ async def sync_tokens_after_membership_change(
 
 
 async def _active_role(db: AsyncSession, role_id: int, *, scope: str) -> SysRole:
-    role = await db.get(SysRole, role_id)
+    role = (
+        await db.execute(
+            select(SysRole)
+            .where(SysRole.id == int(role_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     if role is None or role.scope != scope or role.status != "ACTIVE":
         raise ValidationError(f"角色不存在、已禁用或不属于 {scope} 作用域")
     return role
 
 
 async def _active_domain(db: AsyncSession, domain_id: int) -> AgentDomain:
-    domain = await db.get(AgentDomain, domain_id)
+    domain = (
+        await db.execute(
+            select(AgentDomain)
+            .where(AgentDomain.id == int(domain_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     if domain is None or not domain.is_active:
         raise NotFoundError("业务域不存在或已停用")
     return domain
@@ -1392,8 +1404,24 @@ async def upsert_domain_member(
 ) -> DomainMember:
     # A1-06：全局顺序 SysUser → Domain/Project → Token → Invite → Approval。
     await lock_user_rows_for_update(db, int(user_id))
+    await lock_domain_row_for_update(db, int(domain_id))
+    # A-01：锁后以 populate_existing 重读目标账号与业务域，复核仍活跃而非平台管理员。
+    target_user = (
+        await db.execute(
+            select(SysUser)
+            .where(SysUser.id == int(user_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if target_user is None or str(target_user.status).upper() != "ACTIVE":
+        raise NotFoundError("用户不存在或不可用")
+    if (
+        str(target_user.username_lower or "").strip().lower()
+        == settings.admin_username.strip().lower()
+        or await is_active_system_admin(db, int(user_id))
+    ):
+        raise ForbiddenError("系统管理员账号不能加入业务域或调整业务域角色")
     domain = await _active_domain(db, domain_id)
-    await lock_domain_row_for_update(db, int(domain.id))
     role = await _active_role(db, role_id, scope="DOMAIN")
     member = (
         await db.execute(
@@ -1488,6 +1516,21 @@ async def remove_domain_member(
     # A1-06：全局顺序 SysUser → Domain → Token → Invite → Approval。
     await lock_user_rows_for_update(db, int(user_id))
     await lock_domain_row_for_update(db, int(domain_id))
+    # A-01：锁后重读目标账号与业务域，阻止并发晋升的管理员账号被移除 / 写入停用域。
+    target_user = (
+        await db.execute(
+            select(SysUser)
+            .where(SysUser.id == int(user_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if target_user is not None and (
+        str(target_user.username_lower or "").strip().lower()
+        == settings.admin_username.strip().lower()
+        or await is_active_system_admin(db, int(user_id))
+    ):
+        raise ForbiddenError("系统管理员账号不能从业务域移除")
+    await _active_domain(db, domain_id)
     member = (
         await db.execute(
             select(DomainMember)

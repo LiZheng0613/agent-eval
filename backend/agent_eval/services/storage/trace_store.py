@@ -1494,7 +1494,14 @@ class TraceFileStore:
         expected_project = f"p_{int(project_id)}"
         rel_parts = relative.parts
         is_legacy = len(rel_parts) >= 2 and rel_parts[0] == expected_project
-        is_historical_team = len(rel_parts) >= 4 and rel_parts[2] == expected_project
+        # C-02：历史团队前缀必须与当前写入路径同口径校验域名与阶段，
+        # 仅接受 {合法域编码}/{dev|qa}/p_{project_id}/...，防止任意目录伪装历史分片。
+        is_historical_team = (
+            len(rel_parts) >= 4
+            and bool(_DOMAIN_CODE_RE.fullmatch(rel_parts[0]))
+            and rel_parts[1] in _ALLOWED_STAGES
+            and rel_parts[2] == expected_project
+        )
         if not (is_legacy or is_historical_team):
             raise TraceStorageError("Trace 路径项目/团队前缀不匹配")
         return candidate

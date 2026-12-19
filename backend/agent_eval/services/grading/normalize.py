@@ -52,24 +52,35 @@ def _normalize_numeric_signs(text: str | None) -> str:
     return str(text or "").translate(_NUMERIC_SIGN_TRANSLATE)
 
 
-def _is_unary_numeric_sign(raw: str, number_start: int) -> bool:
-    """R-01：判断数字前的连字符/破折号是否为真正的负号（而非范围/日期/编号分隔符）。
+def _is_unary_sign_at(raw: str, sign_index: int) -> bool:
+    """R-01 / D-04：判断指定位置的连字符/破折号是否为真正一元负号。
 
-    仅当数字前一位是符号字符，且符号前（跳过空白）不是 ASCII 数字、
-    ASCII 字母或 ``)]}%`` 时才视为一元负号；字符串开头及中文/空白/左括号后的
-    负号保持负号语义（``-10元`` / ``答案-10元`` / ``(-10元)``），而
-    ``10-20元`` / ``1,000-2,000元`` / ``2025-03-10`` / ``SKU-10`` 中的
-    正数仍可被命中。
+    仅当符号后（允许零宽不可见字符）紧跟数字，且符号前（跳过同行空白）不是
+    ASCII 数字 / 字母或 ``)]}%`` 时才视为一元负号；Markdown 列表 ``- 100``、
+    范围 ``10 - 20`` 与连接符均按正数边界处理，而 ``-10`` / ``答案-10`` /
+    ``变化 -10`` / ``利润-10元`` 保持负数语义。
     """
-    if number_start <= 0 or raw[number_start - 1] not in _NUMERIC_SIGN_CHARS:
+    if sign_index < 0 or sign_index >= len(raw):
         return False
-    sign_idx = number_start - 1
-    prev_idx = sign_idx - 1
-    while prev_idx >= 0 and raw[prev_idx].isspace():
+    if raw[sign_index] not in _NUMERIC_SIGN_CHARS:
+        return False
+    next_idx = sign_index + 1
+    while next_idx < len(raw) and _is_invisible_char(raw[next_idx]):
+        next_idx += 1
+    if next_idx >= len(raw) or not raw[next_idx].isdigit():
+        return False
+    prev_idx = sign_index - 1
+    while (
+        prev_idx >= 0
+        and raw[prev_idx].isspace()
+        and raw[prev_idx] not in "\n\r"
+    ):
         prev_idx -= 1
     if prev_idx < 0:
         return True
     prev = raw[prev_idx]
+    if prev in "\n\r":
+        return True
     return not (
         prev.isdigit()
         or (prev.isascii() and prev.isalpha())
@@ -77,14 +88,21 @@ def _is_unary_numeric_sign(raw: str, number_start: int) -> bool:
     )
 
 
+def _is_unary_numeric_sign(raw: str, number_start: int) -> bool:
+    """兼容入口：``number_start`` 为符号后一位（历史调用口径）。"""
+    return _is_unary_sign_at(raw, number_start - 1)
+
+
 def _has_unary_sign_before(raw: str, number_start: int) -> bool:
-    """判断数字前（允许中间有空白）是否存在真正的一元负号。"""
+    """判断数字前（允许中间有空白 / 零宽字符）是否存在真正的一元负号。"""
     sign_idx = number_start - 1
-    while sign_idx >= 0 and raw[sign_idx].isspace():
+    while sign_idx >= 0 and (
+        raw[sign_idx].isspace() or _is_invisible_char(raw[sign_idx])
+    ):
         sign_idx -= 1
     if sign_idx < 0 or raw[sign_idx] not in _NUMERIC_SIGN_CHARS:
         return False
-    return _is_unary_numeric_sign(raw, sign_idx + 1)
+    return _is_unary_sign_at(raw, sign_idx)
 
 
 _NEGATIONS = ("未", "没有", "不会", "并非", "不是", "不存在", "未曾", "无任何")
@@ -560,15 +578,13 @@ def _unnegated_token_hit(
     )
     for match in regex.finditer(token_text):
         raw_index = index_map[match.start()] if index_map else 0
-        if token.startswith("-"):
-            # D-04：负号 token 只在真正的一元负号位置命中，范围连字符不算负数。
-            digit_pos = match.start() + 1
-            if digit_pos >= len(token_text):
+        if token.startswith("-") and token[1:2].isdigit():
+            # D-04：仅负数 token 才做一元负号判定；"-v" 等命令行参数按普通整词命中。
+            if not _is_unary_sign_at(raw_text, raw_index):
                 continue
-            digit_raw_index = index_map[digit_pos] if index_map else raw_index + 1
-            if not _is_unary_numeric_sign(raw_text, digit_raw_index):
-                continue
-        elif _has_unary_sign_before(raw_text, raw_index):
+        elif not token.startswith("-") and _has_unary_sign_before(
+            raw_text, raw_index
+        ):
             # P1-02 / R-01：正数 token 不得命中带一元负号的数字（如 -10 中的 10），
             # 但范围/日期/编号中的连字符（10-20、2025-03-10、SKU-10）不算负号。
             continue
@@ -600,7 +616,7 @@ def _iter_numbers(text: str) -> list[tuple[Decimal, int]]:
             if sign_present and index_map
             else max(0, raw_digit_index - 1)
         )
-        if sign_present and _is_unary_numeric_sign(raw, sign_raw_index + 1):
+        if sign_present and _is_unary_sign_at(raw, sign_raw_index):
             parsed = -parsed
         prefix_index = sign_raw_index if sign_present else raw_digit_index
         values.append((parsed, prefix_index))

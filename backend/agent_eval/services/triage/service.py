@@ -1730,11 +1730,28 @@ async def update_triage(
         triage.closed_at = None
     triage.updated_by = user.username
     triage.version += 1
-    if "issue_type" in changed_fields or "root_cause" in changed_fields or "note" in changed_fields:
+    # C-01：写路径与读路径 coalesce(execution.manual_*, triage.*) 保持单源一致，
+    # 仅把本次真正变更的分诊字段同步到执行表，禁止用陈旧 triage 字段覆盖其他人工标注。
+    manual_fields_changed = any(
+        field in changed_fields for field in ("issue_type", "root_cause", "note")
+    )
+    if "issue_type" in changed_fields:
         execution.manual_issue_type = triage.issue_type
+    if "root_cause" in changed_fields:
         execution.manual_root_cause = triage.root_cause
+    if "note" in changed_fields:
         execution.manual_note = triage.note
-        if triage.issue_type or triage.root_cause or triage.note:
+    if manual_fields_changed:
+        if any(
+            (
+                execution.manual_issue_type,
+                execution.manual_root_cause,
+                execution.manual_note,
+                triage.issue_type,
+                triage.root_cause,
+                triage.note,
+            )
+        ):
             execution.marked_by = user.username
             execution.marked_at = now()
         else:
@@ -1949,11 +1966,24 @@ async def bulk_triage(
             triage.note = payload.note
         triage.updated_by = user.username
         triage.version += 1
-        if issue_type or payload.note:
+        # C-01：批量处理只同步本次实际写入的分诊字段，保留其他执行表人工标注。
+        synced_issue = bool(issue_type)
+        synced_note = bool(payload.note)
+        if synced_issue:
             execution.manual_issue_type = triage.issue_type
-            execution.manual_root_cause = triage.root_cause
+        if synced_note:
             execution.manual_note = triage.note
-            if triage.issue_type or triage.root_cause or triage.note:
+        if synced_issue or synced_note:
+            if any(
+                (
+                    execution.manual_issue_type,
+                    execution.manual_root_cause,
+                    execution.manual_note,
+                    triage.issue_type,
+                    triage.root_cause,
+                    triage.note,
+                )
+            ):
                 execution.marked_by = user.username
                 execution.marked_at = now()
             else:

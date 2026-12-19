@@ -108,9 +108,23 @@ async def _member_role_covers(
         return False
     if int(current.id) == int(requested_role.id):
         return True
-    return await _role_permissions(db, int(current.id), str(current.code)) >= await _role_permissions(
-        db, int(requested_role.id), str(requested_role.code)
-    )
+    # A-07：DOMAIN 角色必须比较含 DEV:/QA: 派生阶段权限的完整快照；
+    # 仅比较直接权限会把 DOMAIN_VIEWER 与 DOMAIN_DEV_LEAD 误判为等价覆盖。
+    if str(requested_role.scope or "").upper() == "DOMAIN":
+        from agent_eval.services.workspaces.onboarding import (
+            domain_role_permission_snapshot,
+        )
+
+        current_perms = await domain_role_permission_snapshot(db, current)
+        requested_perms = await domain_role_permission_snapshot(db, requested_role)
+    else:
+        current_perms = await _role_permissions(
+            db, int(current.id), str(current.code)
+        )
+        requested_perms = await _role_permissions(
+            db, int(requested_role.id), str(requested_role.code)
+        )
+    return current_perms >= requested_perms
 
 
 async def _join_target_stale_reason(db: AsyncSession, approval: Any) -> str | None:
