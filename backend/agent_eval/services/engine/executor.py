@@ -1168,7 +1168,7 @@ class CaseExecutor:
             snapshot,
             conversation.records,
             conversation.termination,
-            env_variables=ctx.env.variables,
+            env_variables=getattr(getattr(ctx, "env", None), "variables", None),
         )
         aggregate, outcomes = await run_judges(
             models=ctx.judge_models,
@@ -1262,7 +1262,7 @@ class CaseExecutor:
                 snapshot,
                 conversation.records,
                 conversation.termination,
-                env_variables=ctx.env.variables,
+                env_variables=getattr(getattr(ctx, "env", None), "variables", None),
             )
             quality, outcomes = await run_judges(
                 models=ctx.judge_models,
