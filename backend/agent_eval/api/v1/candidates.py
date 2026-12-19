@@ -40,6 +40,7 @@ from agent_eval.schemas.ops import (
 from agent_eval.services.case_flow.service import (
     candidate_inflight_approval_id,
     lock_candidate_inflight_approvals,
+    normalize_candidate_draft,
 )
 from agent_eval.services.case_workbench import fields as field_service
 from agent_eval.services.facts import ensure_review_gate
@@ -150,6 +151,8 @@ async def create_candidate(
     operator: str = Depends(get_current_operator),
 ) -> CandidateOut:
     dedupe = payload.dedupe_hash or _dedupe_hash(payload.raw_question, payload.context)
+    # B-06：创建候选时校验并归一 draft（拒绝非法 case_type / 合约字段，剥离受控列）。
+    draft = normalize_candidate_draft(payload.draft, raw_question=payload.raw_question)
     exists = (
         await db.execute(
             select(CaseCandidate.id).where(CaseCandidate.dedupe_hash == dedupe)
@@ -158,9 +161,10 @@ async def create_candidate(
     if exists:
         raise ConflictError("相同问题与上下文的候选已存在")
     candidate = CaseCandidate(
-        **payload.model_dump(exclude={"dedupe_hash"}),
+        **payload.model_dump(exclude={"dedupe_hash", "draft"}),
+        draft=draft,
         dedupe_hash=dedupe,
-        reviewed_by=operator if payload.draft else None,
+        reviewed_by=operator if draft else None,
     )
     db.add(candidate)
     await db.commit()
@@ -199,6 +203,11 @@ async def update_candidate(
     if pending_approval:
         raise ConflictError("该候选已转交开发审批中，请等待审批或先撤回")
     updates = payload.model_dump(exclude_unset=True)
+    # B-06：更新候选草稿时同样执行 CaseCreate 归一校验与受控字段剥离。
+    if "draft" in updates and updates["draft"] is not None:
+        updates["draft"] = normalize_candidate_draft(
+            updates["draft"], raw_question=candidate.raw_question
+        )
     if changes_requested and "status" in updates:
         raise ConflictError(
             "候选转交已退回修改，请仅修改草稿或备注后重新提交，暂不允许修改状态"
@@ -315,6 +324,9 @@ async def promote_candidate(
     except PydanticValidationError as exc:
         raise ValidationError(f"转正用例字段校验失败: {exc.errors()[0].get('msg', exc)}") from exc
     case_data = validated.model_dump()
+    if str(case_data.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
+        case_data["dataset_version"] = None
+        case_data["reviewed_by"] = None
     _enforce_case_workflow_rbac(user, case_data)
     await _validate_references(db, case_data, user=user)
     _validate_strategy(case_data)

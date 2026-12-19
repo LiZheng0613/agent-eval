@@ -107,11 +107,19 @@ async def resolve_workspace_access(
                 derived_ids.add(int(rid))
 
     rows: list[WorkspaceAccessRow] = []
-    if is_platform_admin(user):
+    global_admin_token = bool(getattr(user, "is_global_admin_token", False))
+    if is_platform_admin(user) or global_admin_token:
         stmt = select(Project, AgentDomain).join(AgentDomain, AgentDomain.id == Project.domain_id)
         if not include_inactive:
             stmt = stmt.where(AgentDomain.is_active.is_(True), Project.is_active.is_(True))
         for project, domain in (await db.execute(stmt.order_by(AgentDomain.id, Project.id))).all():
+            if global_admin_token:
+                # A-10：GLOBAL 超管令牌可发现全量活跃工作区，但域权限仍严格按 token scopes 收敛。
+                from agent_eval.core.project_scope import compute_domain_permissions
+
+                domain_permissions = await compute_domain_permissions(db, user, int(domain.id))
+            else:
+                domain_permissions = DOMAIN_PERMISSION_CODES
             rows.append(
                 WorkspaceAccessRow(
                     project=project,
@@ -121,7 +129,7 @@ async def resolve_workspace_access(
                     role_source="PLATFORM",
                     domain_role_code="DOMAIN_OWNER",
                     domain_role_name="领域负责人",
-                    domain_permissions=DOMAIN_PERMISSION_CODES,
+                    domain_permissions=domain_permissions,
                 )
             )
         return WorkspaceAccess(rows=rows, domain_role_codes=frozenset())

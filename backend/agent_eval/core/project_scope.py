@@ -167,7 +167,11 @@ async def domain_membership(
 async def domain_derived_role_ids(
     db: AsyncSession, user_id: int, domain_id: int, stage: str | None
 ) -> list[int]:
-    """按业务域角色的 dev_role_id / qa_role_id 派生当前阶段的项目角色 ID（禁用态角色一律忽略）。"""
+    """按业务域角色的 dev_role_id / qa_role_id 派生当前阶段的项目角色 ID。
+
+    A-02：域派生角色必须同时满足 ``status == ACTIVE`` 且 ``scope == "PROJECT"``；
+    禁用态或非 PROJECT 作用域的角色一律忽略，避免禁用派生角色继续计入域级权限向量。
+    """
     rows = (
         await db.execute(
             select(SysRole.id, SysRole.dev_role_id, SysRole.qa_role_id, SysRole.status)
@@ -180,14 +184,30 @@ async def domain_derived_role_ids(
         )
     ).all()
     wanted = "qa_role_id" if (stage or "").upper() == "QA" else "dev_role_id"
-    role_ids: list[int] = []
+    candidate_ids: list[int] = []
     for _rid, dev_role_id, qa_role_id, role_status in rows:
         if role_status != "ACTIVE":
             continue
         derived = qa_role_id if wanted == "qa_role_id" else dev_role_id
-        if derived is not None and derived not in role_ids:
-            role_ids.append(int(derived))
-    return role_ids
+        if derived is not None and int(derived) not in candidate_ids:
+            candidate_ids.append(int(derived))
+    if not candidate_ids:
+        return []
+    active_ids = set(
+        int(role_id)
+        for role_id in (
+            await db.execute(
+                select(SysRole.id).where(
+                    SysRole.id.in_(candidate_ids),
+                    SysRole.status == "ACTIVE",
+                    SysRole.scope == "PROJECT",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [role_id for role_id in candidate_ids if role_id in active_ids]
 
 
 async def compute_domain_permissions(

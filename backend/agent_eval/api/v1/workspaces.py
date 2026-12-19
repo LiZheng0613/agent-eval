@@ -323,8 +323,10 @@ async def my_workspaces(
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
     """ARCH-001 §9.3：返回三层合并后的可见领域与项目（含 ``role_source`` / ``role_name`` / 域治理权限）。"""
-    admin = is_platform_admin(user)
-    if include_inactive and not admin:
+    admin_like = is_platform_admin(user) or bool(
+        getattr(user, "is_global_admin_token", False)
+    )
+    if include_inactive and not admin_like:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="仅平台管理员可查看已停用业务域与项目",
@@ -335,7 +337,7 @@ async def my_workspaces(
     domains: dict[int, dict] = {}
     for row in access.rows:
         project, domain = row.project, row.domain
-        if admin:
+        if is_platform_admin(user):
             permissions: frozenset[str] = ALL_PERMISSION_CODES
             can_manage_domain = True
         else:
@@ -981,6 +983,26 @@ async def add_member(
     # A1-06：全局加锁顺序 SysUser → Project → ... → Approval。
     await lock_user_rows_for_update(db, int(payload.user_id))
     await lock_project_row_for_update(db, int(project_id))
+    # A-01：锁后以 populate_existing 重读目标账号，复核仍为 ACTIVE 且非平台管理员。
+    account = (
+        await db.execute(
+            select(SysUser)
+            .where(SysUser.id == int(payload.user_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if account is None or account.status != "ACTIVE":
+        raise NotFoundError("用户不存在或不可用")
+    await _assert_not_platform_admin_account(db, account, action="加入团队或调整团队角色")
+    project_row = (
+        await db.execute(
+            select(Project)
+            .where(Project.id == int(project_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if project_row is None or not project_row.is_active:
+        raise NotFoundError("项目不存在或已停用")
     exists = (
         await db.execute(
             select(ProjectMember.id).where(
@@ -1060,6 +1082,26 @@ async def update_member(
     ).scalar_one_or_none()
     if member is None or member.project_id != project_id:
         raise NotFoundError("项目成员不存在")
+    # A-01：锁后重读成员 / 目标账号并重新执行平台管理员与层级复核，防止并发晋升窗口越权。
+    member = (
+        await db.execute(
+            select(ProjectMember)
+            .where(ProjectMember.id == member_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if member is None or member.project_id != project_id:
+        raise NotFoundError("项目成员不存在")
+    target_account = (
+        await db.execute(
+            select(SysUser)
+            .where(SysUser.id == int(member.user_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    await _assert_not_platform_admin_account(db, target_account, action="调整团队角色")
+    await _assert_can_manage_project_member(db, user, project, int(member.user_id))
     current_role = await db.get(SysRole, member.role_id)
     if (
         current_role is not None
@@ -1153,6 +1195,16 @@ async def delete_member(
     ).scalar_one_or_none()
     if member is None or member.project_id != project_id:
         raise NotFoundError("项目成员不存在")
+    # A-01：锁后重读目标账号并重新执行平台管理员 / 层级复核，防止并发晋升后越权移除。
+    target_account = (
+        await db.execute(
+            select(SysUser)
+            .where(SysUser.id == int(member.user_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    await _assert_not_platform_admin_account(db, target_account, action="移出团队")
+    await _assert_can_manage_project_member(db, user, project, int(member.user_id))
     current_role = await db.get(SysRole, member.role_id)
     if (
         current_role is not None
@@ -1410,7 +1462,10 @@ async def directory(
 ) -> dict:
     """仅公开元信息（名称 / 编码 / 描述 / 阶段 / 人数 / 负责人展示名），附当前用户加入与待审状态。"""
     access = await resolve_workspace_access(
-        db, _workspace_access_user(user), include_inactive=is_platform_admin(user)
+        db,
+        _workspace_access_user(user),
+        include_inactive=is_platform_admin(user)
+        or bool(getattr(user, "is_global_admin_token", False)),
     )
     joined_project_ids = {int(row.project.id) for row in access.rows}
     joined_domain_ids = {int(row.domain.id) for row in access.rows}
@@ -1564,7 +1619,10 @@ async def _compute_domains_overview(
     from agent_eval.models.test_case import TestCase
 
     access = await resolve_workspace_access(
-        db, _workspace_access_user(user), include_inactive=is_platform_admin(user)
+        db,
+        _workspace_access_user(user),
+        include_inactive=is_platform_admin(user)
+        or bool(getattr(user, "is_global_admin_token", False)),
     )
     allowed = access.allowed_project_ids
     if not allowed:

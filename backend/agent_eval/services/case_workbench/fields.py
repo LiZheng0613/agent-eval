@@ -91,8 +91,12 @@ def _validate_label(label: str) -> str:
         raise ValidationError("字段 label 不能超过 80 个字符")
     if value.startswith(("=", "+", "-", "@", "\t", "\r")):
         raise ValidationError("字段 label 不能以 = + - @ 等 Excel 公式前缀开头")
-    if value in _reserved_excel_labels():
+    if _normalize_collision(value) in {
+        _normalize_collision(label) for label in _reserved_excel_labels()
+    }:
         raise ValidationError(f"字段 label 与内置 Excel 列重名: {value}")
+    if _normalize_collision(value).endswith(("（已停用）", "(已停用)")):
+        raise ValidationError("字段 label 不能以（已停用）或 (已停用) 结尾")
     if _normalize_collision(value) in {
         key.casefold() for key in _reserved_excel_keys()
     }:

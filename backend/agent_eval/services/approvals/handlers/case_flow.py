@@ -9,13 +9,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import write_audit
 from agent_eval.core.context import CurrentUser, ProjectInfo
-from agent_eval.core.exceptions import ValidationError
+from agent_eval.core.exceptions import ApprovalSourceStaleError, ValidationError
 from agent_eval.db.session import open_bypass_session
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import CaseCandidate
 from agent_eval.models.enums import ApprovalKind
 from agent_eval.models.test_case import TestCase
-from agent_eval.services.approvals.handlers.base import ApprovalHandler, ReviewAction
+from agent_eval.services.approvals.handlers.base import (
+    ApprovalHandler,
+    ReviewAction,
+    canonical_hash,
+    inactive_scope_reason,
+    redact_payload,
+)
 from agent_eval.services.case_flow import service as case_flow_service
 
 
@@ -72,6 +78,9 @@ class CaseFlowHandler(ApprovalHandler):
         return list(rows)
 
     async def stale(self, db: AsyncSession, approval: Any) -> bool:
+        # A-04：源 / 目标项目或业务域停用后审批必须判定过期，禁止被重提复活。
+        if await inactive_scope_reason(db, approval) is not None:
+            return True
         if approval.source_case_id is None:
             return False
         # 坏例候选（source_version=0）无稳定源用例版本，不做漂移判定
@@ -80,7 +89,15 @@ class CaseFlowHandler(ApprovalHandler):
         case = await db.get(TestCase, int(approval.source_case_id))
         if case is None or case.deleted_at is not None:
             return True
-        return int(case.current_version) != int(approval.source_version)
+        if int(case.current_version) != int(approval.source_version):
+            return True
+        if approval.source_hash:
+            snapshot = redact_payload(
+                await case_flow_service._latest_snapshot(db, case)
+            )
+            if canonical_hash(snapshot) != approval.source_hash:
+                return True
+        return False
 
     async def execute(
         self,
@@ -90,6 +107,9 @@ class CaseFlowHandler(ApprovalHandler):
         reviewer: CurrentUser,
         action: ReviewAction,
     ) -> int | None:
+        # A-04：执行前二次校验活跃态；A-03 的源行锁漂移校验在 approve_promotion 内完成。
+        if await inactive_scope_reason(db, approval) is not None:
+            raise ApprovalSourceStaleError("审批关联项目或业务域已停用，审批单已置为 STALE")
         outcome = await case_flow_service.approve_promotion(
             int(approval.id),
             project_id=int(approval.target_project_id or 0),

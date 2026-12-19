@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.context import CurrentUser, ProjectInfo
@@ -326,6 +327,56 @@ class ReviewAction:
     break_glass: bool = False
 
 
+async def inactive_scope_reason(db: AsyncSession, approval: Any) -> str | None:
+    """A-04：审批单关联的源/目标项目或业务域若已停用/不存在，返回拒绝原因。
+
+    以 ``populate_existing=True`` 实时重读，避免 identity map 复用停用前的旧活跃值。
+    """
+    from agent_eval.models.workspace import AgentDomain, Project
+
+    project_ids: list[int] = []
+    for attr in ("source_project_id", "target_project_id"):
+        value = getattr(approval, attr, None)
+        if value is not None:
+            pid = int(value)
+            if pid not in project_ids:
+                project_ids.append(pid)
+    domain_ids: list[int] = []
+    for attr in ("source_domain_id", "target_domain_id"):
+        value = getattr(approval, attr, None)
+        if value is not None:
+            did = int(value)
+            if did not in domain_ids:
+                domain_ids.append(did)
+    for pid in project_ids:
+        project = (
+            await db.execute(
+                select(Project)
+                .where(Project.id == pid)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if project is None:
+            return f"关联项目 #{pid} 不存在"
+        if not project.is_active:
+            return f"关联项目 {project.code} 已停用"
+        if int(project.domain_id) not in domain_ids:
+            domain_ids.append(int(project.domain_id))
+    for did in domain_ids:
+        domain = (
+            await db.execute(
+                select(AgentDomain)
+                .where(AgentDomain.id == did)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if domain is None:
+            return f"关联业务域 #{did} 不存在"
+        if not domain.is_active:
+            return f"关联业务域 {domain.code} 已停用"
+    return None
+
+
 class ApprovalHandler:
     """按 kind 路由的业务执行器。"""
 
@@ -361,6 +412,7 @@ __all__ = [
     "ApprovalHandler",
     "ReviewAction",
     "canonical_hash",
+    "inactive_scope_reason",
     "is_non_sensitive_numeric_key",
     "is_secret_key",
     "redact_payload",

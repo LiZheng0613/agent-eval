@@ -17,6 +17,7 @@ from datetime import timedelta
 from typing import Any
 
 from fastapi import HTTPException
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +33,7 @@ from agent_eval.core.context import (
 )
 from agent_eval.core.exceptions import (
     AppError,
+    ApprovalSourceStaleError,
     ConflictError,
     ForbiddenError,
     NotFoundError,
@@ -73,7 +75,11 @@ from agent_eval.schemas.case_flow import (
     UpstreamDiff,
     UpstreamUpdateItem,
 )
-from agent_eval.services.approvals.handlers.base import canonical_hash, redact_payload
+from agent_eval.services.approvals.handlers.base import (
+    canonical_hash,
+    inactive_scope_reason,
+    redact_payload,
+)
 from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.revision.refs import refresh_template_refs
 from agent_eval.services.revision.snapshot import (
@@ -300,6 +306,8 @@ def _new_flow_approval(
         title=title[:255],
         summary=summary[:4000],
         submit_note=submit_note,
+        # A-03：审批单冻结提交时快照摘要，执行持源用例行锁后可复核是否发生内容漂移。
+        source_hash=canonical_hash(redact_payload(source_snapshot)),
         requested_by_id=requested_by_id,
         requested_by_name=submitted_by,
         dedupe_key=dedupe,
@@ -719,8 +727,15 @@ async def _remap_references(
         target_template = None
         if template is not None:
             if template.project_id is None:
-                # DOMAIN / PLATFORM 共享模板跨阶段保持原引用，避免目标阶段
-                # 同名私有模板抢占共享语义。
+                # B-06：DOMAIN / PLATFORM 共享模板跨阶段保持引用，但共享模板必须属于
+                # 目标业务域或为平台共享（project_id/domain_id 均为空），拒绝跨域共享资产 ID。
+                if template.domain_id is not None and (
+                    target_domain_id is None
+                    or int(template.domain_id) != int(target_domain_id)
+                ):
+                    raise ValidationError(
+                        f"模拟器 / 裁判模板 {template.code} 属于其他业务域，禁止跨域引用"
+                    )
                 target_template = template
             else:
                 target_template = await resolve_l2_by_code(
@@ -750,6 +765,14 @@ async def _remap_references(
             if model is None:
                 continue
             if model.project_id is None:
+                # B-06：共享模型必须属于目标业务域或为平台共享，拒绝跨域共享模型 ID。
+                if model.domain_id is not None and (
+                    target_domain_id is None
+                    or int(model.domain_id) != int(target_domain_id)
+                ):
+                    raise ValidationError(
+                        f"裁判模型 {model.code} 属于其他业务域，禁止跨域引用"
+                    )
                 remapped_models.append(int(model.id))
             else:
                 target_model = await resolve_l2_by_code(
@@ -1446,26 +1469,28 @@ async def _gate_cross_asset_dependencies(
 
 
 def _collect_caliber_keys(case: TestCase) -> list[str]:
-    """从答案契约 / 规则中收集引用的口径键（``caliber_key`` / ``source_ref`` 指向口径资产）。"""
+    """从答案契约 / 规则中递归收集引用的口径键（``caliber_key`` / ``source_ref``）。"""
     keys: list[str] = []
-    containers: list[Any] = []
-    envelope = case.answer_envelope if isinstance(case.answer_envelope, dict) else {}
-    for bucket in ("must", "may", "must_not"):
-        items = envelope.get(bucket)
-        if isinstance(items, list):
-            containers.extend(items)
-    rules = case.expected_rules if isinstance(case.expected_rules, list) else []
-    containers.extend(rules)
-    facts = case.plan_spec.get("facts") if isinstance(case.plan_spec, dict) else None
-    if isinstance(facts, list):
-        containers.extend(facts)
-    for item in containers:
-        if not isinstance(item, dict):
-            continue
-        for attr in ("caliber_key", "source_ref"):
-            value = item.get(attr)
-            if isinstance(value, str) and value.strip() and value.strip() not in keys:
-                keys.append(value.strip())
+
+    def _walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for attr in ("caliber_key", "source_ref"):
+                raw = value.get(attr)
+                if isinstance(raw, str):
+                    text = raw.strip()
+                    if text and text not in keys:
+                        keys.append(text)
+            for nested in value.values():
+                _walk(nested)
+        elif isinstance(value, (list, tuple)):
+            for nested in value:
+                _walk(nested)
+
+    # B-08：RuleConfig 为 dict（extra=allow），必须递归遍历 dict/list 全部层级，
+    # 覆盖 amounts / counts / dates 与 extra 扩展字段中的口径引用。
+    _walk(case.answer_envelope if isinstance(case.answer_envelope, dict) else {})
+    _walk(case.expected_rules)
+    _walk(case.plan_spec if isinstance(case.plan_spec, dict) else {})
     return keys
 
 
@@ -1530,8 +1555,10 @@ async def _gate_transfer_asset_integrity(
     warnings: list[str] = []
     details: dict[str, Any] = {}
 
-    case_type = str(case.case_type or "SINGLE")
-    if case_type == "SINGLE" and not (case.query or "").strip():
+    case_type = str(case.case_type or "SINGLE").strip().upper()
+    if case_type not in {"SINGLE", "STATIC_MULTI", "DYNAMIC_MULTI"}:
+        issues.append(f"不支持的用例类型: {case.case_type}")
+    elif case_type == "SINGLE" and not (case.query or "").strip():
         issues.append("单轮用例必须填写 query")
     elif case_type in {"STATIC_MULTI", "DYNAMIC_MULTI"} and not (
         case.turns or case.user_goal
@@ -2352,26 +2379,130 @@ async def submit_transfer_to_dev(
     )
 
 
+_VALID_CASE_TYPES: frozenset[str] = frozenset(
+    {"SINGLE", "STATIC_MULTI", "DYNAMIC_MULTI"}
+)
+
+
+def _validate_case_draft(
+    draft: dict[str, Any] | None,
+    *,
+    raw_question: str,
+) -> dict[str, Any] | None:
+    """B-06：候选 draft 创建/更新时按 CaseCreate 归一校验并仅保留合法白名单字段。"""
+    if draft is None:
+        return None
+    if not isinstance(draft, dict):
+        raise ValidationError("候选草稿必须是对象")
+    if not draft:
+        return {}
+    from agent_eval.schemas.case import CaseCreate
+
+    raw_case_type = draft.get("case_type")
+    case_type = str(raw_case_type or "SINGLE").strip().upper()
+    if case_type not in _VALID_CASE_TYPES:
+        raise ValidationError(f"不支持的用例类型: {raw_case_type}")
+    allowed = set(CaseCreate.model_fields)
+    cleaned: dict[str, Any] = {
+        key: value for key, value in draft.items() if key in allowed
+    }
+    cleaned["case_type"] = case_type
+    cleaned.setdefault("code", "CANDIDATE-DRAFT")
+    cleaned.setdefault(
+        "name", str(draft.get("name") or raw_question or "候选坏例")[:200]
+    )
+    if case_type == "SINGLE" and not cleaned.get("query"):
+        cleaned["query"] = raw_question
+    try:
+        validated = CaseCreate.model_validate(cleaned)
+    except PydanticValidationError as exc:
+        first = exc.errors()[0]
+        raise ValidationError(
+            f"候选草稿字段校验失败: {first.get('msg') or exc}"
+        ) from exc
+    normalized = validated.model_dump()
+    result = {key: normalized.get(key) for key in draft if key in allowed}
+    if (
+        normalized.get("review_status") == "PENDING"
+        and str(normalized.get("risk_level") or "").upper() == "HIGH"
+    ):
+        result["review_status"] = "PENDING"
+        result["dataset_version"] = None
+        result["reviewed_by"] = None
+    return result
+
+
+def normalize_candidate_draft(
+    draft: dict[str, Any] | None, *, raw_question: str
+) -> dict[str, Any] | None:
+    """公开给候选 API 使用的草稿校验入口。"""
+    return _validate_case_draft(draft, raw_question=raw_question)
+
+
+def _normalize_case_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    default_code: str | None = None,
+    default_name: str | None = None,
+    default_query: str | None = None,
+) -> dict[str, Any]:
+    """B-06：对跨阶段流转快照 / 候选探针执行与 CaseCreate 一致的归一校验。"""
+    if not isinstance(snapshot, dict):
+        raise ValidationError("用例快照必须是对象")
+    from typing import Any as TypingAny
+    from typing import get_args
+
+    from agent_eval.schemas.case import CaseCreate
+
+    raw = dict(snapshot)
+    raw_case_type = raw.get("case_type")
+    case_type = str(raw_case_type or "SINGLE").strip().upper()
+    if case_type not in _VALID_CASE_TYPES:
+        raise ValidationError(f"不支持的用例类型: {raw_case_type}")
+    allowed = set(CaseCreate.model_fields)
+    cleaned: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key not in allowed:
+            continue
+        field = CaseCreate.model_fields[key]
+        nullable = (
+            field.annotation is TypingAny
+            or type(None) in get_args(field.annotation)
+        )
+        if value is None and not nullable:
+            # 历史快照可能把非空字段存成 JSON null（如 request_variables / judge_model_ids），
+            # 交由 CaseCreate 默认值归一，而不是误报类型错误。
+            continue
+        cleaned[key] = value
+    cleaned["case_type"] = case_type
+    cleaned.setdefault(
+        "code", default_code or f"CANDIDATE-{uuid.uuid4().hex[:8]}"
+    )
+    cleaned.setdefault(
+        "name",
+        str(raw.get("name") or default_name or raw.get("query") or "候选坏例")[:200],
+    )
+    if case_type == "SINGLE" and not cleaned.get("query"):
+        if default_query is None and not raw.get("query"):
+            raise ValidationError("单轮用例必须填写 query")
+        cleaned["query"] = default_query or raw.get("query")
+    try:
+        validated = CaseCreate.model_validate(cleaned)
+    except PydanticValidationError as exc:
+        first = exc.errors()[0]
+        raise ValidationError(
+            f"用例快照字段校验失败: {first.get('msg') or exc}"
+        ) from exc
+    return validated.model_dump()
+
+
 def _probe_case_from_snapshot(snapshot: dict[str, Any], project_id: int) -> TestCase:
+    normalized = _normalize_case_snapshot(snapshot)
     fields = {
         key: value
-        for key, value in snapshot.items()
+        for key, value in normalized.items()
         if key in TestCase.__table__.columns
-        and key
-        not in {
-            "id",
-            "project_id",
-            "current_version",
-            "deleted_at",
-            "created_at",
-            "updated_at",
-        }
     }
-    fields.setdefault("code", f"CANDIDATE-{uuid.uuid4().hex[:8]}")
-    fields.setdefault("name", str(fields.get("query") or "候选坏例")[:80])
-    fields.setdefault("case_type", "SINGLE")
-    fields.setdefault("status", "ACTIVE")
-    fields.setdefault("tags", [])
     probe = TestCase(**fields, project_id=project_id, current_version=0)
     probe.lineage_key = str(snapshot.get("lineage_key") or uuid.uuid4().hex)
     return probe
@@ -2661,7 +2792,14 @@ async def _approve_qa_to_dev(
         source_case_id = int(candidate.promoted_case_id)
     source_case: TestCase | None = None
     if source_case_id is not None:
-        source_case = await db.get(TestCase, source_case_id)
+        source_case = (
+            await db.execute(
+                select(TestCase)
+                .where(TestCase.id == int(source_case_id))
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
         if source_case is None or source_case.deleted_at is not None:
             raise ConflictError("源用例已删除或不存在，无法完成转交审批")
         if (
@@ -2672,6 +2810,16 @@ async def _approve_qa_to_dev(
     snapshot = await _remap_references(
         db, promotion.source_snapshot, promotion.target_project_id
     )
+    # B-06：审批执行前按 CaseCreate 归一校验快照，非法 case_type / 合约字段直接拒绝。
+    gold_queries = snapshot.get("gold_queries")
+    snapshot = _normalize_case_snapshot(
+        snapshot,
+        default_code=f"TRANSFER-{promotion.id}",
+        default_name=str(snapshot.get("name") or promotion.title or f"转交用例 {promotion.id}"),
+        default_query=str(snapshot.get("query") or promotion.summary or "候选坏例"),
+    )
+    if gold_queries is not None:
+        snapshot["gold_queries"] = gold_queries
     lineage_key = (
         source_case.lineage_key
         if source_case is not None and source_case.lineage_key
@@ -2717,10 +2865,18 @@ async def _approve_qa_to_dev(
             }
             | (STAGE_LOCAL_FIELDS - {"environment_id"})
         )
+        # B-06：CREATE 仅从白名单安全字段构造 TestCase，显式排除受控列（origin_type /
+        # case_tier / project_id / id / current_version / created_by / updated_by 等），
+        # 杜绝 draft 注入受控列或触发 multiple values for keyword argument。
+        from agent_eval.schemas.case import CaseCreate
+
+        safe_case_fields = set(CaseCreate.model_fields)
         fields = {
             key: value
             for key, value in snapshot.items()
-            if key in TestCase.__table__.columns and key not in local_excluded
+            if key in safe_case_fields
+            and key in TestCase.__table__.columns
+            and key not in local_excluded
         }
         target_review_status = (
             "PENDING"
@@ -2821,6 +2977,16 @@ async def _approve_qa_to_dev(
             target_case.reviewed_by = None
             target_case.dataset_version = None
             promotion._set_detail(review_invalidated=True)
+        # B-02：跨阶段 UPDATE 合并复制 HIGH 风险时同步归一化为 PENDING，避免制造 HIGH + NOT_REQUIRED。
+        high_review_required = (
+            str(target_case.risk_level or "").upper() == "HIGH"
+            and str(target_case.review_status or "").upper() == "NOT_REQUIRED"
+        )
+        if high_review_required:
+            target_case.review_status = "PENDING"
+            target_case.reviewed_by = None
+            target_case.dataset_version = None
+            promotion._set_detail(high_risk_review_required=True)
         target_case.origin_type = origin_type
         target_case.case_tier = "DEV_WORKING"
         target_case.upstream_case_id = upstream_case_id
@@ -2836,6 +3002,8 @@ async def _approve_qa_to_dev(
         revision_summary = f"由 QA 用例流转更新 v{promotion.source_revision_version}"
         if invalidated:
             revision_summary += "；内容变更，评审结论自动退回待评审"
+        if high_review_required:
+            revision_summary += "；风险等级 HIGH，评审状态自动置为待评审"
         db.add(
             TestCaseRevision(
                 case_id=target_case.id,
@@ -2951,6 +3119,9 @@ async def refresh_case_flow_for_resubmit(
     )
     if target is None:
         raise ConflictError("目标项目已不存在，无法重新提交")
+    target_domain = await db.get(AgentDomain, int(target.domain_id))
+    if not target.is_active or target_domain is None or not target_domain.is_active:
+        raise ConflictError("目标项目或所属业务域已停用，无法重新提交")
     source_case: TestCase | None = None
     candidate: CaseCandidate | None = None
     direction = "DEV_TO_QA" if kind == ApprovalKind.CASE_PROMOTION.value else "QA_TO_DEV"
@@ -3060,6 +3231,39 @@ async def refresh_case_flow_for_resubmit(
     }
 
 
+async def _verify_promotion_source_locked(
+    db: AsyncSession, promotion: ApprovalRequest
+) -> TestCase | None:
+    """A-03：对源用例加行锁并刷新后，复核版本号与快照摘要是否漂移。"""
+    source_case_id = promotion.source_case_id
+    if source_case_id is None and promotion.source_candidate_id is not None:
+        candidate = await db.get(CaseCandidate, int(promotion.source_candidate_id))
+        if candidate is not None and candidate.promoted_case_id is not None:
+            source_case_id = int(candidate.promoted_case_id)
+    expected_version = int(promotion.source_version or 0)
+    if source_case_id is None:
+        return None
+    source_case = (
+        await db.execute(
+            select(TestCase)
+            .where(TestCase.id == int(source_case_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if source_case is None or source_case.deleted_at is not None:
+        if expected_version > 0:
+            raise ApprovalSourceStaleError("源用例已删除，审批单已置为 STALE")
+        return None
+    if expected_version > 0 and int(source_case.current_version) != expected_version:
+        raise ApprovalSourceStaleError("源用例版本已漂移，审批单已置为 STALE")
+    if expected_version > 0 and promotion.source_hash:
+        snapshot = redact_payload(await _latest_snapshot(db, source_case))
+        if canonical_hash(snapshot) != promotion.source_hash:
+            raise ApprovalSourceStaleError("源用例内容摘要已漂移，审批单已置为 STALE")
+    return source_case
+
+
 async def approve_promotion(
     promotion_id: int,
     *,
@@ -3083,6 +3287,11 @@ async def approve_promotion(
         if promotion.status != "PENDING":
             raise ConflictError("仅待评审的流转单可以批准")
         _forbid_self_review(promotion, reviewer, break_glass=break_glass)
+        # A-04：审批执行时实时复核源 / 目标项目与业务域仍活跃。
+        if await inactive_scope_reason(db, promotion) is not None:
+            raise ApprovalSourceStaleError("审批关联项目或业务域已停用，审批单已置为 STALE")
+        # A-03：锁源用例并复核 current_version / 快照哈希，漂移则不得合入。
+        source_case_locked = await _verify_promotion_source_locked(db, promotion)
         if preserve_golden and not (
             promotion.direction == "DEV_TO_QA" and promotion.action_type == "UPDATE"
         ):
@@ -3101,7 +3310,7 @@ async def approve_promotion(
             )
         tier_note: str | None = None
         await _require_target_maintainer(db, reviewer, promotion.target_project_id)
-        source_case = await db.get(TestCase, promotion.source_case_id)
+        source_case = source_case_locked or await db.get(TestCase, promotion.source_case_id)
         if source_case is None or source_case.deleted_at is not None:
             raise ConflictError("源 Dev 用例已删除，无法晋级")
         target_project = await db.get(Project, promotion.target_project_id)
@@ -3114,6 +3323,15 @@ async def approve_promotion(
         snapshot = await _remap_references(
             db, promotion.source_snapshot, promotion.target_project_id
         )
+        gold_queries = snapshot.get("gold_queries")
+        snapshot = _normalize_case_snapshot(
+            snapshot,
+            default_code=source_case.code,
+            default_name=source_case.name,
+            default_query=source_case.query,
+        )
+        if gold_queries is not None:
+            snapshot["gold_queries"] = gold_queries
 
         if promotion.action_type == "CREATE":
             desired_code = str(snapshot.get("code") or source_case.code)
@@ -3268,6 +3486,16 @@ async def approve_promotion(
                 target_case.reviewed_by = None
                 target_case.dataset_version = None
                 promotion._set_detail(review_invalidated=True)
+            # B-02：DEV→QA UPDATE 合入复制 HIGH 风险时同样强制归一化为待评审。
+            high_review_required = (
+                str(target_case.risk_level or "").upper() == "HIGH"
+                and str(target_case.review_status or "").upper() == "NOT_REQUIRED"
+            )
+            if high_review_required:
+                target_case.review_status = "PENDING"
+                target_case.reviewed_by = None
+                target_case.dataset_version = None
+                promotion._set_detail(high_risk_review_required=True)
             target_case.origin_type = "PROMOTED_FROM_DEV"
             if target_case.case_tier == "QA_GOLDEN":
                 if preserve_golden:
@@ -3293,6 +3521,8 @@ async def approve_promotion(
             )
             if invalidated:
                 revision_summary += "；内容变更，评审结论自动退回待评审"
+            if high_review_required:
+                revision_summary += "；风险等级 HIGH，评审状态自动置为待评审"
             db.add(
                 TestCaseRevision(
                     case_id=target_case.id,

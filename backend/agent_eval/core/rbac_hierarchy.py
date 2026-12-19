@@ -12,11 +12,13 @@
 
 from __future__ import annotations
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.authz import is_platform_admin
 from agent_eval.core.context import CurrentUser
+from agent_eval.core.exceptions import AppError
 from agent_eval.core.permissions import (
     ALL_PERMISSION_CODES,
     DOMAIN_PERMISSION_CODES,
@@ -177,7 +179,12 @@ async def actor_domain_vector(
         merged: frozenset[str] = frozenset()
         for role_id in derived_ids:
             role = await db.get(SysRole, int(role_id))
-            if role is not None:
+            # A-02：二次防御性校验派生 PROJECT 角色必须活跃且作用域正确。
+            if (
+                role is not None
+                and role.status == "ACTIVE"
+                and role.scope == "PROJECT"
+            ):
                 merged = merged | await _role_permissions(db, int(role_id), str(role.code))
         stage_vecs.append(merged)
     return (dom_perms, stage_vecs[0], stage_vecs[1])
@@ -250,14 +257,22 @@ async def project_authority_vector(
         if is_platform_admin(actor):
             return True, (DOMAIN_PERMISSION_CODES | {"__domain_stage_lead__"}, ALL_PERMISSION_CODES)
         gov = await _project_governance_flags(db, actor.id, project) if not actor.is_pat else frozenset()
-        team_perms, _ = await compute_project_permissions(db, actor, project)
+        try:
+            team_perms, _ = await compute_project_permissions(db, actor, project)
+        except (AppError, HTTPException):
+            team_perms = frozenset()
         return False, (gov, team_perms)
 
     is_admin, target_user = await _user_context_for_id(db, user_id)
     if is_admin:
         return True, (DOMAIN_PERMISSION_CODES | {"__domain_stage_lead__"}, ALL_PERMISSION_CODES)
     gov = await _project_governance_flags(db, user_id, project)
-    team_perms, _ = await compute_project_permissions(db, target_user, project)
+    try:
+        team_perms, _ = await compute_project_permissions(db, target_user, project)
+    except (AppError, HTTPException):
+        # A-08：目标成员仅持已禁用 PROJECT 角色时 compute_project_permissions 会抛 403；
+        # 成员权威向量应视为空权限集合，确保非平台项目管理者仍可列出、改派和移除该成员。
+        team_perms = frozenset()
     return False, (gov, team_perms)
 
 

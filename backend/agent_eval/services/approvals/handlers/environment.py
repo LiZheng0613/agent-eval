@@ -9,16 +9,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import write_audit
 from agent_eval.core.context import CurrentUser, ProjectInfo
-from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from agent_eval.core.exceptions import (
+    ApprovalSourceStaleError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from agent_eval.core.project_scope import compute_project_permissions
 from agent_eval.models.enums import ApprovalKind
 from agent_eval.models.environment import Environment, EnvironmentVariable
-from agent_eval.models.workspace import Project
+from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.services.approvals.handlers.base import (
     ApprovalDraft,
     ApprovalHandler,
     ReviewAction,
     canonical_hash,
+    inactive_scope_reason,
 )
 
 
@@ -78,6 +85,12 @@ class EnvironmentHandler(ApprovalHandler):
     ) -> list[ApprovalDraft]:
         if project is None:
             raise ValidationError("缺少项目上下文，无法提交环境转共享申请")
+        project_row = await db.get(Project, int(project.id))
+        if project_row is None or not project_row.is_active:
+            raise ConflictError("项目不存在或已停用，不能提交环境转共享申请")
+        domain_row = await db.get(AgentDomain, int(project_row.domain_id))
+        if domain_row is None or not domain_row.is_active:
+            raise ConflictError("所属业务域不存在或已停用，不能提交环境转共享申请")
         env_id = payload.get("env_id")
         if not isinstance(env_id, int):
             raise ValidationError("env_id 必填")
@@ -92,7 +105,6 @@ class EnvironmentHandler(ApprovalHandler):
             raise ValidationError("仅 PERSONAL 个人环境可以申请转为项目共享")
         if env.is_archived:
             raise ValidationError("已归档环境不能转共享")
-        project_row = await db.get(Project, int(project.id))
         perms, _ = await compute_project_permissions(db, user, project_row)
         if "environment:write" not in perms:
             raise ForbiddenError("申请环境转共享需要 environment:write 权限")
@@ -146,6 +158,8 @@ class EnvironmentHandler(ApprovalHandler):
     async def stale(self, db: AsyncSession, approval: Any) -> bool:
         if approval.resource_id is None:
             return True
+        if await inactive_scope_reason(db, approval) is not None:
+            return True
         env = await db.get(Environment, int(approval.resource_id))
         if env is None or env.is_archived:
             return True
@@ -173,17 +187,32 @@ class EnvironmentHandler(ApprovalHandler):
     ) -> int | None:
         if approval.resource_id is None:
             raise ValidationError("审批单缺少环境 ID")
-        env = await db.get(Environment, int(approval.resource_id))
+        # A-04：执行前复核项目与业务域仍活跃，禁止向停用租户写入共享环境。
+        if await inactive_scope_reason(db, approval) is not None:
+            raise ApprovalSourceStaleError("审批关联项目或业务域已停用，审批单已置为 STALE")
+        # A-03：FOR UPDATE + populate_existing 获取最新环境行后复核冻结摘要。
+        env = (
+            await db.execute(
+                select(Environment)
+                .where(Environment.id == int(approval.resource_id))
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
         if env is None or env.is_archived:
-            raise NotFoundError("环境不存在或已归档")
+            raise ApprovalSourceStaleError("环境不存在或已归档，审批单已置为 STALE")
         if (env.visibility or "SHARED").upper() != "PERSONAL":
-            raise ValidationError("环境已不是 PERSONAL，无法转共享")
+            raise ApprovalSourceStaleError("环境已不是 PERSONAL，审批单已置为 STALE")
         # AUDIT-015：执行前再次断言归属仍是申请人，防止归属易主后误公开他人个人环境
         if env.owner_user_id is None or (
             approval.requested_by_id is not None
             and int(env.owner_user_id) != int(approval.requested_by_id)
         ):
-            raise ConflictError("环境归属已变更，不能按原申请转为共享")
+            raise ApprovalSourceStaleError("环境归属已变更，审批单已置为 STALE")
+        if approval.source_hash:
+            current_hash = canonical_hash(await self._fingerprint(db, env))
+            if current_hash != approval.source_hash:
+                raise ApprovalSourceStaleError("环境配置已漂移，审批单已置为 STALE")
         env.visibility = "SHARED"
         env.owner_user_id = None
         write_audit(

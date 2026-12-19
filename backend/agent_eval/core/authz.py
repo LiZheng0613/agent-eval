@@ -120,6 +120,8 @@ async def get_current_project(
     """项目级路由强制依赖：解析 Header / PAT 锁定并激活 RLS 上下文。"""
     info = current_project_var.get()
     if info is not None:
+        # B-07：同步写入 Request.state，跨 BaseHTTPMiddleware 子任务可见。
+        request.state.project_id = int(info.id)
         return info
     project_id_header = request.headers.get("X-Project-Id")
     project_code_header = request.headers.get("X-Project-Code")
@@ -134,6 +136,7 @@ async def get_current_project(
         project_id_header=project_id_header,
         project_code_header=project_code_header,
     )
+    request.state.project_id = int(resolution.project.id)
     return resolution.project
 
 

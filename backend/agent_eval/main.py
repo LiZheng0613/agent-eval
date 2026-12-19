@@ -257,9 +257,16 @@ async def l2_asset_cache_invalidation_middleware(request: Request, call_next):
         and path.startswith(("/api/v1/cases", "/api/v1/case-flow"))
     ):
         try:
-            info = current_project_var.get()
-            if info is not None:
-                await read_cache.bump_epoch("stats_p", info.id)
+            # B-07：BaseHTTPMiddleware 的 ContextVar 在子任务间隔离，优先读取 Request.state；
+            # 兼容旧调用方再回退 ContextVar / current_project_id_var。
+            pid = getattr(request.state, "project_id", None)
+            if pid is None:
+                info = current_project_var.get()
+                pid = info.id if info is not None else None
+            if pid is None:
+                pid = current_project_id_var.get()
+            if pid is not None:
+                await read_cache.bump_epoch("stats_p", int(pid))
             await read_cache.bump_epoch("overview", "global")
         except Exception:
             logger.exception("用例/晋升统计缓存失效失败 path=%s", path)

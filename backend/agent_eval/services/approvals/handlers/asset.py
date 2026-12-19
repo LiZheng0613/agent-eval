@@ -11,18 +11,21 @@ from agent_eval.core.asset_scope import can_manage_domain_assets
 from agent_eval.core.context import CurrentUser, ProjectInfo
 from agent_eval.core.exceptions import (
     AppError,
+    ApprovalSourceStaleError,
+    ConflictError,
     ForbiddenError,
     NotFoundError,
     ValidationError,
 )
 from agent_eval.core.project_scope import compute_project_permissions
 from agent_eval.models.enums import ApprovalKind
-from agent_eval.models.workspace import Project
+from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.services.approvals.handlers.base import (
     ApprovalDraft,
     ApprovalHandler,
     ReviewAction,
     canonical_hash,
+    inactive_scope_reason,
     redact_payload,
 )
 from agent_eval.services.asset_collaboration import (
@@ -34,6 +37,7 @@ from agent_eval.services.asset_collaboration import (
     _latest_prompt_version_row,
     _target_has_live_model,
     asset_impact,
+    lock_asset_row,
     promote_to_platform,
     publish_asset_to_domain,
     resolve_prompt_domain_publish_target,
@@ -154,6 +158,13 @@ class AssetHandler(ApprovalHandler):
             raise ValidationError("resource_id 必填")
         if project is None:
             raise ValidationError("缺少项目上下文，无法提交资产审批")
+        # A-04：停用项目或停用业务域禁止提交 / 重提资产审批。
+        project_row = await db.get(Project, int(project.id))
+        if project_row is None or not project_row.is_active:
+            raise ConflictError("项目不存在或已停用，不能提交资产审批")
+        domain_row = await db.get(AgentDomain, int(project_row.domain_id))
+        if domain_row is None or not domain_row.is_active:
+            raise ConflictError("所属业务域不存在或已停用，不能提交资产审批")
         asset = await db.get(spec.model, resource_id)
         if asset is None:
             raise NotFoundError("资产不存在")
@@ -171,9 +182,6 @@ class AssetHandler(ApprovalHandler):
                 raise ValidationError("仅本阶段私有资产可以申请发布至业务域")
             # ANTI-P1-01：发起前提——申请人必须持有对应模块写权，不能把越权决策
             # 成本转嫁给审批人。
-            project_row = await db.get(Project, int(project.id))
-            if project_row is None:
-                raise NotFoundError("项目不存在")
             perms, _ = await compute_project_permissions(db, user, project_row)
             if spec.write_perm not in perms:
                 raise ForbiddenError(f"申请发布需要 {spec.write_perm} 权限")
@@ -308,6 +316,8 @@ class AssetHandler(ApprovalHandler):
 
     async def stale(self, db: AsyncSession, approval: Any) -> bool:
         _ensure_bindings()
+        if await inactive_scope_reason(db, approval) is not None:
+            return True
         spec = _specs().get(str(approval.resource_type))
         if spec is None or approval.resource_id is None:
             return True
@@ -337,6 +347,28 @@ class AssetHandler(ApprovalHandler):
         spec = _specs().get(str(approval.resource_type))
         if spec is None or approval.resource_id is None:
             raise AppError("审批单关联资产类型不受支持", code="UNSUPPORTED_ASSET")
+        # A-04：执行前复核源 / 目标项目与业务域仍活跃，禁止向停用租户写入资产。
+        if await inactive_scope_reason(db, approval) is not None:
+            raise ApprovalSourceStaleError("审批关联项目或业务域已停用，审批单已置为 STALE")
+        # A-03：先持有源资产行锁并 populate_existing 重读最新行，再复核版本与摘要漂移；
+        # 校验必须在任何写入之前完成，避免发布已漂移的新版本。
+        locked_source = await lock_asset_row(
+            db, spec, int(approval.resource_id), allow_bypass=True
+        )
+        if (
+            locked_source is None
+            or getattr(locked_source, "deprecated_at", None) is not None
+        ):
+            raise ApprovalSourceStaleError("源资产已删除或废弃，审批单已置为 STALE")
+        version_attr = spec.version_attr
+        if approval.source_version is not None and int(
+            getattr(locked_source, version_attr, 1) or 1
+        ) != int(approval.source_version):
+            raise ApprovalSourceStaleError()
+        if approval.source_hash:
+            current_hash = canonical_hash(await _preview(db, locked_source, spec))
+            if current_hash != approval.source_hash:
+                raise ApprovalSourceStaleError()
         if approval.kind == ApprovalKind.ASSET_PROMOTE_PLATFORM.value:
             outcome = await promote_to_platform(
                 db,

@@ -1079,7 +1079,10 @@ async def test_user_token_whitelist_filters_approvals_and_blocks_other_project(
 
                 outgoing = await client.get("/approvals", params={"box": "outgoing"}, headers=bound)
                 assert outgoing.status_code == 200, outgoing.text
-                assert world["approval_own"] not in {item["id"] for item in outgoing.json()["items"]}
+                # A-05：CASE 流转申请人本人可由源项目（白名单 A）看到自己的出站审批单。
+                own_ids = {item["id"] for item in outgoing.json()["items"]}
+                assert world["approval_own"] in own_ids
+                assert world["approval_other"] not in own_ids
 
                 detail = await client.get(f"/approvals/{world['approval_other']}", headers=bound)
                 assert detail.status_code == 403, detail.text
@@ -1106,11 +1109,20 @@ async def test_project_token_cannot_withdraw_approval_of_other_project(tenant_fi
                 transport=transport, base_url="http://test/api/v1"
             ) as client:
                 denied = await client.post(
-                    f"/approvals/{world['approval_own']}/withdraw",
+                    f"/approvals/{world['approval_other']}/withdraw",
                     headers={"Authorization": f"Bearer {world['project_pat']}"},
                 )
                 assert denied.status_code == 403, denied.text
-        assert await _approval_status(world["approval_own"]) == "PENDING"
+                # A-05：申请人本人的跨项目 CASE 流转单同时认可 source_project_id，
+                # 项目 A 锁定的令牌可以撤回自己从 A 提交、目标为 B 的申请。
+                allowed = await client.post(
+                    f"/approvals/{world['approval_own']}/withdraw",
+                    headers={"Authorization": f"Bearer {world['project_pat']}"},
+                )
+                assert allowed.status_code == 200, allowed.text
+                assert allowed.json()["status"] == "WITHDRAWN"
+        assert await _approval_status(world["approval_other"]) == "PENDING"
+        assert await _approval_status(world["approval_own"]) == "WITHDRAWN"
     finally:
         await _purge_approval_token_world(world)
 

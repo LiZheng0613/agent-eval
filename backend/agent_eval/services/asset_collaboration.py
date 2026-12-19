@@ -1251,6 +1251,26 @@ async def emit_domain_publish_event(
     )
 
 
+def _strip_mask_placeholders(value: Any) -> Any:
+    """B-05：剔除 ``***`` 脱敏占位符，仅保留可安全合并的上游业务参数。"""
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if item == "***":
+                continue
+            cleaned[str(key)] = _strip_mask_placeholders(item)
+        return cleaned
+    if isinstance(value, list):
+        return [
+            _strip_mask_placeholders(item)
+            for item in value
+            if item != "***"
+        ]
+    if isinstance(value, str) and value == "***":
+        return None
+    return copy.deepcopy(value)
+
+
 async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, user: CurrentUser) -> dict[str, Any]:
     """吸收上游 DOMAIN 最新版：覆写本地内容字段，保留本地作用域 / 版本递增 / 密钥不复制。"""
     _bind_specs()
@@ -1274,10 +1294,35 @@ async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, 
     data = _copy_columns(upstream)
     _apply_secret_strip(data, spec)
     changed: list[str] = []
+    secret_fields = set(spec.secret_fields)
+    local_extra = getattr(asset, "extra_params", None)
     for key, value in data.items():
         if key in (spec.code_attr, "is_active", spec.version_attr):
             # 版本号由下方显式递增，绝不被上游版本号覆盖
             continue
+        if key in secret_fields:
+            # B-05：所有 secret_fields（api_key_encrypted / auth_config / endpoint_url 等）
+            # 一律跳过，绝不覆盖或清空本地已配置的密钥与数据源端点。
+            continue
+        if key == "extra_params":
+            upstream_extra = _strip_mask_placeholders(value)
+            if isinstance(local_extra, dict):
+                merged_extra = copy.deepcopy(local_extra)
+                if isinstance(upstream_extra, dict):
+                    for extra_key, extra_value in upstream_extra.items():
+                        existing_value = merged_extra.get(extra_key)
+                        if existing_value not in (None, "", {}, []):
+                            # 本地已有非空配置键保留，仅补充本地缺失 / 空值键。
+                            continue
+                        merged_extra[extra_key] = extra_value
+                value = merged_extra
+            elif local_extra not in (None, "", {}, []):
+                # 本地 extra_params 为非 dict 非空配置时保留本地原值。
+                continue
+            elif isinstance(upstream_extra, dict):
+                value = upstream_extra
+            else:
+                continue
         if getattr(asset, key, None) != value:
             setattr(asset, key, value)
             changed.append(key)

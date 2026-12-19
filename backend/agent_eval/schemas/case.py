@@ -371,6 +371,10 @@ class CaseBase(BaseModel):
             if strategy == TemplateStrategy.PINNED and not version:
                 raise ValueError(f"{label}选择 PINNED 策略时必须指定版本号")
         self._validate_answer_contract()
+        # B-01：HIGH 风险强制评审规则适用于全部判分模式（含 LEGACY），
+        # 不得因 ANSWER_CONTRACT 早退分支被绕过而留下 HIGH + NOT_REQUIRED。
+        if self.risk_level == "HIGH" and self.review_status == "NOT_REQUIRED":
+            self.review_status = "PENDING"
         return self
 
     def _validate_answer_contract(self) -> None:
@@ -403,13 +407,8 @@ class CaseBase(BaseModel):
                     "partial.required_facts 未命中 answer_envelope.must 的 id 或 label: "
                     + ", ".join(unmatched)
                 )
-        if self.input_type != InputType.CLEAR:
-            if self.response_contract is None:
-                raise ValueError("非清晰输入必须提供响应契约")
-            if self.risk_level == "HIGH" and self.review_status == "NOT_REQUIRED":
-                self.review_status = "PENDING"
-        if self.risk_level == "HIGH" and self.review_status == "NOT_REQUIRED":
-            self.review_status = "PENDING"
+        if self.input_type != InputType.CLEAR and self.response_contract is None:
+            raise ValueError("非清晰输入必须提供响应契约")
 
 
 class CaseCreate(CaseBase):

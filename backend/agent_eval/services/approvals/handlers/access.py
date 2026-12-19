@@ -12,6 +12,7 @@ from agent_eval.core.audit import write_audit
 from agent_eval.core.authz import has_platform_permission, is_platform_admin
 from agent_eval.core.context import CurrentUser, ProjectInfo
 from agent_eval.core.exceptions import (
+    ApprovalSourceStaleError,
     ConflictError,
     ForbiddenError,
     NotFoundError,
@@ -38,6 +39,7 @@ from agent_eval.services.approvals.handlers.base import (
     ApprovalDraft,
     ApprovalHandler,
     ReviewAction,
+    inactive_scope_reason,
 )
 
 _JOIN_PROJECT_KINDS = frozenset(
@@ -124,10 +126,17 @@ async def _join_target_stale_reason(db: AsyncSession, approval: Any) -> str | No
     if requester is None or str(requester.status).upper() != "ACTIVE":
         return "申请人账号已停用或不存在"
     if approval.target_scope == "PROJECT":
+        if approval.target_project_id is None:
+            return "目标项目信息缺失"
         project = await db.get(Project, int(approval.target_project_id))
         if project is None or not project.is_active:
             return "目标项目已停用或不存在"
+        domain = await db.get(AgentDomain, int(project.domain_id))
+        if domain is None or not domain.is_active:
+            return "目标项目所属业务域已停用或不存在"
     else:
+        if approval.target_domain_id is None:
+            return "目标业务域信息缺失"
         domain = await db.get(AgentDomain, int(approval.target_domain_id))
         if domain is None or not domain.is_active:
             return "目标业务域已停用或不存在"
@@ -179,6 +188,9 @@ class AccessHandler(ApprovalHandler):
         target = await db.get(Project, project_id)
         if target is None or not target.is_active:
             raise NotFoundError("项目不存在或已停用")
+        target_domain = await db.get(AgentDomain, int(target.domain_id))
+        if target_domain is None or not target_domain.is_active:
+            raise ConflictError("项目所属业务域已停用，不能提交入组或升级申请")
         role_id = payload.get("requested_role_id") or payload.get("role_id")
         if not isinstance(role_id, int):
             raise ValidationError("requested_role_id 必填")
@@ -388,6 +400,13 @@ class AccessHandler(ApprovalHandler):
     ) -> int | None:
         detail = approval.detail_json if isinstance(approval.detail_json, dict) else {}
         kind = str(approval.kind)
+        if kind in (_JOIN_PROJECT_KINDS | _JOIN_DOMAIN_KINDS):
+            # A-04：预锁项目/域父行并锁审批行后，实时复核目标租户仍活跃，绝不向停用租户写入成员。
+            reason = await inactive_scope_reason(db, approval)
+            if reason is not None:
+                raise ApprovalSourceStaleError(
+                    f"{reason}，审批单已置为 STALE"
+                )
         if kind in _JOIN_PROJECT_KINDS:
             role_id = int(action.approved_role_id or detail.get("requested_role_id") or 0)
             if not role_id:

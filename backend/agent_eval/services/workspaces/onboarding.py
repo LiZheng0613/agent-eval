@@ -208,7 +208,14 @@ async def token_eligible_project_ids_for_user(
             perm_sets.append(await _role_permissions(db, int(direct[0]), str(direct[1])))
         for rid in await domain_derived_role_ids(db, user_id, project.domain_id, project.stage):
             role = await db.get(SysRole, int(rid))
-            perm_sets.append(await _role_permissions(db, int(rid), str(role.code if role else "")))
+            # A-02：防御性过滤禁用或非 PROJECT 作用域的派生角色。
+            if (
+                role is None
+                or role.status != "ACTIVE"
+                or role.scope != "PROJECT"
+            ):
+                continue
+            perm_sets.append(await _role_permissions(db, int(rid), str(role.code)))
         if _has_token_eligibility(perm_sets):
             eligible.add(int(pid))
     return eligible
@@ -1001,9 +1008,11 @@ async def complete_pending_access_approvals(
             )
         ).scalars().all()
         new_perms: frozenset[str] | None = None
+        new_role: SysRole | None = None
         if role_id is not None:
             role = await db.get(SysRole, int(role_id))
             if role is not None and role.status == "ACTIVE":
+                new_role = role
                 new_perms = await _role_permissions(db, int(role.id), str(role.code))
         for row in rows:
             detail = row.detail_json if isinstance(row.detail_json, dict) else {}
@@ -1022,11 +1031,25 @@ async def complete_pending_access_approvals(
                 covered = False
                 if new_perms is not None and requested_role_id is not None:
                     requested = await db.get(SysRole, int(requested_role_id))
-                    if requested is not None:
-                        requested_perms = await _role_permissions(
-                            db, int(requested.id), str(requested.code)
+                    if requested is not None and requested.status == "ACTIVE":
+                        # A-07：域角色升级必须比较包含 DEV:/QA: 派生权限的完整快照，
+                        # 避免直接权限相同但派生阶段权限不同导致误判已覆盖。
+                        if str(row.kind) == ApprovalKind.UPGRADE_DOMAIN_ROLE.value:
+                            requested_perms = await domain_role_permission_snapshot(
+                                db, requested
+                            )
+                            effective_new_perms = await domain_role_permission_snapshot(
+                                db, new_role
+                            )
+                        else:
+                            requested_perms = await _role_permissions(
+                                db, int(requested.id), str(requested.code)
+                            )
+                            effective_new_perms = new_perms
+                        covered = (
+                            bool(requested_perms)
+                            and requested_perms <= effective_new_perms
                         )
-                        covered = requested_perms <= new_perms
                 if covered:
                     final_status = ApprovalStatus.APPROVED.value
                     comment = "管理员已直接将成员角色调整为不低于申请角色，审批单自动完结"

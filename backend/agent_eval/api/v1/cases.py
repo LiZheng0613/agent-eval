@@ -197,6 +197,7 @@ router = APIRouter(
                     "case:freeze",
                     "case:rollback",
                     "case:debug",
+                    "case:tier_golden",
                 ),
             )
         )
@@ -265,12 +266,15 @@ def _enforce_case_workflow_rbac(
                 and (existing is None or existing.created_by == user.username)
             ):
                 raise ForbiddenError("非系统管理员不能自审自己创建的用例")
-    if "dataset_version" not in data or data["dataset_version"] is None:
+    # B-03：显式 dataset_version: null 变更既有冻结版本同样必须要求 case:freeze 权限。
+    if "dataset_version" not in data:
         return
     version = data["dataset_version"]
     if existing is not None:
         changed = version != existing.dataset_version
     else:
+        if version is None:
+            return
         explicit = explicit_fields if explicit_fields is not None else set(data)
         changed = bool(
             "dataset_version" in explicit
@@ -298,13 +302,17 @@ def _validate_merged_case(
     if "turns" in updates and normalized.get("turns") is not None:
         updates["turns"] = normalized["turns"]
         merged["turns"] = normalized["turns"]
-    # 风险等级升高为 HIGH 或切换至契约模式时，同步自动提升 NOT_REQUIRED -> PENDING
+    # B-01：HIGH 风险升为 PENDING 时同步清空冻结数据集版本与评审人，避免遗留旧治理标记。
     if (
         normalized.get("review_status") == "PENDING"
         and str(merged.get("review_status") or "").upper() == "NOT_REQUIRED"
     ):
         updates["review_status"] = "PENDING"
         merged["review_status"] = "PENDING"
+        updates["dataset_version"] = None
+        merged["dataset_version"] = None
+        updates["reviewed_by"] = None
+        merged["reviewed_by"] = None
 
 
 # ---------------------------------------------------------------------- #
@@ -1034,6 +1042,7 @@ async def create_case(
     _validate_strategy(data)
     if str(data.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
         data["dataset_version"] = None
+        data["reviewed_by"] = None
     ensure_review_gate(data)
     case = TestCase(**data)
     current_pid = current_project_id()
@@ -1625,6 +1634,7 @@ async def import_cases(
                 _validate_strategy(data)
                 if str(data.get("review_status") or "").upper() in {"PENDING", "REJECTED"}:
                     data["dataset_version"] = None
+                    data["reviewed_by"] = None
                 ensure_review_gate(data)
                 case = TestCase(**data)
                 current_pid = current_project_id()
@@ -1793,6 +1803,8 @@ async def import_cases(
                 existing.updated_by = operator
                 existing.current_version += 1
                 await db.flush()
+                if str(existing.review_status or "").upper() in {"PENDING", "REJECTED"}:
+                    await _persist_cleared_dataset_version(db, existing)
                 await _add_revision(
                     db, existing, RevisionChangeType.IMPORT, operator, revision_summary
                 )
@@ -2184,6 +2196,8 @@ async def update_case(
     new_snapshot = build_snapshot(case)
     changes = diff_snapshots(old_snapshot, new_snapshot)
     await db.flush()
+    if str(case.review_status or "").upper() in {"PENDING", "REJECTED"}:
+        await _persist_cleared_dataset_version(db, case)
     await _add_revision(
         db,
         case,

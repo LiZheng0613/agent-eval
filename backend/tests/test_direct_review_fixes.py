@@ -628,6 +628,11 @@ async def test_committer_unlock_user_locks_and_rejects_concurrently_disabled(
 
     monkeypatch.setattr(auth_service, "get_user", _fake_get_user)
     monkeypatch.setattr(auth_service, "_ensure_can_manage_target_user", _fake_manage)
+
+    async def _fake_is_system_admin(_db, _uid):
+        return False
+
+    monkeypatch.setattr(auth_service, "_is_system_admin", _fake_is_system_admin)
     monkeypatch.setattr(auth_service, "_lock_user_rows_for_update", _fake_lock)
 
     with pytest.raises(ConflictError, match="账号已被禁用"):

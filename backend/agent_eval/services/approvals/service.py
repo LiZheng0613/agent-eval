@@ -35,6 +35,7 @@ from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser, ProjectInfo, current_project_var
 from agent_eval.core.exceptions import (
     AppError,
+    ApprovalSourceStaleError,
     ConflictError,
     ForbiddenError,
     NotFoundError,
@@ -63,6 +64,7 @@ from agent_eval.models.workspace import AgentDomain, DomainMember, Project, Proj
 from agent_eval.services.approvals.handlers import handler_for
 from agent_eval.services.approvals.handlers.base import (
     ReviewAction,
+    inactive_scope_reason,
     redact_payload,
 )
 
@@ -169,6 +171,9 @@ class ApprovalService:
         project = await db.get(Project, int(project_id))
         if project is None or not project.is_active:
             return frozenset()
+        domain = await db.get(AgentDomain, int(project.domain_id))
+        if domain is None or not domain.is_active:
+            return frozenset()
         try:
             perms, _ = await compute_project_permissions(db, user, project)
         except (AppError, HTTPException):
@@ -201,8 +206,51 @@ class ApprovalService:
             "source_project_id": approval.source_project_id,
         }
 
-    def _assert_token_project_scope(
+    @staticmethod
+    def _is_case_flow_kind(approval: ApprovalRequest) -> bool:
+        return str(approval.kind) in {
+            ApprovalKind.CASE_PROMOTION.value,
+            ApprovalKind.CASE_TRANSFER.value,
+        }
+
+    def _requester_case_flow_source_applies(
         self, approval: ApprovalRequest, user: CurrentUser
+    ) -> bool:
+        """A-05：CASE 流转申请人本人可同时认可 source_project_id 作为令牌归属。"""
+        return bool(
+            self._is_case_flow_kind(approval)
+            and approval.requested_by_id is not None
+            and int(approval.requested_by_id) == int(user.id)
+            and approval.source_project_id is not None
+        )
+
+    def _token_access_projects(
+        self,
+        approval: ApprovalRequest,
+        user: CurrentUser,
+        *,
+        allow_source_for_requester: bool,
+    ) -> list[int]:
+        target = self._row_project_id(approval)
+        projects: list[int] = []
+        if target is not None:
+            projects.append(int(target))
+        if (
+            allow_source_for_requester
+            and approval.source_project_id is not None
+            and self._requester_case_flow_source_applies(approval, user)
+        ):
+            source = int(approval.source_project_id)
+            if source not in projects:
+                projects.append(source)
+        return projects
+
+    def _assert_token_project_scope(
+        self,
+        approval: ApprovalRequest,
+        user: CurrentUser,
+        *,
+        allow_source_for_requester: bool = False,
     ) -> None:
         """令牌处置 / 查看单张审批单前的强校验。
 
@@ -210,23 +258,30 @@ class ApprovalService:
         1. 审批单归属项目必须落在令牌的项目锁 / 白名单内；
         2. 请求已绑定项目时（``X-Project-Id`` 解析结果），审批单归属项目必须与之一致，
            防止「锁定项目 A 的会话审批项目 B」。
+
+        A-05：查看详情 / 撤回 / 重提时，CASE 流转申请人本人同时认可源项目；
+        审批决策（通过 / 拒绝 / 退回）始终严格按目标项目校验。
         """
         if not self._is_scoped_token(user):
             return
+        projects = self._token_access_projects(
+            approval, user, allow_source_for_requester=allow_source_for_requester
+        )
+        if not projects:
+            return
         target = self._row_project_id(approval)
-        try:
-            assert_token_project_access(user, target)
-        except HTTPException as exc:
-            # 与审批服务其余错误保持同一响应结构（code / message）
-            raise ForbiddenError(
-                str(exc.detail), code="APPROVAL_PROJECT_LOCKED"
-            ) from exc
+        allowed = [pid for pid in projects if is_token_project_allowed(user, pid)]
+        if not allowed:
+            try:
+                assert_token_project_access(user, target)
+            except HTTPException as exc:
+                # 与审批服务其余错误保持同一响应结构（code / message）
+                raise ForbiddenError(
+                    str(exc.detail), code="APPROVAL_PROJECT_LOCKED"
+                ) from exc
+            raise ForbiddenError("无权访问该项目的审批单", code="APPROVAL_PROJECT_LOCKED")
         bound = user.project_id
-        if (
-            bound is not None
-            and target is not None
-            and int(target) != int(bound)
-        ):
+        if bound is not None and all(int(pid) != int(bound) for pid in allowed):
             raise ForbiddenError(
                 "当前请求已绑定其他项目，不能处置该项目的审批单",
                 code="APPROVAL_PROJECT_LOCKED",
@@ -246,11 +301,16 @@ class ApprovalService:
         """_assert_token_project_scope 的布尔版本，供列表 / 可见性判断使用（绝不抛异常）。"""
         if not self._is_scoped_token(user):
             return True
-        target = self._row_project_id(approval)
-        if not is_token_project_allowed(user, target):
+        projects = self._token_access_projects(
+            approval, user, allow_source_for_requester=True
+        )
+        if not projects:
+            return True
+        allowed = [pid for pid in projects if is_token_project_allowed(user, pid)]
+        if not allowed:
             return False
         bound = user.project_id
-        return bound is None or target is None or int(target) == int(bound)
+        return bound is None or any(int(pid) == int(bound) for pid in allowed)
 
     def _token_scope_condition(
         self, user: CurrentUser
@@ -274,6 +334,17 @@ class ApprovalService:
                 ApprovalRequest.target_project_id.is_(None),
                 ApprovalRequest.source_project_id.in_(project_ids),
             ),
+            # A-05：申请人本人的跨项目 CASE 流转列表（outgoing）同时认可源项目范围。
+            and_(
+                ApprovalRequest.requested_by_id == user.id,
+                ApprovalRequest.kind.in_(
+                    [
+                        ApprovalKind.CASE_PROMOTION.value,
+                        ApprovalKind.CASE_TRANSFER.value,
+                    ]
+                ),
+                ApprovalRequest.source_project_id.in_(project_ids),
+            ),
         )
 
     async def _domain_permissions(
@@ -291,11 +362,13 @@ class ApprovalService:
     ) -> bool:
         kind = str(approval.kind)
         if kind == ApprovalKind.ASSET_PUBLISH.value:
-            return (
-                approval.target_domain_id is not None
-                and await can_manage_domain_assets(
-                    db, user, int(approval.target_domain_id)
-                )
+            if approval.target_domain_id is None:
+                return False
+            domain = await db.get(AgentDomain, int(approval.target_domain_id))
+            if domain is None or not domain.is_active:
+                return False
+            return await can_manage_domain_assets(
+                db, user, int(approval.target_domain_id)
             )
         if kind == ApprovalKind.ASSET_PROMOTE_PLATFORM.value:
             return is_platform_admin(user)
@@ -376,15 +449,30 @@ class ApprovalService:
             approval.target_project_id,
             approval.source_project_id,
         ):
-            if project_id is not None:
-                project = await db.get(Project, int(project_id))
-                if project is not None:
-                    return project
+            if project_id is None:
+                continue
+            project = (
+                await db.execute(
+                    select(Project)
+                    .where(Project.id == int(project_id))
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if project is None or not project.is_active:
+                continue
+            domain = await db.get(AgentDomain, int(project.domain_id))
+            if domain is not None and domain.is_active:
+                return project
         domain_id = approval.target_domain_id or approval.source_domain_id
         if domain_id is not None:
             return await db.scalar(
                 select(Project)
-                .where(Project.domain_id == int(domain_id), Project.is_active.is_(True))
+                .join(AgentDomain, AgentDomain.id == Project.domain_id)
+                .where(
+                    Project.domain_id == int(domain_id),
+                    Project.is_active.is_(True),
+                    AgentDomain.is_active.is_(True),
+                )
                 .order_by(Project.stage.desc(), Project.id)
                 .limit(1)
             )
@@ -481,6 +569,21 @@ class ApprovalService:
                 rows = await submit_existing(
                     session, kind=kind, payload=payload, user=user, project=project
                 )
+                # A-05：submit_existing 同样校验源项目在令牌项目范围内，
+                # 避免越出令牌绑定项目提交后形成不可见 / 不可撤回的审批单。
+                if self._is_scoped_token(user):
+                    for row in rows or []:
+                        source_project_id = (
+                            row.source_project_id
+                            if row.source_project_id is not None
+                            else self._row_project_id(row)
+                        )
+                        try:
+                            assert_token_project_access(user, source_project_id)
+                        except HTTPException as exc:
+                            raise ForbiddenError(
+                                str(exc.detail), code="APPROVAL_PROJECT_LOCKED"
+                            ) from exc
                 for row in rows or []:
                     await self._notify_submitted(row, user)
                 return list(rows or [])
@@ -1495,6 +1598,36 @@ class ApprovalService:
                     result = await handler.execute(
                         session, row, reviewer=user, action=action
                     )
+            except ApprovalSourceStaleError as exc:
+                # A-03：执行期持锁复核发现源对象漂移：回滚任何未提交副作用，将审批单原子置为 STALE。
+                await session.rollback()
+                row = await self._load(session, int(approval_id), for_update=True)
+                if row.status == ApprovalStatus.PENDING.value:
+                    if row.category == ApprovalCategory.CASE.value:
+                        await self._mark_case_stale_atomically(session, row)
+                    else:
+                        await self._transition_status(
+                            session,
+                            row,
+                            from_statuses=(ApprovalStatus.PENDING.value,),
+                            new_status=ApprovalStatus.STALE.value,
+                        )
+                    await self._audit(
+                        session,
+                        row,
+                        user,
+                        "approval.stale",
+                        detail={
+                            "kind": row.kind,
+                            "approval_id": int(row.id),
+                            "source_drift_on_execute": True,
+                        },
+                    )
+                    await session.commit()
+                    await session.refresh(row)
+                    await self._notify_decided(row, user, "stale")
+                    raise ConflictError(str(exc.message)) from None
+                raise ConflictError(str(exc.message)) from None
             except AppError as exc:
                 # P2-02：CASE_* 领域服务抛出的 AppError 也必须落 last_error + 审计。
                 await self._record_execute_failure(session, int(row.id), exc)
@@ -1901,7 +2034,10 @@ class ApprovalService:
             await self._prelock_candidate_for_approval(session, row)
             row = await self._load(session, approval_id, for_update=True)
             # R1-A05：先做令牌项目范围与申请人资格校验，再校验状态。
-            self._assert_token_project_scope(row, user)
+            # A-05：撤回仅由申请人本人发起，跨项目 CASE 流转同时认可源项目令牌范围。
+            self._assert_token_project_scope(
+                row, user, allow_source_for_requester=True
+            )
             # R1-D02：撤回语义仅限申请人本人（requested_by_id == user.id），
             # 管理员处理他人申请统一走 reject（原因必填），与 _serialize actions / 前端 UI 一致。
             if row.requested_by_id is None or int(row.requested_by_id) != int(user.id):
@@ -1957,6 +2093,10 @@ class ApprovalService:
         self, session: AsyncSession, row: ApprovalRequest, user: CurrentUser
     ) -> Any:
         """按 kind 重新执行 Handler 的提交前校验并生成最新快照。"""
+        # A-04：停用项目 / 业务域产生的 STALE 审批禁止通过重提复活。
+        reason = await inactive_scope_reason(session, row)
+        if reason is not None:
+            raise ConflictError(f"{reason}，审批单不能重新提交")
         detail = row.detail_json if isinstance(row.detail_json, dict) else {}
         kind = str(row.kind)
         payload: dict[str, Any] | None
@@ -2076,13 +2216,20 @@ class ApprovalService:
                 )
             row = await self._load(session, approval_id, for_update=True)
             # R1-A05：先做令牌项目范围与申请人资格校验，再校验状态。
-            self._assert_token_project_scope(row, user)
+            # A-05：重提仅申请人本人，跨项目 CASE 流转同时认可源项目令牌范围。
+            self._assert_token_project_scope(
+                row, user, allow_source_for_requester=True
+            )
             # R2-D01：与 withdraw 对齐，重提语义仅限申请人本人（requested_by_id == user.id），
             # 管理员处理他人申请统一走 reject / request_changes，与 _serialize / UI 一致。
             if row.requested_by_id is None or int(row.requested_by_id) != int(user.id):
                 raise ForbiddenError("仅申请人可以重新提交")
             if row.status not in APPROVAL_RESUBMITTABLE_STATUSES:
                 raise ConflictError("仅退回修改或 STALE 的审批单可以重新提交")
+            # A-04：停用项目 / 业务域产生的 STALE 审批禁止重提复活。
+            inactive_reason = await inactive_scope_reason(session, row)
+            if inactive_reason is not None:
+                raise ConflictError(f"{inactive_reason}，审批单不能重新提交")
             draft = await self._refresh_draft_for_resubmit(session, row, user)
             new_dedupe = (getattr(draft, "dedupe_key", None) or row.dedupe_key) if draft is not None else row.dedupe_key
             if new_dedupe:

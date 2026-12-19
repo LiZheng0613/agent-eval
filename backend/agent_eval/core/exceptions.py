@@ -28,6 +28,13 @@ class ConflictError(AppError):
         super().__init__(message, code="CONFLICT", status_code=409)
 
 
+class ApprovalSourceStaleError(ConflictError):
+    """审批执行持源行锁复核发现漂移：外层应将审批单置为 STALE 并返回 409。"""
+
+    def __init__(self, message: str = "源资产版本或摘要已漂移，审批单已置为 STALE"):
+        super().__init__(message)
+
+
 class ValidationError(AppError):
     def __init__(self, message: str = "参数校验失败"):
         super().__init__(message, code="VALIDATION_ERROR", status_code=422)

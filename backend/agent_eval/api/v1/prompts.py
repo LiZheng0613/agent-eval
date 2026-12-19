@@ -674,6 +674,20 @@ async def publish_template_to_domain(
         )
         if target is None:
             raise ConflictError("业务域共享 Prompt 并发变更，请刷新后重试")
+        # B-04：直办发布与审批发布保持同一口径——同编码 / 血缘父模板的 template_type
+        # 不一致时必须 409 引导 Fork 新编码，绝不静默把目标类型与内容分裂。
+        source_template_type = str(getattr(source, "template_type", "") or "").upper()
+        target_template_type = str(getattr(target, "template_type", "") or "").upper()
+        if (
+            source_template_type
+            and target_template_type
+            and source_template_type != target_template_type
+        ):
+            raise ConflictError(
+                "业务域已存在模板类型不同的共享 Prompt"
+                f"（目标类型 {target_template_type}，源类型 {source_template_type}），"
+                "请 Fork 新编码后发布"
+            )
 
     source_ver = await _get_publish_version(
         db, source, source.current_version, project, user

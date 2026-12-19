@@ -1437,8 +1437,10 @@ async def update_user(
         include_active_admins=bool(status_requires_guard and pre_target_is_admin),
     )
     target_is_admin = await _is_system_admin(db, user.id)
-    if status_requires_guard and target_is_admin and not pre_target_is_admin:
+    if target_is_admin and not pre_target_is_admin:
         raise ConflictError("账号管理员角色已变更，请刷新后重试")
+    # A-11：update_user 所有路径（含 profile-only）锁后统一复核平台层级与管理员身份。
+    await _ensure_can_manage_target_user(db, actor, user.id)
     before = {
         "display_name": user.display_name,
         "email": user.email,
@@ -1615,8 +1617,14 @@ async def reset_password(
 ) -> str:
     user = await get_user(db, user_id)
     await _ensure_can_manage_target_user(db, actor, user.id)
+    pre_target_is_admin = await _is_system_admin(db, user.id)
     # A1-06：先锁用户行，再更新密码并吊销 Token（User → Token）。
     await _lock_user_rows_for_update(db, [int(user.id)])
+    # A-11：锁后复核平台管理员身份与层级，防止并发晋升管理员后仍被低权限操作者重置密码。
+    target_is_admin = await _is_system_admin(db, user.id)
+    if target_is_admin and not pre_target_is_admin:
+        raise ConflictError("账号管理员角色已变更，请刷新后重试")
+    await _ensure_can_manage_target_user(db, actor, user.id)
     temp = _generate_temp_password()
     user.password_hash = await hash_password_async(temp)
     user.must_change_password = True
@@ -1634,6 +1642,12 @@ async def reset_password(
             .values(revoked_at=now())
         )
     ).rowcount
+    # A-09：改密同事务吊销该用户签发的全部未失效邀请码（免审批 bearer 授权必须同步收回）。
+    from agent_eval.services.workspaces.onboarding import revoke_invites_created_by
+
+    revoked_invites = await revoke_invites_created_by(
+        db, user_id=int(user.id), reason="password_changed", all_scopes=True
+    )
     add_audit(
         db,
         actor=actor,
@@ -1641,7 +1655,10 @@ async def reset_password(
         action="user.reset_password",
         resource="user",
         resource_id=user.id,
-        detail={"revoked_tokens": int(revoked_tokens or 0)},
+        detail={
+            "revoked_tokens": int(revoked_tokens or 0),
+            "revoked_invites": int(revoked_invites or 0),
+        },
         ip=ip,
         user_agent=user_agent,
         method="POST",
@@ -1681,8 +1698,14 @@ async def unlock_user(
 ) -> SysUser:
     user = await get_user(db, user_id)
     await _ensure_can_manage_target_user(db, actor, user.id)
+    pre_target_is_admin = await _is_system_admin(db, user.id)
     # 统一先锁并刷新 SysUser 行，避免并发停用（DISABLED）被解锁 TOCTOU 复活。
     await _lock_user_rows_for_update(db, [int(user.id)])
+    # A-11：锁后复核平台管理员身份与层级，防止并发晋升后低权限操作者继续解锁。
+    target_is_admin = await _is_system_admin(db, user.id)
+    if target_is_admin and not pre_target_is_admin:
+        raise ConflictError("账号管理员角色已变更，请刷新后重试")
+    await _ensure_can_manage_target_user(db, actor, user.id)
     if user.status == UserStatus.DISABLED.value:
         # 解锁只恢复「锁定」语义；禁用是管理员的明确处置，需走「编辑账号
         # 状态」恢复，不能被解锁接口绕过复活。
@@ -1767,6 +1790,12 @@ async def change_password(
             .values(revoked_at=now())
         )
     ).rowcount
+    # A-09：自行改密与管理员重置同口径，同事务吊销该用户签发的全部未失效邀请码。
+    from agent_eval.services.workspaces.onboarding import revoke_invites_created_by
+
+    revoked_invites = await revoke_invites_created_by(
+        db, user_id=int(user.id), reason="password_changed", all_scopes=True
+    )
     add_audit(
         db,
         actor=actor,
@@ -1774,7 +1803,10 @@ async def change_password(
         action="auth.change_password",
         resource="auth",
         resource_id=user.id,
-        detail={"revoked_tokens": int(revoked_tokens or 0)},
+        detail={
+            "revoked_tokens": int(revoked_tokens or 0),
+            "revoked_invites": int(revoked_invites or 0),
+        },
         ip=ip,
         user_agent=user_agent,
         method="POST",
@@ -2309,25 +2341,35 @@ async def role_reference_summary(db: AsyncSession, role_id: int) -> dict[str, in
     ).scalar_one()
     invites = (
         await db.execute(
-            select(func.count()).select_from(ProjectInvite).where(
-                ProjectInvite.role_id == role_id, ProjectInvite.revoked_at.is_(None)
-            )
-        )
-    ).scalar_one()
-    pending_requests = (
-        await db.execute(
-            select(func.count()).select_from(ApprovalRequest).where(
-                ApprovalRequest.status == "PENDING",
-                ApprovalRequest.category == "ACCESS",
+            select(func.count())
+            .select_from(ProjectInvite)
+            .where(
+                ProjectInvite.role_id == role_id,
+                ProjectInvite.revoked_at.is_(None),
                 or_(
-                    ApprovalRequest.detail_json["requested_role_id"].as_integer()
-                    == role_id,
-                    ApprovalRequest.detail_json["approved_role_id"].as_integer()
-                    == role_id,
+                    ProjectInvite.expires_at.is_(None),
+                    ProjectInvite.expires_at > now(),
                 ),
             )
         )
     ).scalar_one()
+    # A-06：平台管理员无项目/域上下文时普通 RLS 会隐藏他人的 PENDING 审批单，
+    # 必须在受控 bypass 内统计全部待处理 ACCESS 引用，避免误删仍被审批引用的角色。
+    async with temporary_bypass_rls(db):
+        pending_requests = (
+            await db.execute(
+                select(func.count()).select_from(ApprovalRequest).where(
+                    ApprovalRequest.status == "PENDING",
+                    ApprovalRequest.category == "ACCESS",
+                    or_(
+                        ApprovalRequest.detail_json["requested_role_id"].as_integer()
+                        == role_id,
+                        ApprovalRequest.detail_json["approved_role_id"].as_integer()
+                        == role_id,
+                    ),
+                )
+            )
+        ).scalar_one()
     return {
         "platform_users": int(platform_users),
         "domain_members": int(domain_members),
@@ -2360,7 +2402,26 @@ async def delete_role(
             + ", ".join(f"{key}={value}" for key, value in references.items() if value)
         )
     await db.execute(delete(sys_role_permission).where(sys_role_permission.c.role_id == role.id))
+    # A-06：活跃邀请已在引用检查中阻断 409；确认无活跃引用后清理已撤销/已过期的历史邀请，
+    # 避免历史 ProjectInvite 的 RESTRICT 外键让自定义角色永远无法删除。
+    await db.execute(
+        delete(ProjectInvite).where(
+            ProjectInvite.role_id == role.id,
+            or_(
+                ProjectInvite.revoked_at.is_not(None),
+                and_(
+                    ProjectInvite.expires_at.is_not(None),
+                    ProjectInvite.expires_at <= now(),
+                ),
+            ),
+        )
+    )
     await db.delete(role)
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError("角色仍被引用，不能删除") from exc
     add_audit(
         db,
         actor=actor,
@@ -2374,7 +2435,11 @@ async def delete_role(
         path=path,
         status_code=204,
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError("角色仍被引用，不能删除") from exc
     await read_cache.bump_epoch("roles", "global")
 
 
