@@ -229,7 +229,7 @@ def build_turn_expected_text(
     _append_turn_expectation_parts(parts, turn, turn_index=turn_index)
     session_expected = snapshot.get("session_expected") or {}
     if isinstance(session_expected, dict):
-        session_prefix = "会话级最终预期（必检）" if is_last_turn else "会话级预期（背景参考，非本轮必检）"
+        session_prefix = "会话级最终预期（必检）" if is_last_turn else "会话级预期（背景参考）"
         session_rules_prefix = (
             "会话级最终规则（必检）" if is_last_turn else "会话级规则（背景参考）"
         )
@@ -459,12 +459,12 @@ def build_turn_judge_variables(
     )
     case_type = str(snapshot.get("case_type") or "STATIC_MULTI")
     raw_max_turns = snapshot.get("max_turns")
-    if raw_max_turns:
-        effective_max_turns = int(raw_max_turns)
-    elif case_type == "STATIC_MULTI":
+    if case_type == "STATIC_MULTI":
         effective_max_turns = (
             len(snapshot.get("turns") or []) or len(turn_records) or 1
         )
+    elif raw_max_turns:
+        effective_max_turns = int(raw_max_turns)
     else:
         effective_max_turns = 1
     first_query = next(

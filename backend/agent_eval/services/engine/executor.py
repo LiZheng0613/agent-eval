@@ -2337,7 +2337,8 @@ class CaseExecutor:
             _redact_judge_outcome(judge, secrets) for judge in outcome.judges
         ]
         redacted_turn_grades = [
-            _redact_turn_grade(grade, secrets) for grade in outcome.turn_grades
+            _redact_turn_grade(grade, secrets)
+            for grade in (getattr(outcome, "turn_grades", None) or [])
         ]
         # AUDIT-006：终态行锁内只做围栏复核与 DB 列写入；冷盘收口写盘与 Redis epoch
         # 刷新全部移到提交之后，行锁不再被压缩 / fsync 或 Redis 往返拖住。

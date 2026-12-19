@@ -23,8 +23,9 @@ NEW_MIGRATION = BACKEND_ROOT / "migrations" / "versions" / "c3f7a9e1d5b2_add_cla
 # MCP reveal: o1j2k3l4m5n6 token ciphertext
 # Triage: q3l4m5n6o7p8 / r4m5n6o7p8q9 处理视图索引
 # ORM sync: s5n6o7p8q9r0 注释与 server default 对齐（alembic check 归零）
-HEAD_REVISION = "s5n6o7p8q9r0"
-HEAD_PARENT = "r4m5n6o7p8q9"
+# Turn-level grading: t6o7p8q9r0s1 静态多轮逐轮判分列（turn_trace / judge_result）
+HEAD_REVISION = "t6o7p8q9r0s1"
+HEAD_PARENT = "s5n6o7p8q9r0"
 
 
 def _script() -> ScriptDirectory:
