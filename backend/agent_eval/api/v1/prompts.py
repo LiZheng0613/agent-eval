@@ -1379,6 +1379,34 @@ async def _collect_sandbox_secret_values(
     return values
 
 
+async def _collect_sandbox_env_variables(
+    db: AsyncSession, record: ExecutionRecord
+) -> dict[str, str]:
+    """加载历史执行所绑定环境的变量池，供裁判沙盒回放还原变量上下文。"""
+    if record.environment_id is None:
+        return {}
+    env = (
+        await db.execute(
+            select(Environment)
+            .options(selectinload(Environment.variables))
+            .where(Environment.id == record.environment_id)
+        )
+    ).scalar_one_or_none()
+    if env is None:
+        return {}
+    try:
+        from agent_eval.services.adapter.target_api import EnvContext
+
+        return dict(EnvContext.from_orm(env).variables)
+    except Exception as exc:
+        logger.warning(
+            "沙盒回放加载环境变量失败 env=%s error=%s",
+            env.id,
+            type(exc).__name__,
+        )
+        return {}
+
+
 async def _build_sandbox_variables(
     db: AsyncSession, payload: SandboxRequest
 ) -> dict[str, Any]:
@@ -1392,6 +1420,7 @@ async def _build_sandbox_variables(
         if record is None:
             raise NotFoundError("历史执行快照不存在")
         secrets = await _collect_sandbox_secret_values(db, record)
+        env_variables = await _collect_sandbox_env_variables(db, record)
         turns = [
             redact_secrets(
                 {
@@ -1410,6 +1439,7 @@ async def _build_sandbox_variables(
                 record.case_snapshot or {},
                 turns,
                 record.termination_status or "COMPLETED",
+                env_variables=env_variables,
             )
         elif payload.mode == "SELF_CHECK":
             snapshot = record.case_snapshot or {}

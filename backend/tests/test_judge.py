@@ -13,6 +13,7 @@ from agent_eval.services.engine.judge import (
     DIMENSION_MAX,
     JudgeOutcome,
     _judge_one,
+    build_judge_variables,
     coerce_judgement,
     run_judges,
 )
@@ -34,6 +35,31 @@ def _data(**overrides: Any) -> dict[str, Any]:
     }
     base.update(overrides)
     return base
+
+
+def test_build_judge_variables_merges_environment_context() -> None:
+    """裁判变量上下文必须合并环境变量池（全局配置），用例请求变量同名优先。"""
+    import json
+
+    variables = build_judge_variables(
+        {
+            "case_type": "SINGLE",
+            "name": "环境变量上下文",
+            "request_variables": {"region": "case-region", "phone": "13800138000"},
+        },
+        [{"turn_index": 1, "query": "查账单", "final_answer": "已查询"}],
+        "COMPLETED",
+        env_variables={
+            "region": "env-region",
+            "judge_rule": "严格按口径核对金额",
+        },
+    )
+    merged = json.loads(variables["request_variables"])
+    assert merged["region"] == "case-region"
+    assert merged["phone"] == "13800138000"
+    assert merged["judge_rule"] == "严格按口径核对金额"
+    assert variables["judge_rule"] == "严格按口径核对金额"
+    assert variables["region"] == "case-region"
 
 
 def test_normal_judgement() -> None:

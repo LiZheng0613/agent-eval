@@ -1165,7 +1165,10 @@ class CaseExecutor:
             return self._mark_empty_answer_outcome(base)
 
         variables = build_judge_variables(
-            snapshot, conversation.records, conversation.termination
+            snapshot,
+            conversation.records,
+            conversation.termination,
+            env_variables=ctx.env.variables,
         )
         aggregate, outcomes = await run_judges(
             models=ctx.judge_models,
@@ -1256,7 +1259,10 @@ class CaseExecutor:
         outcomes: list[JudgeOutcome] = []
         try:
             variables = build_judge_variables(
-                snapshot, conversation.records, conversation.termination
+                snapshot,
+                conversation.records,
+                conversation.termination,
+                env_variables=ctx.env.variables,
             )
             quality, outcomes = await run_judges(
                 models=ctx.judge_models,

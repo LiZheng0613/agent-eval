@@ -106,16 +106,46 @@ def build_expected_text(snapshot: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _merge_context_variables(
+    snapshot: dict[str, Any],
+    env_variables: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """合并裁判可见的变量上下文（环境变量池 < 用例 request_variables）。
+
+    执行环境上配置的变量池是该环境下所有用例共享的全局变量（全局覆盖配置入口），
+    用例自身的 request_variables 优先级更高，同名键覆盖环境池值。这里返回合并后的
+    完整上下文，既用于 ``{{request_variables}}`` JSON 输出，也作为扁平变量暴露给
+    自定义裁判模板（如 ``{{ MY_RULE }}``）。
+    """
+    merged: dict[str, Any] = {}
+    if isinstance(env_variables, dict):
+        merged.update(
+            {str(key): value for key, value in env_variables.items() if str(key)}
+        )
+    case_vars = snapshot.get("request_variables")
+    if isinstance(case_vars, dict):
+        merged.update(
+            {str(key): value for key, value in case_vars.items() if str(key)}
+        )
+    return merged
+
+
 def build_judge_variables(
     snapshot: dict[str, Any],
     turn_records: list[dict[str, Any]],
     termination_status: str,
+    *,
+    env_variables: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构造裁判模板变量。
 
     P1-04：裁判模型是第三方 LLM，绝不能在 Prompt 中看到用户系统回显的运行期
     Token / 静态模板凭据。这里在源头用当前执行密钥全集脱敏对话历史、白盒数据
     与预期口径，``_finalize`` 落库前仍会再做一次纵深脱敏。
+
+    环境变量上下文：执行环境变量池（全局配置）与用例 ``request_variables``
+    按「用例优先、环境池兜底」合并后注入裁判上下文，避免裁判忽略环境变量
+    导致全局配置/全局覆盖不生效。
     """
     secrets: set[str] = set(current_secret_values_var.get())
     history: list[dict[str, str]] = []
@@ -167,8 +197,8 @@ def build_judge_variables(
         "",
     )
     case_tags = snapshot.get("tags") or []
-    req_vars = snapshot.get("request_variables")
-    return {
+    context_vars = _merge_context_variables(snapshot, env_variables)
+    variables = {
         "case_type": case_type,
         "case_name": str(snapshot.get("name") or ""),
         "case_code": str(snapshot.get("code") or ""),
@@ -180,9 +210,9 @@ def build_judge_variables(
             str(snapshot.get("persona_description") or ""), secrets
         ),
         "request_variables": redact_secrets(
-            json.dumps(req_vars, ensure_ascii=False, default=str), secrets
+            json.dumps(context_vars, ensure_ascii=False, default=str), secrets
         )
-        if req_vars
+        if context_vars
         else "{}",
         "chat_history": format_history(history, style="text"),
         "raw_db_data": redact_secrets(
@@ -195,6 +225,16 @@ def build_judge_variables(
         "max_turns": effective_max_turns,
         "termination_status": termination_status,
     }
+    # 扁平变量上下文：允许自定义裁判模板直接引用 {{ KEY }}（含环境变量池与用例变量）。
+    # 内置裁判变量优先级更高，避免环境/用例变量意外覆盖 chat_history 等核心字段。
+    for key, value in context_vars.items():
+        if (
+            key not in variables
+            and key.isidentifier()
+            and not key.startswith("_")
+        ):
+            variables[key] = redact_secrets(value, secrets)
+    return variables
 
 
 def _clamp(value: float, low: float, high: float) -> float:
