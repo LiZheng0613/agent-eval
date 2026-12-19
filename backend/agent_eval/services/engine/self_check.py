@@ -179,8 +179,10 @@ def format_judge_reasons(
         tag_text = (
             "（错误标签：" + "、".join(str(tag) for tag in tags) + "）" if tags else ""
         )
+        turn_index = getattr(judge, "turn_index", None)
+        turn_part = f"T{turn_index}·" if turn_index is not None else ""
         parts.append(
-            f"【{judge_label}·{name}】{score} 分，{verdict}{tag_text}\n"
+            f"【{judge_label}·{turn_part}{name}】{score} 分，{verdict}{tag_text}\n"
             f"归因说明：{reason or '（未给出）'}"
         )
 

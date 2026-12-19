@@ -317,8 +317,10 @@ def _evidence(text: str, needle: str, window: int = 40) -> str:
     return text[start:end].replace("\n", " ")
 
 
-def merge_rule_results(results: list[RuleResult]) -> RuleResult:
-    """合并多轮规则校验结果。"""
+def merge_rule_results(
+    results: list[RuleResult], *, session_result: RuleResult | None = None
+) -> RuleResult:
+    """合并多轮规则校验结果（可按需追加会话级跨轮规则）。"""
     merged = RuleResult()
     for index, item in enumerate(results, start=1):
         for check in item.checks:
@@ -336,6 +338,26 @@ def merge_rule_results(results: list[RuleResult]) -> RuleResult:
                 )
             )
         for key, values in item.extracted.items():
+            merged.extracted.setdefault(key, [])
+            merged.extracted[key].extend(
+                value for value in values if value not in merged.extracted[key]
+            )
+    if session_result is not None:
+        for check in session_result.checks:
+            merged.checks.append(
+                RuleCheck(
+                    type=check.type,
+                    label=f"会话级 · {check.label}",
+                    expected=check.expected,
+                    actual=check.actual,
+                    passed=check.passed,
+                    evidence=check.evidence,
+                    mode=check.mode,
+                    bound_name=check.bound_name,
+                    reason=check.reason,
+                )
+            )
+        for key, values in session_result.extracted.items():
             merged.extracted.setdefault(key, [])
             merged.extracted[key].extend(
                 value for value in values if value not in merged.extracted[key]
