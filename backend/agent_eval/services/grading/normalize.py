@@ -237,9 +237,15 @@ def normalize_text(text: str | None) -> str:
     """
     if not text:
         return ""
+    raw_str = str(text)
     chars: list[str] = []
-    for char in str(text):
-        folded = _fold_char(char)
+    for index, char in enumerate(raw_str):
+        if char in _NUMERIC_SIGN_CHARS and _is_unary_sign_at(raw_str, index):
+            # R-02：一元负号位置的 Unicode 数学负号/破折号统一折为 ASCII '-'，
+            # 保持与标量/数值 token 路径同口径，且不破坏普通中文破折号分隔符语义。
+            folded = "-"
+        else:
+            folded = _fold_char(char)
         if _is_ignorable_char(folded):
             continue
         chars.append(folded)
@@ -394,6 +400,28 @@ def candidate_in(candidate: str, normalized_text: str, *, raw_text: str | None =
         if "," in token_text:
             return _token_boundary_match(token_text.replace(",", ""), candidate.lower())
         return False
+    if raw_text is not None and (
+        (candidate.startswith("-") and candidate[1:2].isdigit())
+        or (candidate[:1].isascii() and candidate[:1].isdigit())
+    ):
+        indexed_text, index_map = _normalize_with_index(raw_text)
+        start = 0
+        while True:
+            index = indexed_text.find(candidate, start)
+            if index < 0:
+                return False
+            if not _numeric_text_boundary_ok(indexed_text, index, candidate):
+                start = index + 1
+                continue
+            raw_index = index_map[index] if index_map else 0
+            if candidate.startswith("-") and candidate[1:2].isdigit():
+                if not _is_unary_sign_at(raw_text, raw_index):
+                    start = index + 1
+                    continue
+            elif _has_unary_sign_before(raw_text, raw_index):
+                start = index + 1
+                continue
+            return True
     start = 0
     while True:
         index = normalized_text.find(candidate, start)
@@ -519,12 +547,16 @@ def _normalize_with_index(text: str) -> tuple[str, list[int]]:
     R4-A03 / R5-A10：待匹配文本与目标词必须使用同一归一化基座，同时否定守卫
     基于去分隔符后的紧邻前缀匹配。
     """
+    raw_str = str(text or "")
     chars: list[str] = []
     index_map: list[int] = []
-    for index, char in enumerate(str(text or "")):
-        # 与 normalize_text 同口径：先 NFKC 折叠再判可忽略，避免全角 ．/－/＿/％/＠/＃
-        # 在折叠前被丢弃导致 MustNot 绕过或 set/text 漏判。
-        folded = _fold_char(char)
+    for index, char in enumerate(raw_str):
+        # 与 normalize_text 同口径：一元负号先折为 ASCII '-'，其余字符先 NFKC 折叠
+        # 再判可忽略，避免全角 ．/－/＿/％/＠/＃ 或 U+2212/em dash 负号丢失。
+        if char in _NUMERIC_SIGN_CHARS and _is_unary_sign_at(raw_str, index):
+            folded = "-"
+        else:
+            folded = _fold_char(char)
         if _is_ignorable_char(folded):
             continue
         lowered = folded.lower()
@@ -724,7 +756,13 @@ def contains_any_unnegated(
             # SR-08：否定前缀映射回原文并在分句/换行标点处截断，
             # 既支持词内空格 / 复合否定 / 双重否定，又禁止跨句误判否定。
             raw_index = index_map[index] if index_map else 0
-            if (
+            if norm_term.startswith("-") and norm_term[1:2].isdigit():
+                # R-01：带单位/百分号的负向期望词同样要求真正一元负号位置，
+                # 防止 "10-20元" / Markdown 列表 "- 100元" 被误判为负数。
+                if not _is_unary_sign_at(raw, raw_index):
+                    start = index + 1
+                    continue
+            elif (
                 norm_term[:1].isdigit()
                 and _has_unary_sign_before(raw, raw_index)
             ):

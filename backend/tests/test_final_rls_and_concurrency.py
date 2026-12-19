@@ -44,7 +44,7 @@ from agent_eval.core.context import (
 )
 from agent_eval.core.control_store import control_store
 from agent_eval.core.event_bus import event_bus
-from agent_eval.core.exceptions import ConflictError
+from agent_eval.core.exceptions import ConflictError, NotFoundError
 from agent_eval.core.permissions import ALL_PERMISSION_CODES, PLATFORM_PERMISSION_CODES
 from agent_eval.core.security import decode_access_token, hash_api_token
 from agent_eval.db.base import now as db_now
@@ -2092,7 +2092,8 @@ async def test_a1_06_project_and_domain_deactivation_vs_member_change_concurrenc
                 workspaces_api, "lock_project_row_for_update", original_ws_lock
             )
         assert not isinstance(deact_result, BaseException), repr(deact_result)
-        assert not isinstance(member_result, BaseException), repr(member_result)
+        # A-01：项目停用先提交并释放锁后，并发成员降权锁后重读项目已停用并干净拒绝（无死锁、不写停用项目）。
+        assert isinstance(member_result, NotFoundError), repr(member_result)
         async with open_bypass_session() as db:
             project_row = await db.get(Project, dev_id)
             member_row = await db.get(ProjectMember, member_id)
@@ -2276,7 +2277,8 @@ async def test_a1_06_project_and_domain_deactivation_vs_member_change_concurrenc
                 original_lock_domain,
             )
         assert not isinstance(dom_result, BaseException), repr(dom_result)
-        assert not isinstance(dom_member_result, BaseException), repr(
+        # A-01：业务域停用先提交并释放锁后，并发域成员变更锁后重读域已停用并干净拒绝（无死锁、不写停用域）。
+        assert isinstance(dom_member_result, NotFoundError), repr(
             dom_member_result
         )
         async with open_bypass_session() as db:
@@ -2293,7 +2295,8 @@ async def test_a1_06_project_and_domain_deactivation_vs_member_change_concurrenc
             user_token2 = await db.get(SysApiToken, token_ids[-1])
             assert dom_row is not None and dom_row.is_active is False
             assert dom_member is not None
-            assert int(dom_member.role_id) == int(dom_viewer_role.id)
+            # 域已停用，并发成员降权被安全拒绝，成员角色保持原值未被改写。
+            assert int(dom_member.role_id) == int(dom_owner_role.id)
             assert approval2_row is not None and approval2_row.status == "STALE"
             assert invite2_row is not None and invite2_row.revoked_at is not None
             assert project_token2 is not None and project_token2.revoked_at is not None

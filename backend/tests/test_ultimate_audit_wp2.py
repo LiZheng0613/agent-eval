@@ -1247,3 +1247,60 @@ async def test_wp4_c02_historical_team_prefix_must_match_domain_and_stage(
         finally:
             path.unlink(missing_ok=True)
     _ = tmp_path
+
+
+def test_r01_r02_negative_unit_terms_enforce_unary_sign_and_unicode_minus() -> None:
+    """R-01/R-02：带单位/百分号负向词在集合/文本/禁用词路径均执行一元负号与 Unicode 负号归一。"""
+    from agent_eval.services.grading.normalize import contains_any
+
+    # R-01：范围与 Markdown 列表绝不命中负向带单位期望/禁用词
+    assert contains_any_unnegated("10-20元", ["-20元"]) is None
+    assert contains_any_unnegated("10 - 20%", ["-20%"]) is None
+    assert contains_any_unnegated("问题如下\n- 100元\n- 200元", ["-100元"]) is None
+    assert contains_any("10-20元", ["-20元"]) is None
+    assert contains_any("10 - 20%", ["-20%"]) is None
+    assert contains_any("问题如下\n- 100元\n- 200元", ["-100元"]) is None
+    assert (
+        match_fact(
+            FactAtom(id="s", kind="set", values=["-20元"], value_aliases=[]),
+            "10-20元",
+            [],
+        ).passed
+        is False
+    )
+    assert (
+        match_banned(FactAtom(id="b", kind="text", value="-20元"), "10-20元")
+        is None
+    )
+    assert (
+        match_banned(
+            FactAtom(id="b2", kind="text", value="-100元"),
+            "问题如下\n- 100元\n- 200元",
+        )
+        is None
+    )
+
+    # R-02：Unicode 数学负号 / 全角减号 / em dash 在带单位负向词路径与标量路径同口径命中
+    for sample in ("利润−10元", "利润－10元", "利润—10元"):
+        assert contains_any_unnegated(sample, ["-10元"]) == "-10元"
+        assert contains_any(sample, ["-10元"]) == "-10元"
+        assert (
+            match_fact(
+                FactAtom(id="s2", kind="set", values=["-10元"], value_aliases=[]),
+                sample,
+                [],
+            ).passed
+            is True
+        )
+        assert (
+            match_banned(FactAtom(id="b3", kind="text", value="-10元"), sample)
+            == "-10元"
+        )
+        # 正数期望不得命中真正负数
+        assert contains_any_unnegated(sample, ["10元"]) is None
+        assert contains_any(sample, ["10元"]) is None
+
+    # 普通中文破折号分隔符不受影响
+    assert contains_any_unnegated("含—税", ["含税"]) == "含税"
+    assert contains_any_unnegated("含－税", ["含税"]) == "含税"
+

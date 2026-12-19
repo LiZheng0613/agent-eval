@@ -685,6 +685,45 @@ async def _stale_inflight_approvals(
     return len(rows)
 
 
+async def _trim_user_tokens_for_deactivated_projects(
+    db: AsyncSession,
+    deactivated_project_ids: set[int],
+    *,
+    stamp: datetime,
+) -> tuple[int, int]:
+    """停用项目/业务域时同步收敛 USER 级 PAT 的 allowed_project_ids；清空则吊销。"""
+    if not deactivated_project_ids:
+        return 0, 0
+    user_tokens = (
+        await db.execute(
+            select(SysApiToken)
+            .where(
+                SysApiToken.scope_type == "USER",
+                SysApiToken.revoked_at.is_(None),
+            )
+            .order_by(SysApiToken.id.asc())
+            .with_for_update()
+        )
+    ).scalars().all()
+    trimmed = 0
+    revoked = 0
+    for token in user_tokens:
+        raw_allowed = token.allowed_project_ids
+        if not raw_allowed:
+            continue
+        allowed = [int(item) for item in raw_allowed]
+        remaining = [item for item in allowed if item not in deactivated_project_ids]
+        if len(remaining) == len(allowed):
+            continue
+        token.allowed_project_ids = remaining
+        if remaining:
+            trimmed += 1
+        else:
+            token.revoked_at = stamp
+            revoked += 1
+    return trimmed, revoked
+
+
 async def cascade_project_deactivated(
     db: AsyncSession,
     *,
@@ -712,6 +751,11 @@ async def cascade_project_deactivated(
         stamp = now()
         for token in tokens:
             token.revoked_at = stamp
+        trimmed_user_tokens, revoked_user_tokens = (
+            await _trim_user_tokens_for_deactivated_projects(
+                db, {pid}, stamp=stamp
+            )
+        )
         invites = (
             await db.execute(
                 select(ProjectInvite)
@@ -768,10 +812,11 @@ async def cascade_project_deactivated(
                     "count": len(invites),
                 },
             )
-        if tokens or invites or staled:
+        if tokens or invites or staled or trimmed_user_tokens or revoked_user_tokens:
             await db.flush()
     return {
-        "revoked_tokens": len(tokens),
+        "revoked_tokens": len(tokens) + revoked_user_tokens,
+        "trimmed_tokens": trimmed_user_tokens,
         "revoked_invites": len(invites),
         "staled_approvals": staled,
     }
@@ -820,6 +865,11 @@ async def cascade_domain_deactivated(
         stamp = now()
         for token in tokens:
             token.revoked_at = stamp
+        trimmed_user_tokens, revoked_user_tokens = (
+            await _trim_user_tokens_for_deactivated_projects(
+                db, set(project_ids), stamp=stamp
+            )
+        )
         invite_conditions: list[Any] = [
             and_(
                 ProjectInvite.target_type == "DOMAIN",
@@ -896,10 +946,11 @@ async def cascade_domain_deactivated(
                     "count": len(invites),
                 },
             )
-        if tokens or invites or staled:
+        if tokens or invites or staled or trimmed_user_tokens or revoked_user_tokens:
             await db.flush()
     return {
-        "revoked_tokens": len(tokens),
+        "revoked_tokens": len(tokens) + revoked_user_tokens,
+        "trimmed_tokens": trimmed_user_tokens,
         "revoked_invites": len(invites),
         "staled_approvals": staled,
     }
