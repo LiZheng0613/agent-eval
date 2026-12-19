@@ -275,12 +275,8 @@ const selfSkipReason = computed(() => props.model.selfCheckSkipReason)
 // 通过的用例不展示任何自检相关内容；未通过的执行即使无记录也保留诚实空态
 const executionPassed = computed(() => props.model.executionPassed)
 
-/** 是否轮次级（静态多轮 PER_TURN）裁决模式：不依赖当前轮是否存在 JudgeResult 行 */
+/** 是否轮次级（静态多轮 PER_TURN）裁决模式：依据执行级真实特征，不凭用例类型误判历史数据 */
 const turnScoped = computed(() => {
-  const caseType = String(
-    (props.detail?.case_snapshot as unknown as Record<string, unknown> | undefined)?.case_type ?? '',
-  ).toUpperCase()
-  if (caseType === 'STATIC_MULTI') return true
   const rawJr = props.detail?.judge_result
   const judgeResult =
     rawJr && typeof rawJr === 'object' && !Array.isArray(rawJr)
@@ -291,9 +287,17 @@ const turnScoped = computed(() => {
     rawQuality && typeof rawQuality === 'object' && !Array.isArray(rawQuality)
       ? (rawQuality as Record<string, unknown>)
       : null
-  return (
-    judgeResult?.scoring_scope === 'PER_TURN' || quality?.scoring_scope === 'PER_TURN'
-  )
+  if (judgeResult?.scoring_scope === 'PER_TURN' || quality?.scoring_scope === 'PER_TURN') return true
+  if (props.model.judges.some((judge) => judge.turn_index != null)) return true
+  return props.turns.some((item) => {
+    const turn = item.turn
+    return (
+      turn.judge_score != null ||
+      turn.judge_pass != null ||
+      (turn.dimension_scores != null && Object.keys(turn.dimension_scores).length > 0) ||
+      Boolean(turn.judge_reason)
+    )
+  })
 })
 /** 当前轮次的裁判记录：优先按 turn_index 精确匹配；轮次级模式下缺失时不借用会话级记录。 */
 const turnJudges = computed(() => {

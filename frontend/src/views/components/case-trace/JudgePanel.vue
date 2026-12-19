@@ -345,6 +345,36 @@ const conclusionParts = computed<Array<{ text: string; strong?: boolean }>>(() =
   const overallText = overall.value === null ? '—' : overall.value.toFixed(1)
   if (total === 1) {
     const turn = turns.value[0]
+    const failedSessionNames = sessionRules.value
+      .filter((rule) => !rule.pass)
+      .map((rule) => rule.name)
+    // 单轮/单轨迹会话级规则失败或执行级否决：不得再输出「本轮通过」，须与页头结论一致
+    if (
+      execPassed.value === false &&
+      ((!contractMode && hasFailedSessionRule.value) || turn.verdict === 'pass')
+    ) {
+      const parts: Array<{ text: string; strong?: boolean }> = [{ text: '整通未通过' }]
+      if (overall.value !== null) {
+        parts.push(
+          { text: `：本轮${scoreNoun} ` },
+          { text: `${overallText} / 100`, strong: true },
+        )
+      }
+      if (!contractMode && hasFailedSessionRule.value) {
+        parts.push({
+          text: `；但会话级规则硬校验未通过（${failedSessionNames.join('、')}），整通结论为「未通过」。`,
+        })
+      } else if (terminationLabel.value) {
+        parts.push({
+          text: `；逐轮判定已达线，但执行因${terminationLabel.value}按硬失败否决 pass，整通结论为「未通过」。`,
+        })
+      } else {
+        parts.push({
+          text: '；逐轮判定已达线，但执行级按落库判定为「未通过」，不据单轮结果改写整通结论。',
+        })
+      }
+      return parts
+    }
     if (turn.verdict === 'unknown') {
       return [
         { text: '本轮未判定：' },

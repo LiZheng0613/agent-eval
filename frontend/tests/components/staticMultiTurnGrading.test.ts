@@ -344,6 +344,7 @@ describe('静态多轮逐轮判分前端组件', () => {
           { index: 2, expected_answer: 'T2 期望' },
         ],
       },
+      turns: [makeTurn(1), makeTurn(2)],
       judges: [
         makeJudge(1, {
           model_name: 'Session-Judge',
@@ -524,5 +525,143 @@ describe('静态多轮逐轮判分前端组件', () => {
     expect(wrapper.html()).not.toContain('SESSION-PROMPT-ONLY')
     expect(wrapper.html()).not.toContain('T1-RAW-ONLY')
     expect(wrapper.html()).not.toContain('SESSION-RAW-ONLY')
+  })
+
+  it('JudgePanel：1 轮 STATIC_MULTI 逐轮通过但会话级规则失败时结论为整通未通过', () => {
+    const detail = makeDetail({
+      pass_flag: false,
+      status: 'FAIL',
+      turns_used: 1,
+      case_snapshot: {
+        case_type: 'STATIC_MULTI',
+        turns: [{ index: 1, expected_answer: 'T1 期望' }],
+      },
+      rule_result: {
+        passed: false,
+        checks: [
+          {
+            label: '会话级 · 超套费',
+            passed: false,
+            type: 'amount',
+            expected: '27',
+            actual: '0',
+            reason: '会话级金额未命中',
+          },
+        ],
+      },
+      judge_result: {
+        threshold: 60,
+        pass: false,
+        scoring_scope: 'PER_TURN',
+        turn_count: 1,
+        judge_count: 1,
+      },
+      turns: [
+        makeTurn(1, {
+          judge_score: 94,
+          judge_pass: true,
+          dimension_scores: GOOD_DIMS,
+          judge_reason: 'T1 通过',
+        }),
+      ],
+      judges: [makeJudge(1, { turn_index: 1 })],
+    })
+    const wrapper = mountJudgePanel(detail)
+    const text = wrapper.text()
+    expect(text).toContain('会话级 · 超套费')
+    expect(text).toContain('会话级规则硬校验未通过')
+    expect(text).toContain('整通结论为「未通过」')
+    expect(text).toContain('规则失败 1 条')
+    expect(text).toContain('未通过门槛')
+    expect(text).not.toContain('本轮通过')
+  })
+
+  it('JudgePanel：仅 1 轮轨迹且执行级否决时即使该轮 verdict=pass 也不写成本轮通过', () => {
+    const detail = makeDetail({
+      pass_flag: false,
+      status: 'FAIL',
+      turns_used: 1,
+      termination_status: 'MAX_TURNS_EXCEEDED',
+      turns: [
+        makeTurn(1, {
+          judge_score: 94,
+          judge_pass: true,
+          dimension_scores: GOOD_DIMS,
+          judge_reason: 'T1 通过',
+        }),
+      ],
+      judge_result: {
+        threshold: 60,
+        pass: false,
+        scoring_scope: 'PER_TURN',
+        turn_count: 1,
+        judge_count: 1,
+      },
+      judges: [makeJudge(1, { turn_index: 1 })],
+    })
+    const wrapper = mountJudgePanel(detail)
+    const text = wrapper.text()
+    expect(text).toContain('整通未通过')
+    expect(text).toContain('轮次超限')
+    expect(text).not.toContain('本轮通过')
+  })
+
+  it('TurnDrawer：历史 STATIC_MULTI 会话级执行仍展示会话级裁判 Prompt、原始返回与结论', async () => {
+    const detail = makeDetail({
+      judge_result: {
+        threshold: 60,
+        pass: true,
+        reason: '历史会话级结论',
+        judge_count: 1,
+        turn_count: 2,
+      },
+      turns: [makeTurn(1), makeTurn(2)],
+      judges: [
+        makeJudge(1, {
+          model_name: 'Session-Judge',
+          judge_prompt: 'SESSION-PROMPT-ONLY',
+          raw_response: { marker: 'SESSION-RAW-ONLY' },
+          reason: '历史会话级结论',
+          turn_index: null,
+        }),
+      ],
+    })
+    const model = buildTraceModel(detail as never)
+    expect(model.judges[0].turn_index).toBeNull()
+    const openRows = reactive(new Set<string>())
+    const wrapper = mount(TurnDrawer, {
+      props: {
+        open: true,
+        turn: model.turns[0] as never,
+        turns: model.turns as never,
+        model: model as never,
+        detail: detail as never,
+        section: 'judge',
+        evidTab: 'judge',
+        focusTag: null,
+        openRows,
+        onToggleRow: (key: string) => openRows.add(key),
+      },
+      global: {
+        plugins: [createPinia()],
+        stubs: { teleport: true },
+      },
+    })
+    expect(wrapper.text()).toContain('Session-Judge')
+    expect(wrapper.text()).toContain('会话级结论 · 未拆分到本轮')
+    expect(wrapper.text()).toContain('历史会话级结论')
+    for (const row of wrapper.findAll('.djrow')) await row.trigger('click')
+    await nextTick()
+    expect(wrapper.html()).toContain('SESSION-PROMPT-ONLY')
+    expect(wrapper.html()).toContain('SESSION-RAW-ONLY')
+
+    await wrapper.setProps({ section: 'evid', evidTab: 'judge' })
+    await nextTick()
+    for (const row of wrapper.findAll('.djrow')) await row.trigger('click')
+    await nextTick()
+    expect(wrapper.text()).toContain('执行级 · 整通一次裁决')
+    expect(wrapper.text()).not.toContain('轮次级 · 逐轮裁决')
+    expect(wrapper.html()).toContain('SESSION-PROMPT-ONLY')
+    expect(wrapper.html()).toContain('SESSION-RAW-ONLY')
   })
 })

@@ -362,3 +362,45 @@ test('ANSWER_CONTRACT 多轮中间轮存在规则检查但无轮次级契约时�
   assert.equal(model.turns[0].verdict, 'unknown')
   assert.equal(model.turns[1].verdict, 'pass')
 })
+
+test('ANSWER_CONTRACT 多轮中间轮带 contract_passed/contract_total 仍恒为 unknown', () => {
+  const detail = makeDetail({
+    grading_mode: 'ANSWER_CONTRACT',
+    pass_flag: true,
+    turns: [
+      makeTurn(1, {
+        judge_score: 90,
+        judge_pass: null,
+        dimension_scores: DIMS_GOOD,
+        contract_passed: 3,
+        contract_total: 3,
+        rule_check: {
+          passed: true,
+          checks: [{ label: '中间轮规则', passed: true, type: 'amount' }],
+        },
+      }),
+      makeTurn(2, {
+        judge_score: 92,
+        judge_pass: null,
+        dimension_scores: DIMS_GOOD,
+        contract_passed: 4,
+        contract_total: 4,
+      }),
+    ],
+    judge_result: {
+      mode: 'ANSWER_CONTRACT',
+      passed: true,
+      quality: { total_score: 91, dimension_scores: DIMS_GOOD, judge_count: 1 },
+    },
+    answer_grading: {
+      passed: true,
+      pass_threshold: 60,
+      gates: { safety: true, behavior: true, facts: true, extras: true },
+      total_score: 100,
+    },
+  })
+  const model = buildTraceModel(detail)
+  assert.deepEqual(model.turns[0].contract, { passed: 3, total: 3 })
+  assert.equal(model.turns[0].verdict, 'unknown')
+  assert.equal(model.turns[1].verdict, 'pass')
+})

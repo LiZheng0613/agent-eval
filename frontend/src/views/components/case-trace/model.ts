@@ -749,8 +749,10 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
         verdict = gateOk ? 'unknown' : 'fail'
       }
     } else if (!single && contractMode) {
-      // 契约多轮：质量分不直接判通过/失败；末轮继承执行级契约结论，中间轮无轮次契约保持未判定
-      if (isLast) {
+      // 契约多轮：仅最终答案参与四道闸门，中间轮恒为未判定（忽略逐轮规则与契约字段）
+      if (!isLast) {
+        verdict = 'unknown'
+      } else {
         const execPassed = detail?.pass_flag === true
         if (execPassed) {
           verdict = 'pass'
@@ -759,11 +761,6 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
         } else {
           verdict = 'fail'
         }
-      } else if (contract) {
-        verdict = gateOk ? 'pass' : 'fail'
-      } else {
-        // 契约多轮中间轮没有轮次级契约时恒为未判定，即使存在逐轮规则检查也不臆造 pass
-        verdict = 'unknown'
       }
     } else if (!single && turnJudgePass !== null) {
       // LEGACY 多轮：优先采纳后端逐轮综合结论（含红线 / VETO / 规则否决），避免高分被误判通过
