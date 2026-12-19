@@ -542,14 +542,22 @@ def _best_subscription(
     ``enabled=False`` 也会抑制默认开启（P1-03）。
     """
     best: NotificationSubscription | None = None
-    best_score: tuple[int, int] = (-1, -1)
+    best_score: tuple[int, int, int] = (-1, -1, -1)
+    scope_ranks = {
+        "PROJECT": 3,
+        "OWN_ONLY": 3,
+        "DOMAIN": 2,
+        "ALL_ACCESSIBLE": 1,
+    }
     for sub in rows:
         if not _event_type_matches(sub.event_type, event.event_type):
             continue
         if not _scope_matches(sub, event):
             continue
         exact = 1 if (sub.event_type or "").strip() == event.event_type else 0
-        score = (exact, int(sub.id or 0))
+        scope = (sub.scope_type or "ALL_ACCESSIBLE").strip().upper()
+        scope_rank = scope_ranks.get(scope, 0)
+        score = (exact, scope_rank, int(sub.id or 0))
         if score > best_score:
             best = sub
             best_score = score

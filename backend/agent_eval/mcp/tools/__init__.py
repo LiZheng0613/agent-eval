@@ -61,8 +61,25 @@ async def _echo_safely() -> dict[str, Any] | None:
         return None
 
 
-def require(value: Any, message: str) -> Any:
-    """必填参数校验：缺失时抛可恢复的业务错误。"""
+def require(value: Any, message: str, *, min_value: int | None = None) -> Any:
+    """必填参数校验：缺失时抛可恢复的业务错误。
+
+    D-08：``min_value`` 用于正整数/范围校验，拒绝 0、负数、bool 与非整数，
+    确保两阶段确认票据签发前即返回 422。
+    """
+    if min_value is not None:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < min_value
+        ):
+            raise BackendError(
+                422,
+                "VALIDATION_ERROR",
+                message,
+                hint="请补充合法参数后重试",
+            )
+        return value
     if value is None or (isinstance(value, (str, list, dict)) and len(value) == 0):
         raise BackendError(
             422,

@@ -15,10 +15,10 @@ from agent_eval.services.grading.normalize import (
     candidate_in,
     contains_any,
     contains_any_unnegated,
+    iter_numbers,
     iter_unnegated_numbers,
     money_tolerance,
     normalize_date_text,
-    normalize_for_token_match,
     normalize_text,
     to_decimal,
     variants,
@@ -168,23 +168,15 @@ def _value_variants(
     return candidates
 
 
-_ANSWER_NUMBER_RE = re.compile(r"(?<![0-9A-Za-z_.])-?\d+(?:,\d{3})*(?:\.\d+)?")
-
-
 def _answer_numbers(text: str) -> list[Decimal]:
     """提取答案中出现的全部数值（含千分位金额，不排除否定语境）。
 
     字母数字编码（如订单号 ``A2024001``）中的数字不计入，避免被误当作金额 / 笔数。
-    R6-A01 / SR-08：复用统一 token 归一化基座（含 U+2212 折叠）。
+    R6-A01 / SR-08 / D-04：复用统一 token 归一化基座（含全部 Unicode 负号折叠与区间语义）。
     需要遵守「不含10」等否定守卫的集合 / MustNot 场景请使用
     :func:`iter_unnegated_numbers`。
     """
-    values: list[Decimal] = []
-    for match in _ANSWER_NUMBER_RE.finditer(normalize_for_token_match(text)):
-        parsed = to_decimal(match.group(0))
-        if parsed is not None:
-            values.append(parsed)
-    return values
+    return iter_numbers(text)
 
 
 def _set_value_aliases(fact: FactAtom) -> Any:
@@ -380,14 +372,18 @@ def _match_keyword(fact: FactAtom, answer: str, is_gate: bool) -> FactOutcome:
             is_gate=is_gate,
             degraded=True,
         )
-    normalized = normalize_text(answer)
+    # D-07：关键词统一走带数值边界与否定守卫的匹配路径；
+    # 仅 boolean 才把 value 解释为真/假期望，text 值（如「否」/「无」）不反转语义。
     hits = [
         item
         for item in keywords
-        if candidate_in(normalize_text(item), normalized, raw_text=answer)
+        if contains_any_unnegated(answer, [str(item)]) is not None
     ]
-    expect_present = _as_bool_expectation(fact.value)
-    passed = bool(hits) == expect_present
+    if str(fact.kind) == "boolean":
+        expect_present = _as_bool_expectation(fact.value)
+        passed = bool(hits) == expect_present
+    else:
+        passed = bool(hits)
     return FactOutcome(
         fact_id=fact.id,
         kind=str(fact.kind),

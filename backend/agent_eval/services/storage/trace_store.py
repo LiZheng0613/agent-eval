@@ -1465,6 +1465,40 @@ class TraceFileStore:
                 project_root.rmdir()
         return removed
 
+    def _resolve_historical_prefix(
+        self,
+        ref: str,
+        project_id: int,
+    ) -> Path:
+        """C-02：项目换域/晋升后按历史 ``{domain}/{stage}/p_{id}`` 前缀安全解析。
+
+        仅允许严格位于 trace_root 下且项目目录段等于 ``p_{project_id}`` 的相对引用，
+        绝不放行绝对路径、``..`` 或跨项目路径。
+        """
+        if not ref or not str(ref).strip():
+            raise TraceStorageError("Trace 引用为空")
+        raw = str(ref).replace("\\", "/").strip()
+        if os.path.isabs(raw):
+            raise TraceStorageError("Trace 引用不允许绝对路径")
+        parts = Path(raw).parts
+        if ".." in parts:
+            raise TraceStorageError("Trace 引用包含非法路径片段")
+        if not raw.endswith(TRACE_SUFFIX):
+            raise TraceStorageError(f"Trace 引用后缀必须为 {TRACE_SUFFIX}")
+        root = self.root
+        candidate = (root / raw).resolve()
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError as exc:
+            raise TraceStorageError("Trace 路径越界") from exc
+        expected_project = f"p_{int(project_id)}"
+        rel_parts = relative.parts
+        is_legacy = len(rel_parts) >= 2 and rel_parts[0] == expected_project
+        is_historical_team = len(rel_parts) >= 4 and rel_parts[2] == expected_project
+        if not (is_legacy or is_historical_team):
+            raise TraceStorageError("Trace 路径项目/团队前缀不匹配")
+        return candidate
+
     async def delete_execution_trace(
         self,
         *,
@@ -1474,9 +1508,17 @@ class TraceFileStore:
         stage: str | None = None,
     ) -> bool:
         """删除单份执行轨迹（幂等）。"""
-        path = self._resolve(
-            ref, project_id, domain_code=domain_code, stage=stage
-        )
+        try:
+            path = self._resolve(
+                ref, project_id, domain_code=domain_code, stage=stage
+            )
+        except TraceStorageError as exc:
+            # C-02：当前团队前缀不匹配时回退按历史团队分片前缀解析，
+            # 项目目录段必须仍为 p_{project_id}，避免历史 Trace 永久孤儿。
+            try:
+                path = self._resolve_historical_prefix(ref, project_id)
+            except TraceStorageError:
+                raise exc from None
         return await asyncio.to_thread(self._unlink_sync, path)
 
     async def reset_execution_trace(

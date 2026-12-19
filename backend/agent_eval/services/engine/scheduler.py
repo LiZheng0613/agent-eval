@@ -3325,7 +3325,32 @@ class BatchScheduler:
                 finished_at=current,
             )
             db.add(record)
+            await db.flush()
+            project_id = (
+                int(record.project_id)
+                if record.project_id is not None
+                else current_project_id_var.get()
+            )
             await db.commit()
+            if project_id is not None and str(source or "") != ExecutionSource.SANDBOX.value:
+                # C-04：缺失用例终态 ERROR 提交后同步刷新 case_execution_stat 读模型。
+                try:
+                    from agent_eval.services.case_workbench.exec_stats import (
+                        refresh_case_execution_stat,
+                    )
+
+                    await refresh_case_execution_stat(
+                        db,
+                        project_id=project_id,
+                        case_id=case_id,
+                        environment_id=environment_id,
+                    )
+                except Exception:
+                    logger.warning(
+                        "缺失用例终态 ERROR 后刷新用例执行态失败 case=%s",
+                        case_id,
+                        exc_info=True,
+                    )
             return int(record.id)
 
     async def _publish_case_started(self, task_id: int, execution_id: int) -> None:

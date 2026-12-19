@@ -35,6 +35,73 @@ def close_enough(actual: Any, expected: Any, tolerance: float) -> bool:
         return str(actual).strip() == str(expected).strip()
     return abs(left - right) <= Decimal(str(tolerance or 0)) + Decimal("1e-9")
 
+# D-04：Unicode / 全角 / 破折号负号统一归一为 ASCII ``-``（长度 1:1，可直接复用原文 span）。
+_NUMERIC_SIGN_CHARS = frozenset(
+    "-\u2212\uff0d\ufe63\ufe58\u2796\u2010\u2011\u2012\u2013\u2014\u2015"
+)
+_NUMERIC_SIGN_TRANSLATE = str.maketrans(
+    {char: "-" for char in _NUMERIC_SIGN_CHARS if char != "-"}
+)
+
+
+def _normalize_numeric_signs(text: str) -> str:
+    return str(text or "").translate(_NUMERIC_SIGN_TRANSLATE)
+
+
+def _is_unary_numeric_sign(raw: str, number_start: int) -> bool:
+    """与 ``grading.normalize._is_unary_numeric_sign`` 同口径（避免模块循环导入）。"""
+    if number_start <= 0 or raw[number_start - 1] not in _NUMERIC_SIGN_CHARS:
+        return False
+    sign_idx = number_start - 1
+    prev_idx = sign_idx - 1
+    while prev_idx >= 0 and raw[prev_idx].isspace():
+        prev_idx -= 1
+    if prev_idx < 0:
+        return True
+    prev = raw[prev_idx]
+    return not (
+        prev.isdigit()
+        or (prev.isascii() and prev.isalpha())
+        or prev in ")]}%"
+    )
+
+
+def _is_unary_sign_at(raw: str, sign_index: int) -> bool:
+    prev_idx = sign_index - 1
+    while prev_idx >= 0 and raw[prev_idx].isspace():
+        prev_idx -= 1
+    if prev_idx < 0:
+        return True
+    prev = raw[prev_idx]
+    return not (
+        prev.isdigit()
+        or (prev.isascii() and prev.isalpha())
+        or prev in ")]}%"
+    )
+
+
+def _normalize_numeric_text(text: str) -> str:
+    """归一符号并把区间连字符（非一元负号）置为空格，仍保持与原文 1:1 长度。"""
+    normalized = _normalize_numeric_signs(text)
+    chars = list(normalized)
+    for index, char in enumerate(chars):
+        if char != "-":
+            continue
+        digit_pos = index + 1
+        while digit_pos < len(chars) and chars[digit_pos].isspace():
+            digit_pos += 1
+        if digit_pos >= len(chars) or not chars[digit_pos].isdigit():
+            continue
+        if not _is_unary_sign_at(normalized, index):
+            chars[index] = " "
+            continue
+        # 一元负号与数字间允许空白：将负号移动到数字紧邻位置，保持长度不变。
+        if digit_pos != index + 1:
+            chars[index] = " "
+            chars[digit_pos - 1] = "-"
+    return "".join(chars)
+
+
 # 与 rule_evaluator 保持同一口径：金额必须带货币标记或「元」后缀。
 _CURRENCY_AMOUNT = re.compile(
     r"(?:¥|￥|RMB|人民币)\s*"
@@ -197,10 +264,12 @@ def segments(text: str) -> list[Segment]:
 # 数值抽取
 # ---------------------------------------------------------------------- #
 def money_spans(text: str) -> list[NumberSpan]:
-    """带货币标记或「元」后缀的金额。"""
+    """带货币标记或「元」后缀的金额（D-04：统一 Unicode 负号并区分区间连字符）。"""
+    raw = str(text or "")
+    normalized = _normalize_numeric_text(raw)
     spans: dict[int, NumberSpan] = {}
     for pattern in (_CURRENCY_AMOUNT, _UNIT_AMOUNT):
-        for match in pattern.finditer(text or ""):
+        for match in pattern.finditer(normalized):
             start = match.start(1)
             if start in spans:
                 continue
@@ -210,16 +279,26 @@ def money_spans(text: str) -> list[NumberSpan]:
             if match.group(2) in {"万", "万元"}:
                 number = number * Decimal(10000)
             spans[start] = NumberSpan(
-                float(number), match.group(0).strip(), match.start(), match.end()
+                float(number),
+                raw[match.start() : match.end()].strip(),
+                match.start(),
+                match.end(),
             )
     return [spans[key] for key in sorted(spans)]
 
 
 def count_spans(text: str) -> list[NumberSpan]:
     """带量词的计数（笔/条/项/期…）。"""
+    raw = str(text or "")
+    normalized = _normalize_numeric_text(raw)
     return [
-        NumberSpan(float(match.group(1)), match.group(0).strip(), match.start(), match.end())
-        for match in _COUNT_PATTERN.finditer(text or "")
+        NumberSpan(
+            float(match.group(1)),
+            raw[match.start() : match.end()].strip(),
+            match.start(),
+            match.end(),
+        )
+        for match in _COUNT_PATTERN.finditer(normalized)
     ]
 
 
@@ -236,11 +315,13 @@ def number_spans(
         base = count_spans(text)
     else:
         base = _dedupe_spans([*money_spans(text), *count_spans(text)])
+    raw = str(text or "")
+    normalized = _normalize_numeric_text(raw)
     name_list = list(names)
     extra: list[NumberSpan] = []
-    for segment in segments(text):
+    for segment in segments(raw):
         has_name = any(
-            segment.start <= hit.start < segment.end for hit in find_names(text, name_list)
+            segment.start <= hit.start < segment.end for hit in find_names(raw, name_list)
         )
         if not has_name:
             continue
@@ -248,12 +329,17 @@ def number_spans(
             segment.start <= span.start < segment.end for span in base
         ):
             continue
-        for match in _BARE_NUMBER.finditer(text, segment.start, segment.end):
+        for match in _BARE_NUMBER.finditer(normalized, segment.start, segment.end):
             number = to_decimal(match.group(1))
             if number is None:
                 continue
             extra.append(
-                NumberSpan(float(number), match.group(0).strip(), match.start(), match.end())
+                NumberSpan(
+                    float(number),
+                    raw[match.start() : match.end()].strip(),
+                    match.start(),
+                    match.end(),
+                )
             )
     return _dedupe_spans([*base, *extra])
 

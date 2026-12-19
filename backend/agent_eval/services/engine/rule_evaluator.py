@@ -7,7 +7,11 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from agent_eval.services.name_binding import match_number, number_spans
+from agent_eval.services.name_binding import (
+    _normalize_numeric_text,
+    match_number,
+    number_spans,
+)
 
 # 金额：带货币符号（单位可选）或带单位后缀（符号可选）
 _CURRENCY_AMOUNT = re.compile(
@@ -78,9 +82,10 @@ def _to_decimal(raw: str) -> Decimal | None:
 
 def extract_amounts(text: str) -> list[Decimal]:
     """提取文本中所有金额，统一换算为元；符号/单位两种写法都覆盖。"""
+    normalized = _normalize_numeric_text(text)
     matched: dict[int, Decimal] = {}
     for pattern in (_CURRENCY_AMOUNT, _UNIT_AMOUNT):
-        for match in pattern.finditer(text or ""):
+        for match in pattern.finditer(normalized):
             # 以数字本身的起始位置去重，避免「¥100」与「100 元」重复计数
             if match.start(1) in matched:
                 continue
@@ -95,7 +100,8 @@ def extract_amounts(text: str) -> list[Decimal]:
 
 
 def extract_counts(text: str) -> list[int]:
-    return [int(match.group(1)) for match in _COUNT_PATTERN.finditer(text or "")]
+    normalized = _normalize_numeric_text(text)
+    return [int(match.group(1)) for match in _COUNT_PATTERN.finditer(normalized)]
 
 
 def extract_dates(text: str) -> list[str]:
@@ -113,10 +119,11 @@ def extract_claim_atoms(text: str) -> list[dict[str, Any]]:
     对金额、笔数、日期的理解完全一致。
     """
     text = text or ""
+    normalized = _normalize_numeric_text(text)
     atoms: list[dict[str, Any]] = []
     seen: set[int] = set()
     for pattern in (_CURRENCY_AMOUNT, _UNIT_AMOUNT):
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(normalized):
             position = match.start(1)
             if position in seen:
                 continue
@@ -127,23 +134,25 @@ def extract_claim_atoms(text: str) -> list[dict[str, Any]]:
             unit = match.group(2) or ""
             if unit in {"万", "万元"}:
                 number = number * Decimal(10000)
+            original_text = text[match.start() : match.end()].strip()
             atoms.append(
                 {
                     "kind": "number",
                     "value": float(number),
                     "unit": "CNY",
-                    "text": match.group(0).strip(),
-                    "evidence": _evidence(text, match.group(0).strip()),
+                    "text": original_text,
+                    "evidence": _evidence(text, original_text),
                 }
             )
-    for match in _COUNT_PATTERN.finditer(text):
+    for match in _COUNT_PATTERN.finditer(normalized):
+        original_text = text[match.start() : match.end()].strip()
         atoms.append(
             {
                 "kind": "number",
                 "value": float(match.group(1)),
                 "unit": match.group(2),
-                "text": match.group(0).strip(),
-                "evidence": _evidence(text, match.group(0).strip()),
+                "text": original_text,
+                "evidence": _evidence(text, original_text),
             }
         )
     for match in _DATE_PATTERN.finditer(text):

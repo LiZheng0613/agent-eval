@@ -1792,9 +1792,19 @@ async def _mark_missing_case(claim: ClaimedCase, worker_id: str) -> None:
                 error_message="用例不存在或已删除",
                 finished_at=now(),
             )
+            .returning(
+                ExecutionRecord.project_id,
+                ExecutionRecord.case_id,
+                ExecutionRecord.environment_id,
+                ExecutionRecord.source,
+            )
         )
+        closed = result.first()
         await db.commit()
-        if not result.rowcount:
+        if closed is not None:
+            # C-04：缺失用例终态 ERROR 同样刷新 case_execution_stat 读模型。
+            await _refresh_stat_after_queue_error(db, closed)
+        else:
             logger.warning(
                 "STALE_RESULT_DISCARDED exec=%s reason=missing_case_after_fence_loss",
                 claim.id,

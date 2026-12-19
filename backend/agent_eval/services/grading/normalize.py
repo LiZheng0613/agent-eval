@@ -39,7 +39,17 @@ _DATE_DASH_CHARS = frozenset(
 _KEEP_PUNCTUATION = frozenset(".-_+%@$#")
 #: P1-02：连字符/破折号变体（仅用于“词中插入连字符”的回退匹配，不得剥离小数点等其余保留标点）。
 _DASH_STRIP_CHARS = frozenset("-\u2010\u2011\u2012\u2013\u2014\u2015")
-_NUMERIC_SIGN_CHARS = frozenset("-\u2212\uff0d\u2010\u2011\u2012\u2013\u2014\u2015")
+_NUMERIC_SIGN_CHARS = frozenset(
+    "-\u2212\uff0d\ufe63\ufe58\u2796\u2010\u2011\u2012\u2013\u2014\u2015"
+)
+_NUMERIC_SIGN_TRANSLATE = str.maketrans(
+    {char: "-" for char in _NUMERIC_SIGN_CHARS if char != "-"}
+)
+
+
+def _normalize_numeric_signs(text: str | None) -> str:
+    """D-04：把所有 Unicode/全角/破折号负号统一折叠为 ASCII ``-``（长度 1:1）。"""
+    return str(text or "").translate(_NUMERIC_SIGN_TRANSLATE)
 
 
 def _is_unary_numeric_sign(raw: str, number_start: int) -> bool:
@@ -65,6 +75,16 @@ def _is_unary_numeric_sign(raw: str, number_start: int) -> bool:
         or (prev.isascii() and prev.isalpha())
         or prev in ")]}%"
     )
+
+
+def _has_unary_sign_before(raw: str, number_start: int) -> bool:
+    """判断数字前（允许中间有空白）是否存在真正的一元负号。"""
+    sign_idx = number_start - 1
+    while sign_idx >= 0 and raw[sign_idx].isspace():
+        sign_idx -= 1
+    if sign_idx < 0 or raw[sign_idx] not in _NUMERIC_SIGN_CHARS:
+        return False
+    return _is_unary_numeric_sign(raw, sign_idx + 1)
 
 
 _NEGATIONS = ("未", "没有", "不会", "并非", "不是", "不存在", "未曾", "无任何")
@@ -116,6 +136,7 @@ _VALUE_NEGATIONS = _IMMEDIATE_NEGATION_PREFIXES
 #: 紧邻否定词”时生效，避免「没有优惠，含税」跨分句误判。
 _NEGATION_BRIDGES = (
     "检测到",
+    "检测",
     "出现",
     "发现",
     "存在",
@@ -126,6 +147,16 @@ _NEGATION_BRIDGES = (
     "具备",
     "具有",
     "命中",
+    "任何",
+    "所有",
+    "相关",
+    "此类",
+    "异常",
+    "版本",
+    "到",
+    "过",
+    "的",
+    "在",
     "包",
     "带",
     "具",
@@ -269,7 +300,7 @@ def _normalize_for_token_match_with_index(text: str | None) -> tuple[str, list[i
             continue
         # 中文全角逗号 U+FF0C（，）是子句分隔符而非英文千分位逗号，绝不得 NFKC 折叠为 ASCII `,`，
         # 否则 "分别是10，200和300" 会被数字正则粘连为 10200。
-        if char == "\u2212":
+        if char in _NUMERIC_SIGN_CHARS:
             folded = "-"
         elif char == "\uff0c":
             folded = char
@@ -327,8 +358,11 @@ def contains_any(text: str, terms: list[str]) -> str | None:
 def candidate_in(candidate: str, normalized_text: str, *, raw_text: str | None = None) -> bool:
     """单个写法是否命中文本。
 
-    数字 / ASCII token 在**保留标点的原文**上做边界匹配（``(?<![0-9A-Za-z_.])token(?![0-9A-Za-z_.])``），
+    数字 / ASCII token 在**保留标点的原文**上做边界匹配
+    （``(?<![0-9A-Za-z_.])token(?![0-9A-Za-z_.])``），
     这样 ``A2024001（2026-10）`` 仍能命中 ``A2024001``，而 ``10`` 不会命中 ``100`` / ``10.5`` / ``210``。
+    D-02：带单位/百分号的混合词（如 ``10元`` / ``5%``）只要以数字开头或结尾，
+    同样遵守数值边界，避免 ``10元`` 命中 ``110元``、``5%`` 命中 ``15%``。
     """
     if not candidate:
         return False
@@ -342,7 +376,33 @@ def candidate_in(candidate: str, normalized_text: str, *, raw_text: str | None =
         if "," in token_text:
             return _token_boundary_match(token_text.replace(",", ""), candidate.lower())
         return False
-    return candidate in normalized_text
+    start = 0
+    while True:
+        index = normalized_text.find(candidate, start)
+        if index < 0:
+            return False
+        if _numeric_text_boundary_ok(normalized_text, index, candidate):
+            return True
+        start = index + 1
+
+
+def _numeric_text_boundary_ok(text: str, start: int, term: str) -> bool:
+    """D-02：文本归一化基座上的数值边界守卫（首/尾 ASCII 数字时生效）。"""
+    if not term:
+        return False
+    first = term[0]
+    last = term[-1]
+    if first.isascii() and first.isdigit() and start > 0:
+        prev = text[start - 1]
+        if prev.isascii() and (prev.isalnum() or prev in "._,"):
+            return False
+    if last.isascii() and last.isdigit():
+        end = start + len(term)
+        if end < len(text):
+            nxt = text[end]
+            if nxt.isascii() and (nxt.isalnum() or nxt in "._"):
+                return False
+    return True
 
 
 def _token_boundary_match(text: str, token: str) -> bool:
@@ -407,13 +467,24 @@ _CLAUSE_DELIMITERS = frozenset("，,。.；;：:！!？?\n\r(（)）")
 
 
 def _raw_clause_prefix(raw: str, raw_index: int, window: int = 24) -> str:
-    """取原文命中位置之前、同一分句/行内的前缀（遇标点或换行截断）。"""
+    """取原文命中位置之前、同一分句/行内的前缀（遇标点或换行截断）。
+
+    D-03：数字之间的小数点（``1.5``）与时间冒号（``10:30``）不是子句分隔符，
+    否则 ``未发现1.5版本系统错误`` / ``未在10:30出现系统错误`` 会被截断而丢失否定词。
+    """
     start = max(0, raw_index - window)
     segment = raw[start:raw_index]
     last_delim = -1
     for position, char in enumerate(segment):
-        if char in _CLAUSE_DELIMITERS:
-            last_delim = position
+        if char not in _CLAUSE_DELIMITERS:
+            continue
+        absolute = start + position
+        if char in {".", ":"}:
+            prev_char = raw[absolute - 1] if absolute > 0 else ""
+            next_char = raw[absolute + 1] if absolute + 1 < len(raw) else ""
+            if prev_char.isdigit() and next_char.isdigit():
+                continue
+        last_delim = position
     if last_delim >= 0:
         segment = segment[last_delim + 1 :]
     return segment
@@ -489,10 +560,15 @@ def _unnegated_token_hit(
     )
     for match in regex.finditer(token_text):
         raw_index = index_map[match.start()] if index_map else 0
-        if (
-            not token.startswith("-")
-            and _is_unary_numeric_sign(raw_text, raw_index)
-        ):
+        if token.startswith("-"):
+            # D-04：负号 token 只在真正的一元负号位置命中，范围连字符不算负数。
+            digit_pos = match.start() + 1
+            if digit_pos >= len(token_text):
+                continue
+            digit_raw_index = index_map[digit_pos] if index_map else raw_index + 1
+            if not _is_unary_numeric_sign(raw_text, digit_raw_index):
+                continue
+        elif _has_unary_sign_before(raw_text, raw_index):
             # P1-02 / R-01：正数 token 不得命中带一元负号的数字（如 -10 中的 10），
             # 但范围/日期/编号中的连字符（10-20、2025-03-10、SKU-10）不算负号。
             continue
@@ -501,19 +577,46 @@ def _unnegated_token_hit(
     return False
 
 
-_ANSWER_NUMBER_RE = re.compile(r"(?<![0-9A-Za-z_.])-?\d+(?:,\d{3})*(?:\.\d+)?")
+_ANSWER_NUMBER_RE = re.compile(r"(?<![0-9A-Za-z_.])\d+(?:,\d{3})*(?:\.\d+)?")
 
 
-def iter_unnegated_numbers(text: str) -> list[Decimal]:
-    """R6-A01 / R6-A02 / SR-08：提取文本中未被紧邻否定的数值（原文分句边界守卫）。"""
-    raw = str(text or "")
+def _iter_numbers(text: str) -> list[tuple[Decimal, int]]:
+    """提取全部数值（含正负号归一与区间语义），返回 (值, 否定判断前缀位置)。"""
+    raw = _normalize_numeric_signs(str(text or ""))
     token_text, index_map = _normalize_for_token_match_with_index(raw)
-    values: list[Decimal] = []
+    values: list[tuple[Decimal, int]] = []
     for match in _ANSWER_NUMBER_RE.finditer(token_text):
         parsed = to_decimal(match.group(0))
         if parsed is None:
             continue
-        raw_index = index_map[match.start()] if index_map else 0
+        start = match.start()
+        raw_digit_index = index_map[start] if index_map else 0
+        sign_pos = start - 1
+        while sign_pos >= 0 and token_text[sign_pos].isspace():
+            sign_pos -= 1
+        sign_present = sign_pos >= 0 and token_text[sign_pos] == "-"
+        sign_raw_index = (
+            index_map[sign_pos]
+            if sign_present and index_map
+            else max(0, raw_digit_index - 1)
+        )
+        if sign_present and _is_unary_numeric_sign(raw, sign_raw_index + 1):
+            parsed = -parsed
+        prefix_index = sign_raw_index if sign_present else raw_digit_index
+        values.append((parsed, prefix_index))
+    return values
+
+
+def iter_numbers(text: str) -> list[Decimal]:
+    """提取全部数值（含主要负号变体；不排除否定语境）。"""
+    return [value for value, _prefix in _iter_numbers(text)]
+
+
+def iter_unnegated_numbers(text: str) -> list[Decimal]:
+    """R6-A01 / R6-A02 / SR-08 / D-04：提取文本中未被紧邻否定的数值（原文分句边界守卫）。"""
+    raw = _normalize_numeric_signs(str(text or ""))
+    values: list[Decimal] = []
+    for parsed, raw_index in _iter_numbers(raw):
         if not _raw_prefix_is_negated(raw, raw_index):
             values.append(parsed)
     return values
@@ -524,10 +627,16 @@ def _ends_with_negation(prefix: str) -> bool:
 
 
 def _is_immediately_negated(prefix: str) -> bool:
-    """基于去分隔符后的紧邻前缀判断否定；双重否定按奇偶翻转（R5-A11）。"""
+    """基于去分隔符后的紧邻前缀判断否定；双重否定按奇偶翻转（R5-A11）。
+
+    D-03：桥接词/限定词可连续出现（如「没有检测到任何」），数字/时间片段
+    （如「1.5版本」「在10:30出现」）也可被有界跳过，直至回到否定词。
+    """
     remaining = str(prefix or "")
     count = 0
-    while remaining:
+    for _ in range(32):  # 有界，防止异常长前缀放大扫描
+        if not remaining:
+            break
         marker = next(
             (item for item in _IMMEDIATE_NEGATION_PREFIXES if remaining.endswith(item)),
             None,
@@ -541,12 +650,12 @@ def _is_immediately_negated(prefix: str) -> bool:
             None,
         )
         if bridge is not None:
-            candidate = remaining[: -len(bridge)]
-            if any(
-                candidate.endswith(item) for item in _IMMEDIATE_NEGATION_PREFIXES
-            ):
-                remaining = candidate
-                continue
+            remaining = remaining[: -len(bridge)]
+            continue
+        numeric_filler = re.search(r"[0-9]+(?::[0-9]+)?(?:\.[0-9]+)?$", remaining)
+        if numeric_filler is not None:
+            remaining = remaining[: numeric_filler.start()]
+            continue
         break
     return count % 2 == 1
 
@@ -593,12 +702,15 @@ def contains_any_unnegated(
             index = normalized_text.find(norm_term, start)
             if index < 0:
                 break
+            if not _numeric_text_boundary_ok(normalized_text, index, norm_term):
+                start = index + 1
+                continue
             # SR-08：否定前缀映射回原文并在分句/换行标点处截断，
             # 既支持词内空格 / 复合否定 / 双重否定，又禁止跨句误判否定。
             raw_index = index_map[index] if index_map else 0
             if (
                 norm_term[:1].isdigit()
-                and _is_unary_numeric_sign(raw, raw_index)
+                and _has_unary_sign_before(raw, raw_index)
             ):
                 start = index + 1
                 continue

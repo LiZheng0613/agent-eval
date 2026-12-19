@@ -644,11 +644,24 @@ def _build_triage_expressions(
     priority = case((triage_exists, CaseTriage.priority), else_=virtual_priority)
     due_at = case((triage_exists, CaseTriage.due_at), else_=virtual_due_at)
     triage_root_cause = case(
-        (triage_exists, CaseTriage.root_cause),
-        else_=ExecutionRecord.manual_root_cause,
+        (
+            and_(
+                ExecutionRecord.manual_root_cause.is_not(None),
+                _sql_trimmed(ExecutionRecord.manual_root_cause) != "",
+            ),
+            ExecutionRecord.manual_root_cause,
+        ),
+        else_=CaseTriage.root_cause,
     )
     triage_note = case(
-        (triage_exists, CaseTriage.note), else_=ExecutionRecord.manual_note
+        (
+            and_(
+                ExecutionRecord.manual_note.is_not(None),
+                _sql_trimmed(ExecutionRecord.manual_note) != "",
+            ),
+            ExecutionRecord.manual_note,
+        ),
+        else_=CaseTriage.note,
     )
     manual_issue_raw = case(
         (
@@ -1045,6 +1058,34 @@ def _item(
         status = execution.self_check.get("status")
         if status:
             self_check_status = str(status)
+    triage_info = TriageInfo.model_validate(triage)
+    # C-01：返回字段与 SQL 过滤表达式统一采用 coalesce(人工标注, 物化行) 有效值，
+    # 历史不同步数据也不会在抽屉中显示旧值并回写覆盖新标注。
+    manual_issue = (
+        execution.manual_issue_type
+        if str(execution.manual_issue_type or "").strip()
+        else triage_info.issue_type
+    )
+    effective_issue = (
+        str(manual_issue).strip().upper() if manual_issue else manual_issue
+    )
+    effective_root = (
+        execution.manual_root_cause
+        if str(execution.manual_root_cause or "").strip()
+        else triage_info.root_cause
+    )
+    effective_note = (
+        execution.manual_note
+        if str(execution.manual_note or "").strip()
+        else triage_info.note
+    )
+    triage_info = triage_info.model_copy(
+        update={
+            "issue_type": effective_issue,
+            "root_cause": effective_root,
+            "note": effective_note,
+        }
+    )
     return TriageItemOut(
         execution=CaseExecutionItem(
             id=execution.id,
@@ -1073,7 +1114,7 @@ def _item(
             manual_root_cause=execution.manual_root_cause,
             marked_at=execution.marked_at,
         ),
-        triage=TriageInfo.model_validate(triage),
+        triage=triage_info,
     )
 
 
@@ -1400,13 +1441,30 @@ async def triage_assignees(
 
 
 async def triage_events(
-    db: AsyncSession, task: BatchTask, execution_id: int, *, allow_write: bool = True
+    db: AsyncSession,
+    task: BatchTask,
+    execution_id: int,
+    *,
+    allow_write: bool = True,
+    range_key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    environment_id: int | None = None,
 ) -> list[TriageEventOut]:
     task_id = int(task.id)
+    effective_since, effective_until = _resolve_time_window(range_key, since, until)
+    has_time_window = effective_since is not None or effective_until is not None
     if allow_write:
         # 与既有写路径口径一致：单条详情请求仅补齐该执行对应 triage 行（若在最新失败集合内）。
         await _ensure_triage_rows(
-            db, task, allow_write=True, execution_ids={int(execution_id)}
+            db,
+            task,
+            allow_write=True,
+            since=effective_since,
+            until=effective_until,
+            environment_id=environment_id,
+            failure_only=has_time_window,
+            execution_ids={int(execution_id)},
         )
     row = (
         await db.execute(
@@ -1424,6 +1482,26 @@ async def triage_events(
         if triage is None:
             if str(execution.status) not in TRIAGE_STATUSES:
                 raise NotFoundError("处理记录不存在")
+            # C-03：虚拟 CREATE 事件仅在目标执行仍属当前作用域最新失败执行时生成，
+            # 与 _load_triage / bulk_triage 的写作用域校验保持一致。
+            latest_sub = _latest_exec_subquery(
+                task_id,
+                environment_id=environment_id,
+                since=effective_since,
+                until=effective_until,
+                failure_only=has_time_window,
+            )
+            in_scope = await db.scalar(
+                select(ExecutionRecord.id)
+                .where(
+                    ExecutionRecord.task_id == task_id,
+                    ExecutionRecord.id == int(execution_id),
+                    ExecutionRecord.id.in_(latest_sub),
+                )
+                .limit(1)
+            )
+            if in_scope is None:
+                raise NotFoundError("处理记录不存在或该执行已不是最新失败结果")
             members = await _active_members(db, task.project_id)
             virtual = _build_virtual_triage(
                 task,

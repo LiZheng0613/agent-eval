@@ -194,12 +194,27 @@ async def triage_assignees(
 async def triage_events(
     task_id: int,
     execution_id: int,
+    range: Literal["24h", "7d", "30d"] | None = Query(
+        default=None, description="统计时间范围（按执行 finished_at）"
+    ),
+    since: datetime | None = Query(default=None, description="起始时间（含）"),
+    until: datetime | None = Query(default=None, description="截止时间（含）"),
+    environment_id: int | None = Query(
+        default=None, ge=0, description="执行环境筛选；0 表示未绑定环境（UNBOUND）"
+    ),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> list[TriageEventOut]:
     task = await _get_task(db, task_id)
     return await service.triage_events(
-        db, task, execution_id, allow_write=_can_write(user)
+        db,
+        task,
+        execution_id,
+        allow_write=_can_write(user),
+        range_key=range,
+        since=normalize_local(since),
+        until=normalize_local(until),
+        environment_id=environment_id,
     )
 
 

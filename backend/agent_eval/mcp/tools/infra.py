@@ -112,6 +112,18 @@ async def manage_environment(
     confirm_token: str | None = None,
 ) -> McpToolResult:
     unmask_confirmed = False
+    # D-08：把 update / fork 的必填与正整数校验提前到 unmask 两阶段确认之前，
+    # 避免无效请求先签发/消耗一次性确认票据，确认后才返回 422。
+    # 已携带 confirm_token 的二次调用先交给 ensure_confirmed 校验票据绑定，
+    # 保证篡改入参仍按票据失配重新发起确认（而非绕过确认流程）。
+    if not confirm_token and action == "update":
+        require(env_id, "update 需要正整数 env_id（>= 1）", min_value=1)
+        require(payload, "update 需要 payload（EnvironmentUpdate 字段）")
+    elif not confirm_token and action == "fork":
+        require(env_id, "fork 需要正整数 env_id（>= 1）", min_value=1)
+        fork_payload = dict(payload or {})
+        require(fork_payload.get("code"), "fork 需要 payload.code（新环境编码，最长 64）")
+        require(fork_payload.get("name"), "fork 需要 payload.name（新环境名称，最长 128）")
     if unmask_required(mask_secrets, action):
         if action == "publish_to_domain":
             # R5-A03：发布动作本身已有两阶段确认；mask_secrets=False 时合并为一次
@@ -226,7 +238,7 @@ async def manage_environment(
             web_url=web_url("/settings"),
         )
     if action == "update":
-        require(env_id, "update 需要 env_id")
+        require(env_id, "update 需要正整数 env_id（>= 1）", min_value=1)
         require(payload, "update 需要 payload（EnvironmentUpdate 字段）")
         data = await client.request_json(
             "PUT", f"/environments/{env_id}", json_body=payload
@@ -267,7 +279,7 @@ async def manage_environment(
             web_url=web_url("/settings"),
         )
     if action == "fork":
-        require(env_id, "fork 需要 env_id")
+        require(env_id, "fork 需要正整数 env_id（>= 1）", min_value=1)
         fork_payload = dict(payload or {})
         require(fork_payload.get("code"), "fork 需要 payload.code（新环境编码，最长 64）")
         require(fork_payload.get("name"), "fork 需要 payload.name（新环境名称，最长 128）")
@@ -336,7 +348,12 @@ async def environment_variables_and_debug(
 ) -> McpToolResult:
     unmask_confirmed = False
     if action == "replace_variables":
-        require(payload, "replace_variables 需要 payload（variables 列表）")
+        # D-08：在 unmask 两阶段确认前校验完整 payload schema（variables 必须是列表），
+        # 避免无效请求先走完确认流程再后端 422。
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("variables"), list
+        ):
+            require(None, "replace_variables 需要 payload（variables 列表）")
     elif action in {"preview", "debug_chat"}:
         # P3-03 / R-05：必填 payload 及合法 case_id（正整数，拒绝 bool/str/None）
         # 必须在 unmask 两阶段确认前校验，避免消耗票据后才在确认后返回 422。
@@ -615,8 +632,11 @@ async def manage_prompt(
             tool_name="manage_prompt",
         )
     if action == "rollback":
-        tid = int(require(template_id, "rollback 需要 template_id"))
-        vid = int(require(version, "rollback 需要 version"))
+        # D-08：version 必须是正整数（>= 1，拒绝 0/负数/bool），且在确认前校验。
+        tid = int(
+            require(template_id, "rollback 需要正整数 template_id（>= 1）", min_value=1)
+        )
+        vid = int(require(version, "rollback 需要正整数 version（>= 1）", min_value=1))
         rollback_payload = dict(payload or {})
         note = rollback_payload.get("note")
         rollback_params = {

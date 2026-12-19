@@ -300,6 +300,15 @@ async def case_governance(
         summary = f"已冻结用例 {case_id} 进数据集"
     elif action == "rollback":
         # R2 FINAL-29：回滚会改写用例当前版本且影响后续执行，必须两阶段确认
+        # D-08：签发/消费 confirm token 及查询 revisions 之前先校验 payload.version。
+        if not isinstance(payload, dict):
+            require(None, "rollback 需要 payload（至少包含正整数 version，>= 1）")
+        require(
+            payload.get("version"),
+            "rollback 需要 payload（至少包含正整数 version，>= 1）",
+            min_value=1,
+        )
+        body = payload
         params = {"case_id": case_id, "action": action, "body": body}
         if not await consume_confirm_token(
             confirm_token, tool_name="manage_case_governance", action=action, params=params

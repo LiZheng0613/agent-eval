@@ -190,7 +190,9 @@ async def consume_sse(
     raw_lines_buf: deque[str] = deque(maxlen=MAX_FRAMES)
     budget = _MetadataBudget()
     collectors = build_sse_collectors(extractors)
-    saw_json = False
+    # D-01：按 SSE event 类型独立追踪结构化 JSON 模式，避免 JSON metadata/status
+    # 帧污染后续 message 纯文本帧；同一 event 内仍保留严格 malformed 检测。
+    saw_json_events: set[str] = set()
 
     def append_content(text: str) -> None:
         nonlocal content_chars
@@ -202,7 +204,7 @@ async def consume_sse(
         _append_content(result, content_parts, piece, started_at)
 
     def dispatch() -> None:
-        nonlocal data_buffer, data_buffer_chars, event_name, total_frames, saw_json
+        nonlocal data_buffer, data_buffer_chars, event_name, total_frames
         if not data_buffer:
             event_name = None
             return
@@ -212,6 +214,7 @@ async def consume_sse(
         data_buffer_chars = 0
         current_event = event_name
         event_name = None
+        event_key = (current_event or "message").strip().lower() or "message"
         trimmed = raw_joined.strip()
         if not trimmed or trimmed == "[DONE]":
             return
@@ -220,25 +223,31 @@ async def consume_sse(
         raw_recorded = False
         try:
             decoded = json.loads(trimmed)
-            payloads = [decoded]
-            # 只有真正的结构化 JSON 帧（dict 或非空 dict 列表）才将流切入 JSON 严格模式；
+            if isinstance(decoded, list) and decoded and all(
+                isinstance(item, dict) for item in decoded
+            ):
+                # D-05：结构化 JSON 数组帧按元素展开，统一走 dict 帧管道，禁止 str(list) repr。
+                payloads = list(decoded)
+                parsed_structured_json = True
+            else:
+                payloads = [decoded]
+            # 只有真正的结构化 JSON 帧（dict 或非空 dict 列表）才将当前 event 切入 JSON 严格模式；
             # 纯文本流中偶然出现的标量（"100"/true/null）或 Markdown 引用（"[1]"/"[]"）
             # 不得把后续纯文本帧误判为 malformed JSON。
-            if isinstance(decoded, dict) or (
-                isinstance(decoded, list)
-                and bool(decoded)
-                and all(isinstance(item, dict) for item in decoded)
-            ):
+            if isinstance(decoded, dict):
                 parsed_structured_json = True
         except (json.JSONDecodeError, ValueError, RecursionError, MemoryError) as exc:
-            # SR-10：仅当帧确实呈 JSON 语法特征（本流已解析过结构化 JSON、JSON 结构开头、
-            # 超大整数 / 深嵌套异常）才计 malformed；纯文本 Markdown 帧（[1] / [注意] /
-            # {示例} 等）回退为普通纯文本正常拼接。
+            # SR-10：仅当当前 event 已解析过结构化 JSON、帧确实呈 JSON 语法特征、或
+            # 出现超大整数 / 深嵌套异常时计 malformed；纯文本 Markdown 帧回退普通文本。
             json_syntax_error = isinstance(exc, (RecursionError, MemoryError)) or (
                 isinstance(exc, ValueError)
                 and not isinstance(exc, json.JSONDecodeError)
             )
-            if saw_json or _looks_like_json_frame(trimmed) or json_syntax_error:
+            if (
+                event_key in saw_json_events
+                or _looks_like_json_frame(trimmed)
+                or json_syntax_error
+            ):
                 # R2-A24 / R3-A10：同一事件多条 data 行容错——逐行解析合法 JSON；
                 # 任一行是畸形的 JSON-like 帧则整事件标记 malformed，不污染答案。
                 if len(buffered_lines) > 1:
@@ -249,13 +258,15 @@ async def consume_sse(
                             continue
                         try:
                             piece_payload = json.loads(piece)
-                            payloads.append(piece_payload)
-                            if isinstance(piece_payload, dict) or (
-                                isinstance(piece_payload, list)
-                                and bool(piece_payload)
-                                and all(isinstance(elem, dict) for elem in piece_payload)
+                            if isinstance(piece_payload, list) and piece_payload and all(
+                                isinstance(elem, dict) for elem in piece_payload
                             ):
+                                payloads.extend(piece_payload)
                                 parsed_structured_json = True
+                            else:
+                                payloads.append(piece_payload)
+                                if isinstance(piece_payload, dict):
+                                    parsed_structured_json = True
                         except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
                             malformed_any = True
                     if malformed_any or not payloads:
@@ -273,7 +284,7 @@ async def consume_sse(
                 # 纯文本流保留前导/内部空格，避免 token 拼接丢失词间空白
                 payloads = [raw_joined]
         if parsed_structured_json:
-            saw_json = True
+            saw_json_events.add(event_key)
         if not raw_recorded:
             raw_lines_buf.append(trimmed)
         for payload in payloads:
@@ -355,7 +366,11 @@ async def consume_sse(
             payload_text = _truncated_line_payload(line)
             if payload_text is None:
                 return
-            if _looks_like_json_frame(payload_text) or saw_json:
+            if (
+                _looks_like_json_frame(payload_text)
+                or ((event_name or "message").strip().lower() or "message")
+                in saw_json_events
+            ):
                 result.malformed_frames += 1
                 return
         handle_line(line)

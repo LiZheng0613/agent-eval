@@ -27,6 +27,7 @@ from agent_eval.core.permissions import PermissionCode
 from agent_eval.core.security import get_current_operator
 from agent_eval.db.base import now
 from agent_eval.db.session import current_project_id, get_db
+from agent_eval.models.case_triage import CaseTriage, CaseTriageEvent
 from agent_eval.models.enums import ExecutionSource
 from agent_eval.models.environment import Environment
 from agent_eval.models.execution import ExecutionRecord
@@ -993,24 +994,67 @@ async def annotate_execution(
     if record is None:
         raise NotFoundError("执行记录不存在")
 
-    has_annotation = any(
-        (
-            payload.manual_issue_type,
-            payload.manual_root_cause,
-            payload.manual_note,
-        )
+    triage = await db.scalar(
+        select(CaseTriage)
+        .where(CaseTriage.execution_id == execution_id)
+        .with_for_update()
     )
-    record.manual_issue_type = (
+    changed_fields = payload.model_fields_set
+    new_issue_type = (
         payload.manual_issue_type.value if payload.manual_issue_type else None
     )
-    record.manual_root_cause = payload.manual_root_cause
-    record.manual_note = payload.manual_note
+    new_root_cause = payload.manual_root_cause
+    new_note = payload.manual_note
+    has_annotation = any(
+        (
+            new_issue_type,
+            new_root_cause,
+            new_note,
+        )
+    )
+    record.manual_issue_type = new_issue_type
+    record.manual_root_cause = new_root_cause
+    record.manual_note = new_note
     if has_annotation:
         record.marked_by = operator
         record.marked_at = datetime.now()
     else:
         record.marked_by = None
         record.marked_at = None
+    # C-01：人工标注与已有物化分诊行保持单一事实源；仅同步本次请求中
+    # 出现且实际变化的字段，并推进版本/写入时间线事件。
+    if triage is not None:
+        triage_changed = False
+        if (
+            "manual_issue_type" in changed_fields
+            and triage.issue_type != new_issue_type
+        ):
+            triage.issue_type = new_issue_type
+            triage_changed = True
+        if (
+            "manual_root_cause" in changed_fields
+            and triage.root_cause != new_root_cause
+        ):
+            triage.root_cause = new_root_cause
+            triage_changed = True
+        if "manual_note" in changed_fields and triage.note != new_note:
+            triage.note = new_note
+            triage_changed = True
+        if triage_changed:
+            triage.version = int(triage.version or 0) + 1
+            triage.updated_by = operator
+            db.add(
+                CaseTriageEvent(
+                    project_id=triage.project_id,
+                    triage_id=triage.id,
+                    from_stage=triage.stage,
+                    to_stage=triage.stage,
+                    action="ANNOTATE_SYNC",
+                    actor=operator,
+                    note=new_note,
+                    created_at=datetime.now(),
+                )
+            )
     await db.commit()
     detail = await _load_execution_detail(db, execution_id)
     # 人工标记也是执行状态的一部分：通知已打开的执行详情页即时刷新，
