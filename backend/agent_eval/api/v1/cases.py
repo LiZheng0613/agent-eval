@@ -3087,6 +3087,11 @@ async def compare_runs(
                     "generated_sql": turn.generated_sql,
                     "raw_db_data": turn.raw_db_data,
                     "rule_check": turn.rule_check,
+                    "judge_score": turn.judge_score,
+                    "judge_pass": turn.judge_pass,
+                    "dimension_scores": turn.dimension_scores,
+                    "error_tags": turn.error_tags,
+                    "judge_reason": turn.judge_reason,
                 }
                 for turn in record.turns
             ],
