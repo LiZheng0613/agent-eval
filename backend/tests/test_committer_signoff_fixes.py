@@ -406,3 +406,29 @@ def test_r02_triage_write_scope_normalizes_tz_and_validates_range() -> None:
     with pytest.raises(PydanticValidationError):
         TriageUpdateIn.model_validate({"stage": "IN_PROGRESS", "version": 1, "environment_id": -1})
 
+
+def test_e04_triage_summary_exposes_resolved_window_bounds() -> None:
+    from datetime import datetime
+
+    from agent_eval.schemas.triage import TriageStageCounts, TriageSummaryOut
+
+    base = {
+        "task_id": 1,
+        "total": 0,
+        "counts": TriageStageCounts(),
+        "closed": 0,
+        "closure_rate": 0.0,
+        "overdue": 0,
+        "auto_assigned": 0,
+        "unassigned": 0,
+    }
+    unbounded = TriageSummaryOut(**base)
+    assert unbounded.window_since is None
+    assert unbounded.window_until is None
+
+    since = datetime(2026, 12, 18, 0, 0, 0)
+    until = datetime(2026, 12, 19, 0, 0, 0)
+    bounded = TriageSummaryOut(**base, window_since=since, window_until=until)
+    assert bounded.window_since == since
+    assert bounded.window_until == until
+

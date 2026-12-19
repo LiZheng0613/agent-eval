@@ -62,6 +62,10 @@ export const useAuthStore = defineStore('auth', () => {
     error.value = null
     try {
       const result = await api.login(name, password)
+      // E-07：未经 logout 直接切到 /login 换号登录时，先断开旧通知流并清零游标，
+      // 避免新账号复用旧账号 lastDeliveryId 导致漏推低 id 通知。
+      disconnectNotificationStream()
+      resetLastDelivery()
       setToken(result.access_token)
       token.value = result.access_token
       user.value = { ...result.user }
@@ -93,6 +97,8 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const result = await onboardingApi.register(payload)
       if (result.status === 'ACTIVE' && result.access_token && result.user) {
+        disconnectNotificationStream()
+        resetLastDelivery()
         setToken(result.access_token)
         token.value = result.access_token
         // AUDIT-036：后端注册响应已返回 PLATFORM_MEMBER 的真实权限画像（load_user_auth），

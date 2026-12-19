@@ -128,6 +128,7 @@ async function submitJoinRequests(): Promise<void> {
     return
   }
   busy.value = true
+  const reasonText = reason.value.trim()
   const requestedRoleId = selectedProjectRole.value as number
   try {
     // AUDIT-033：按项目逐条容错（Promise.allSettled）——成功项立即移出选中列表，
@@ -135,7 +136,7 @@ async function submitJoinRequests(): Promise<void> {
     if (selectedProjects.value.length && requestedRoleId) {
       const outcome = await submitProjectJoinRequests(
         (payload) => onboardingApi.joinRequests.create(payload),
-        selectedProjects.value.map((projectId) => ({ projectId, requestedRoleId, reason: reason.value })),
+        selectedProjects.value.map((projectId) => ({ projectId, requestedRoleId, reason: reasonText })),
       )
       selectedProjects.value = applyJoinOutcomeToSelection(selectedProjects.value, outcome)
       if (outcome.succeeded.length) toast.success(`已提交 ${outcome.succeeded.length} 份团队加入申请，等待负责人审批`)
@@ -143,7 +144,6 @@ async function submitJoinRequests(): Promise<void> {
         const name = projects.value.find((item) => item.id === failure.projectId)?.name ?? `项目 #${failure.projectId}`
         toast.error(`${name}：${failure.message}`)
       }
-      if (!outcome.failed.length) reason.value = ''
     }
     if (selectedDomains.value.length) {
       // 业务域申请走单次请求（后端单事务），与团队申请部分失败无关，照常提交
@@ -151,10 +151,13 @@ async function submitJoinRequests(): Promise<void> {
         target_type: 'DOMAIN',
         requested_role_id: selectedDomainRole.value as number,
         domain_ids: selectedDomains.value,
-        reason: reason.value || null,
+        reason: reasonText || null,
       })
       toast.success(`已提交 ${result.count} 份业务域申请，等待负责人审批`)
       selectedDomains.value = []
+    }
+    // E-08：项目与业务域两个分支都完成后再清空理由，避免先清空导致业务域申请丢失原因。
+    if (!selectedProjects.value.length && !selectedDomains.value.length) {
       reason.value = ''
     }
   } catch (exc) {

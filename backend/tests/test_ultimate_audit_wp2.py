@@ -538,6 +538,23 @@ async def test_c03_triage_events_virtual_only_for_current_latest_scope(
                     db, task_row, old_id, allow_write=False, range_key="24h"
                 )
         headers = {"X-Project-Id": str(project_id)}
+        summary_all = await client.get(
+            f"/tasks/{task_id}/triage/summary",
+            headers=headers,
+        )
+        assert summary_all.status_code == 200, summary_all.text
+        assert summary_all.json()["window_since"] is None
+        assert summary_all.json()["window_until"] is None
+        summary_window = await client.get(
+            f"/tasks/{task_id}/triage/summary",
+            headers=headers,
+            params={"range": "24h"},
+        )
+        assert summary_window.status_code == 200, summary_window.text
+        window_body = summary_window.json()
+        assert window_body["window_since"] is not None
+        assert window_body["window_until"] is not None
+        assert window_body["window_since"] < window_body["window_until"]
         old_events = await client.get(
             f"/tasks/{task_id}/triage/items/{old_id}/events",
             headers=headers,

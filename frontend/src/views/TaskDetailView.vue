@@ -147,6 +147,7 @@ let unmounted = false
 const detailLatest = useLatestRequest()
 const rootLatest = useLatestRequest()
 const execLatest = useLatestRequest()
+const runsLatest = useLatestRequest()
 const actionBusy = ref(false)
 
 const isPeriodicPlan = computed(() => Boolean(plan.value))
@@ -387,12 +388,17 @@ function runPassRate(run: BatchTask): string {
 async function loadRuns(preferLatest = false): Promise<boolean> {
   const current = plan.value
   if (!current) return false
+  const intendedRootId = rootId.value
+  const isCurrentPlan = () =>
+    rootId.value === intendedRootId && plan.value?.id === current.id
+  const run = runsLatest.begin()
   runsLoading.value = true
   try {
     const data = await api.tasks.runs(current.id, {
       page: runsPage.value,
       page_size: runsPageSize.value,
     })
+    if (!run.isLatest() || !isCurrentPlan()) return false
     runs.value = data.items
     runsTotal.value = data.total
     runsSummary.value = data.summary
@@ -411,6 +417,7 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
         data.items.find((item) => ['RUNNING', 'PENDING'].includes(item.status)) ??
         data.items[0]
       if (preferred) {
+        if (!run.isLatest() || !isCurrentPlan()) return false
         const needsForce =
           selectedRunId.value === preferred.id &&
           (task.value?.status !== preferred.status ||
@@ -418,6 +425,7 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
         await selectRun(preferred.id, false, needsForce)
         return true
       }
+      if (!run.isLatest() || !isCurrentPlan()) return false
       selectedRunId.value = null
       task.value = null
       metrics.value = null
@@ -426,14 +434,17 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
     }
     return true
   } catch (exc) {
+    if (!run.isLatest() || isAbortError(exc)) return false
+    if (!isCurrentPlan()) return false
     reportError(exc)
     return false
   } finally {
-    runsLoading.value = false
+    if (run.isLatest()) runsLoading.value = false
   }
 }
 
 async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void> {
+  const intendedRootId = rootId.value
   const run = detailLatest.begin()
   try {
     const [detail, taskMetrics, executionPageData, candidates] = await Promise.all([
@@ -444,20 +455,26 @@ async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void>
       // 可重试候选仅用于批量勾选；老版本后端没有该接口时不阻塞详情加载。
       api.tasks.retryCandidates(id).catch(() => null),
     ])
-    if (!run.isLatest()) return
+    if (!run.isLatest() || rootId.value !== intendedRootId) return
     task.value = detail
     metrics.value = taskMetrics
     executions.value = executionPageData.items
     executionTotal.value = executionPageData.total
     retryCandidates.value = candidates
-    if (!run.isLatest()) return
+    if (!run.isLatest() || rootId.value !== intendedRootId) return
     lastExecutionLoadAt = Date.now()
     patchRun(detail)
     syncLive(detail)
     void scrollToFocusedExecution()
   } catch (exc) {
     // 被更新的请求打断属于正常竞态，不弹错误；其余异常继续交给调用方处理。
-    if (isAbortError(exc) || !run.isLatest()) return
+    if (
+      isAbortError(exc) ||
+      !run.isLatest() ||
+      rootId.value !== intendedRootId
+    ) {
+      return
+    }
     throw exc
   }
 }
@@ -474,8 +491,10 @@ async function loadRoot(): Promise<void> {
   notFound.value = false
   try {
     const detail = await api.tasks.get(id, run.signal)
-    if (!run.isLatest()) return
+    if (!run.isLatest() || rootId.value !== id) return
     if (isMultiRunRoot(detail)) {
+      detailLatest.cancel()
+      execLatest.cancel()
       plan.value = detail
       runsPage.value = 1
       selectedRunId.value = null
@@ -489,7 +508,7 @@ async function loadRoot(): Promise<void> {
       await loadTaskDetail(id, detail)
     }
   } catch (exc) {
-    if (!run.isLatest() || isAbortError(exc)) return
+    if (!run.isLatest() || isAbortError(exc) || rootId.value !== id) return
     plan.value = null
     task.value = null
     metrics.value = null
@@ -686,11 +705,17 @@ function applyTaskSummary(event: TaskProgressEvent): void {
 async function reloadPlanAndRuns(preferLatest: boolean): Promise<void> {
   const current = plan.value
   if (!current) return
+  const intendedRootId = rootId.value
+  const isCurrentPlan = () =>
+    rootId.value === intendedRootId && plan.value?.id === current.id
   try {
-    plan.value = await api.tasks.get(current.id)
+    const nextPlan = await api.tasks.get(current.id)
+    if (!isCurrentPlan()) return
+    plan.value = nextPlan
   } catch {
     // 计划详情刷新失败不阻塞轮次列表；链状态保持上一次值
   }
+  if (!isCurrentPlan()) return
   await loadRuns(preferLatest)
 }
 
@@ -1014,6 +1039,7 @@ async function refresh(): Promise<void> {
 }
 
 async function selectRun(runId: number, resetPage = true, force = false): Promise<void> {
+  if (plan.value && rootId.value !== plan.value.id) return
   if (!force && selectedRunId.value === runId && task.value?.id === runId) return
   disconnectSocket()
   selectedRunId.value = runId
@@ -1429,6 +1455,10 @@ watch(
   rootId,
   (id, previous) => {
     if (id === previous) return
+    runsLatest.cancel()
+    detailLatest.cancel()
+    execLatest.cancel()
+    runsLoading.value = false
     disconnectSocket()
     if (planReloadTimer !== null) {
       window.clearTimeout(planReloadTimer)

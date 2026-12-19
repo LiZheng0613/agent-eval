@@ -984,6 +984,37 @@ watch(
   { immediate: true },
 )
 
+// E-06：同一 executionId 原地切换 query 时，聚类上下文也属于队列源上下文；
+// 必须同步更新/清除快照 cluster 并让 attach 重新评估，避免返回链接残留旧聚类筛选。
+const routeClusterSignature = computed(() =>
+  CLUSTER_QUERY_KEYS.map((key) => {
+    const raw = route.query[key]
+    const value = Array.isArray(raw) ? raw[0] : raw
+    return typeof value === 'string' ? value : ''
+  }).join('\u0000'),
+)
+
+watch(
+  () => [routeClusterSignature.value, origin.value] as const,
+  ([signature, nextOrigin], previous) => {
+    if (
+      previous &&
+      previous[0] === signature &&
+      previous[1] === nextOrigin
+    ) {
+      return
+    }
+    ensureSnapshotClusterContext()
+    if (!queueEnabled.value) {
+      queueOpen.value = false
+      queueAttachStarted = false
+      return
+    }
+    queueAttachStarted = false
+    void attachExecutionQueue()
+  },
+)
+
 // 当前执行标记 / 状态 / 得分更新时，只原地刷新队列行，不重排冻结队列。
 watch(
   () => queue.snapshot.value,

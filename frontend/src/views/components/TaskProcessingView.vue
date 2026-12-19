@@ -95,6 +95,8 @@ function switchClusterTask(taskId: number): void {
 }
 
 const summary = ref<TriageSummary | null>(null)
+const summaryWindowSince = ref<string | null>(null)
+const summaryWindowUntil = ref<string | null>(null)
 const items = ref<TriageItem[]>([])
 const assignees = ref<TriageAssignee[]>([])
 const clusters = ref<TriageCluster[]>([])
@@ -274,13 +276,19 @@ function selectionIds(): number[] {
 
 async function loadSummary(): Promise<void> {
   const seq = ++summarySeq
+  summaryWindowSince.value = null
+  summaryWindowUntil.value = null
   try {
     const query: { range?: '24h' | '7d' | '30d'; environment_id?: number } = {
       range: triageRange.value || undefined,
     }
     if (environmentId.value !== null) query.environment_id = environmentId.value
     const result = await api.tasks.triageSummary(props.task.id, query)
-    if (seq === summarySeq) summary.value = result
+    if (seq === summarySeq) {
+      summary.value = result
+      summaryWindowSince.value = result.window_since ?? null
+      summaryWindowUntil.value = result.window_until ?? null
+    }
   } catch (exc) {
     if (seq === summarySeq) toast.error(errorMessage(exc))
   }
@@ -323,6 +331,8 @@ function triageWriteScope(): Pick<
   return {
     environment_id: environmentId.value,
     range: triageRange.value || undefined,
+    ...(summaryWindowSince.value ? { since: summaryWindowSince.value } : {}),
+    ...(summaryWindowUntil.value ? { until: summaryWindowUntil.value } : {}),
   }
 }
 

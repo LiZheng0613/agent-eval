@@ -1184,6 +1184,8 @@ async def triage_summary(
         overdue=overdue,
         auto_assigned=auto_assigned,
         unassigned=counts.unassigned,
+        window_since=effective_since,
+        window_until=effective_until,
     )
 
 

@@ -237,9 +237,12 @@ async function loadCases(): Promise<boolean> {
     total.value = pageData.total
     rememberSelectedStatus(pageData.items)
     void loadPendingMap(pageData.items)
-    if (cases.value.length === 0 && page.value > 1) {
-      page.value -= 1
-      await loadCases()
+    if (pageData.items.length === 0 && page.value > 1) {
+      const clamped = pageData.total > 0 ? Math.max(1, Math.ceil(pageData.total / pageSize.value)) : 1
+      if (clamped !== page.value) {
+        page.value = clamped
+        return await loadCases()
+      }
     }
     if (!splitSelectedId.value || !cases.value.some((item) => item.id === splitSelectedId.value)) {
       splitSelectedId.value = cases.value[0]?.id ?? null
@@ -1238,9 +1241,12 @@ async function loadTrash(keywordOverride?: string): Promise<void> {
     if (data.total === 0) trashSelectAll.value = false
     const visibleIds = new Set(data.items.map((item) => item.id))
     trashSelectedIds.value = trashSelectedIds.value.filter((id) => visibleIds.has(id))
-    if (trashItems.value.length === 0 && trashPage.value > 1) {
-      trashPage.value -= 1
-      await loadTrash()
+    if (data.items.length === 0 && trashPage.value > 1) {
+      const clamped = data.total > 0 ? Math.max(1, Math.ceil(data.total / trashPageSize.value)) : 1
+      if (clamped !== trashPage.value) {
+        trashPage.value = clamped
+        return await loadTrash()
+      }
     }
   } catch (exc) {
     if (!run.isLatest() || isAbortError(exc)) return

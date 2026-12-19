@@ -3174,6 +3174,8 @@ export interface TriageSummary {
   overdue: number
   auto_assigned: number
   unassigned: number
+  window_since?: string | null
+  window_until?: string | null
 }
 
 export interface TriageAssignee {

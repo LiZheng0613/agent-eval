@@ -11,6 +11,7 @@ import {
 import { useBackdropDismiss } from '../../composables/useBackdropDismiss'
 import { isConfirmOpen } from '../../composables/useConfirm'
 import { hasOpenEscLayer } from '../../composables/useEscLayer'
+import { isAbortError, useLatestRequest } from '../../composables/useLatestRequest'
 import { errorMessage } from '../../utils/errors'
 import { formatDateTime } from '../../utils/format'
 import { useToastStore } from '../../stores/toast'
@@ -39,6 +40,10 @@ const traceLoading = ref(false)
 const panelRef = ref<HTMLElement | null>(null)
 const commentRef = ref<HTMLTextAreaElement | null>(null)
 let lastFocused: HTMLElement | null = null
+const detailLatest = useLatestRequest()
+const traceLatest = useLatestRequest()
+let bodyOverflowBeforeLock = ''
+let bodyOverflowLocked = false
 
 const detailJson = computed<Record<string, unknown>>(() => detail.value?.detail_json ?? {})
 const impact = computed<Record<string, unknown>>(
@@ -102,19 +107,21 @@ const hasAnyAction = computed(
   () => detail.value?.actions.some((action) => (ACTION_KEYS as readonly string[]).includes(action)) ?? false,
 )
 
-async function loadRoles(): Promise<void> {
+async function loadRoles(isLatest: () => boolean = () => true): Promise<void> {
+  if (!isLatest()) return
   if (!isAccessRoleAdjustment.value) {
     roleOptions.value = []
     return
   }
+  const scope = roleScope.value
+  const projectId = detail.value?.target_project_id ?? undefined
+  const domainId = detail.value?.target_domain_id ?? undefined
   try {
-    const fetched = await onboardingApi.roles(roleScope.value, {
-      projectId: detail.value?.target_project_id ?? undefined,
-      domainId: detail.value?.target_domain_id ?? undefined,
-    })
+    const fetched = await onboardingApi.roles(scope, { projectId, domainId })
+    if (!isLatest()) return
     roleOptions.value = fetched.filter((role) => role.grantable !== false)
   } catch {
-    roleOptions.value = []
+    if (isLatest()) roleOptions.value = []
   }
 }
 
@@ -128,26 +135,53 @@ function pretty(value: unknown): string {
 }
 
 async function load(): Promise<void> {
-  if (!props.open || !props.approvalId) return
-  loading.value = true
-  confirmingApprove.value = false
+  if (!props.open || !props.approvalId) {
+    detailLatest.cancel()
+    traceLatest.cancel()
+    detail.value = null
+    loading.value = false
+    traceLoading.value = false
+    approvedRoleId.value = null
+    roleOptions.value = []
+    preserveGolden.value = false
+    overwriteExisting.value = false
+    traceData.value = null
+    traceError.value = ''
+    resetCredentialFields()
+    return
+  }
+  const requestedId = props.approvalId
+  const isCurrent = () =>
+    props.open && props.approvalId === requestedId
+  const run = detailLatest.begin()
+  traceLatest.cancel()
+  traceLoading.value = false
   traceData.value = null
   traceError.value = ''
+  detail.value = null
+  approvedRoleId.value = null
+  roleOptions.value = []
+  preserveGolden.value = false
+  overwriteExisting.value = false
+  loading.value = true
+  confirmingApprove.value = false
   resetCredentialFields()
   try {
-    const row = await api.approvals.detail(props.approvalId)
+    const row = await api.approvals.detail(requestedId)
+    if (!run.isLatest() || !isCurrent()) return
     detail.value = row
     comment.value = ''
     const approved = row.detail_json?.approved_role_id
     approvedRoleId.value = typeof approved === 'number' ? approved : null
     preserveGolden.value = Boolean(row.detail_json?.preserve_golden)
     overwriteExisting.value = Boolean(row.detail_json?.overwrite_existing)
-    await loadRoles()
+    await loadRoles(() => run.isLatest() && isCurrent())
   } catch (exc) {
+    if (!run.isLatest() || isAbortError(exc) || !isCurrent()) return
     detail.value = null
     toast.error(errorMessage(exc, '加载审批详情失败'))
   } finally {
-    loading.value = false
+    if (run.isLatest()) loading.value = false
   }
 }
 
@@ -210,14 +244,30 @@ function onPanelKeydown(event: KeyboardEvent): void {
   }
 }
 
+function setBodyScrollLock(locked: boolean): void {
+  if (locked) {
+    if (!bodyOverflowLocked) {
+      bodyOverflowBeforeLock = document.body.style.overflow
+      bodyOverflowLocked = true
+    }
+    document.body.style.overflow = 'hidden'
+  } else if (bodyOverflowLocked) {
+    document.body.style.overflow = bodyOverflowBeforeLock
+    bodyOverflowLocked = false
+  }
+}
+
+watch(() => props.open, setBodyScrollLock, { immediate: true })
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
-  if (props.open) document.body.style.overflow = 'hidden'
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
-  document.body.style.overflow = ''
+  setBodyScrollLock(false)
+  detailLatest.cancel()
+  traceLatest.cancel()
 })
 
 function close(): void {
@@ -251,7 +301,14 @@ function focusComment(): void {
 }
 
 async function act(kind: 'approve' | 'reject' | 'request_changes' | 'withdraw' | 'resubmit'): Promise<void> {
-  if (!detail.value) return
+  if (
+    !detail.value ||
+    !props.open ||
+    props.approvalId == null ||
+    detail.value.id !== props.approvalId
+  ) {
+    return
+  }
   if (kind === 'approve' && !confirmingApprove.value) {
     confirmingApprove.value = true
     return
@@ -298,16 +355,36 @@ async function act(kind: 'approve' | 'reject' | 'request_changes' | 'withdraw' |
 }
 
 async function loadTrace(): Promise<void> {
-  if (!detail.value) return
+  if (!detail.value || !props.open || props.approvalId !== detail.value.id) return
+  const traceForId = detail.value.id
+  const run = traceLatest.begin()
   traceLoading.value = true
   traceError.value = ''
   try {
-    traceData.value = await api.approvals.evidenceTrace(detail.value.id)
+    const data = await api.approvals.evidenceTrace(traceForId)
+    if (
+      !run.isLatest() ||
+      !props.open ||
+      props.approvalId !== traceForId ||
+      detail.value?.id !== traceForId
+    ) {
+      return
+    }
+    traceData.value = data
   } catch (exc) {
+    if (
+      !run.isLatest() ||
+      isAbortError(exc) ||
+      !props.open ||
+      props.approvalId !== traceForId ||
+      detail.value?.id !== traceForId
+    ) {
+      return
+    }
     traceData.value = null
     traceError.value = errorMessage(exc, '加载执行证据失败')
   } finally {
-    traceLoading.value = false
+    if (run.isLatest()) traceLoading.value = false
   }
 }
 

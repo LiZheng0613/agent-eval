@@ -54,6 +54,10 @@ class TriageSummaryOut(BaseModel):
     overdue: int
     auto_assigned: int
     unassigned: int
+    # E-04：读接口返回解析后的实际时间窗锚点（无时间筛选时为 None），
+    # 前端写操作可冻结并回传该显式边界，避免相对 range 跨边界漂移。
+    window_since: datetime | None = None
+    window_until: datetime | None = None
 
 
 class TriageAssigneeOut(BaseModel):
