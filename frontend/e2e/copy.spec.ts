@@ -191,12 +191,12 @@ function expectCaseCopied(
   expect(copied.code).toBe(`${source.code}-COPY`)
   expect(copied.name).toBe(`${source.name}（副本）`)
   expect(copied.current_version).toBe(1)
-  // 不继承旧评审结论：答案契约 + HIGH 风险的新用例按后端规则自动进入待评审，其余为无需评审。
-  const autoPending =
-    source.grading_mode === 'ANSWER_CONTRACT' && source.risk_level === 'HIGH'
+  // 不继承旧评审结论：按后端 B-01 规则，HIGH 风险的新用例（不论判分模式）会自动进入待评审，
+  // 并清空冻结数据集版本；其余用例为无需评审并保留默认 v1。
+  const autoPending = source.risk_level === 'HIGH'
   expect(copied.review_status).toBe(autoPending ? 'PENDING' : 'NOT_REQUIRED')
   expect(copied.reviewed_by ?? null).toBeNull()
-  expect(copied.dataset_version).toBe('v1')
+  expect(copied.dataset_version).toBe(autoPending ? null : 'v1')
 }
 
 /** 打开复制抽屉 → 可选修改 → 提交 → 通过 API 取回副本。 */
