@@ -275,18 +275,72 @@ const selfSkipReason = computed(() => props.model.selfCheckSkipReason)
 // 通过的用例不展示任何自检相关内容；未通过的执行即使无记录也保留诚实空态
 const executionPassed = computed(() => props.model.executionPassed)
 
-const judgePrompt = computed(() => props.model.judges.find((judge) => judge.judge_prompt)?.judge_prompt ?? '')
-const judgeRaw = computed(() => (props.model.judges[0]?.raw_response as unknown) ?? null)
+/** 是否轮次级（静态多轮 PER_TURN）裁决模式：依据执行级真实特征，不凭用例类型误判历史数据 */
+const turnScoped = computed(() => {
+  const rawJr = props.detail?.judge_result
+  const judgeResult =
+    rawJr && typeof rawJr === 'object' && !Array.isArray(rawJr)
+      ? (rawJr as Record<string, unknown>)
+      : null
+  const rawQuality = judgeResult?.quality
+  const quality =
+    rawQuality && typeof rawQuality === 'object' && !Array.isArray(rawQuality)
+      ? (rawQuality as Record<string, unknown>)
+      : null
+  if (judgeResult?.scoring_scope === 'PER_TURN' || quality?.scoring_scope === 'PER_TURN') return true
+  if (props.model.judges.some((judge) => judge.turn_index != null)) return true
+  return props.turns.some((item) => {
+    const turn = item.turn
+    return (
+      turn.judge_score != null ||
+      turn.judge_pass != null ||
+      (turn.dimension_scores != null && Object.keys(turn.dimension_scores).length > 0) ||
+      Boolean(turn.judge_reason)
+    )
+  })
+})
+/** 当前轮次的裁判记录：优先按 turn_index 精确匹配；轮次级模式下缺失时不借用会话级记录。 */
+const turnJudges = computed(() => {
+  const index = props.turn?.index
+  if (index === undefined || index === null) return []
+  const exact = props.model.judges.filter((judge) => judge.turn_index === index)
+  if (exact.length) return exact
+  if (turnScoped.value) return []
+  return props.model.judges.filter((judge) => judge.turn_index == null)
+})
+/** 当前轮是否存在后端逐轮裁决记录（静态多轮） */
+const hasTurnLevelJudges = computed(
+  () =>
+    props.turn != null &&
+    (turnScoped.value ||
+      props.model.judges.some((judge) => judge.turn_index === props.turn?.index)),
+)
+/** 轮次级模式但本轮没有任何裁判行（例如本轮裁判调用全部失败） */
+const missingTurnJudgeRecord = computed(
+  () => hasTurnLevelJudges.value && turnJudges.value.length === 0,
+)
+/** 多轮会话级结论仅在非轮次级模式下作为本轮上下文字段回落展示 */
+const showSessionJudgeReason = computed(
+  () =>
+    !turnScoped.value &&
+    multiTurn.value &&
+    !props.turn?.judgeReason &&
+    Boolean(props.turn?.sessionJudgeReason),
+)
+const judgePrompt = computed(
+  () => turnJudges.value.find((judge) => judge.judge_prompt)?.judge_prompt ?? '',
+)
+const judgeRaw = computed(() => (turnJudges.value[0]?.raw_response as unknown) ?? null)
 /** 多裁判时原始返回只是第 1 位裁判的报文，不能让人以为是裁决合并结果 */
 const judgeRawScope = computed(() =>
-  props.model.judges.length > 1 ? `第 1 / ${props.model.judges.length} 位裁判` : '',
+  turnJudges.value.length > 1 ? `第 1 / ${turnJudges.value.length} 位裁判` : '',
 )
 const judgeModel = computed(() => {
-  const names = props.model.judges.map((judge) => judge.model_name).filter(Boolean)
+  const names = turnJudges.value.map((judge) => judge.model_name).filter(Boolean)
   return names.length ? [...new Set(names)].join(' / ') : '未记录'
 })
 const judgeTokens = computed(() =>
-  props.model.judges.reduce((sum, judge) => sum + (judge.prompt_tokens ?? 0) + (judge.completion_tokens ?? 0), 0),
+  turnJudges.value.reduce((sum, judge) => sum + (judge.prompt_tokens ?? 0) + (judge.completion_tokens ?? 0), 0),
 )
 /**
  * 裁判 tokens 的来源：有 judge 行就只认明细 —— 明细落库为 0 时也不能换成执行级合计，
@@ -295,9 +349,11 @@ const judgeTokens = computed(() =>
  * 但 execution_record.judge_tokens 有值；这时只能给执行级合计，不能说「未记录」。
  */
 const judgeTokensInfo = computed<{ value: number | null; scope: 'judge' | 'execution' | 'none' }>(() => {
-  if (props.model.judges.length) {
+  if (turnJudges.value.length) {
     return judgeTokens.value > 0 ? { value: judgeTokens.value, scope: 'judge' } : { value: null, scope: 'none' }
   }
+  // 逐轮裁决模式本轮无裁判行：不借用执行级合计冒充本轮裁判用量
+  if (turnScoped.value) return { value: null, scope: 'none' }
   const total = props.detail?.judge_tokens ?? 0
   return total > 0 ? { value: total, scope: 'execution' } : { value: null, scope: 'none' }
 })
@@ -308,16 +364,21 @@ const judgeTokensText = computed(() =>
 /** 多裁判时 tokens 是几位裁判的加总，必须连带说明，避免读成第 1 位裁判的量 */
 const judgeTokensNote = computed(() => {
   if (judgeTokensInfo.value.scope === 'execution') return '（执行级合计 · judge_result 明细未落库）'
-  if (judgeTokensInfo.value.scope === 'judge' && props.model.judges.length > 1) {
-    return `（${props.model.judges.length} 位裁判合计）`
+  if (judgeTokensInfo.value.scope === 'judge' && turnJudges.value.length > 1) {
+    return `（${turnJudges.value.length} 位裁判合计）`
   }
   return ''
 })
-/** 本轮结论优先；多轮没有轮次级 reason 时明确标注为会话级结论 */
+/** 本轮结论优先；多轮没有轮次级 reason 时明确标注为会话级结论（轮次级模式不借用） */
 const judgeConclusion = computed(() => {
   const turn = props.turn
   if (!turn) return '裁判未给出结论'
   if (turn.judgeReason) return turn.judgeReason
+  if (turnScoped.value) {
+    return missingTurnJudgeRecord.value
+      ? '本轮暂无裁判记录（无对应 JudgeResult 行）'
+      : '裁判未给出结论'
+  }
   if (multiTurn.value && turn.sessionJudgeReason) return `（会话级，不归属本轮）${turn.sessionJudgeReason}`
   return '裁判未给出结论'
 })
@@ -544,12 +605,18 @@ async function copyJudgeFlow(): Promise<void> {
   const attribution = `错误归因 ${tags.value.length + sessionTags.value.length} 条`
   /** 终止类硬失败也否决 pass：复制文本要写清，不能只留「pass = false + 高分」 */
   const termNote = terminationLabel.value ? ` · ${terminationLabel.value}（终止类硬失败否决 pass）` : ''
-  /** 多轮只有整通一次裁决：复制文本也必须写清是执行级结论，不能挂到本轮 */
-  const verdictLine = multiTurn.value
-    ? `执行级 pass = ${execPassLabel.value} · 执行级${scoreName} ${fmtScore(props.model.totalScore)} · ${attribution}（整通一次裁决，不归属本轮）${termNote}`
-    : contract
-      ? `质量分 ${fmtScore(turn.score)} · ${attribution}（pass 不由裁判给出，按契约闸门计算）${termNote}`
-      : `pass = ${turn.pass} · ${scoreName} ${fmtScore(turn.score)} · ${attribution}${termNote}`
+  /** 静态多轮逐轮裁决时展示本轮自己的结论；动态多轮仍是整通一次裁决，必须写清不归属本轮 */
+  const verdictLine = missingTurnJudgeRecord.value
+    ? `本轮暂无裁判记录（本轮无对应 JudgeResult 行） · ${attribution}${termNote}`
+    : hasTurnLevelJudges.value
+      ? contract
+        ? `本轮质量分 ${fmtScore(turn.score)} · ${attribution}（pass 不由裁判给出，按契约闸门计算）${termNote}`
+        : `本轮 pass = ${turn.verdict === 'unknown' ? '—' : turn.pass} · 本轮${scoreName} ${fmtScore(turn.score)} · ${attribution}${termNote}`
+      : multiTurn.value
+        ? `执行级 pass = ${execPassLabel.value} · 执行级${scoreName} ${fmtScore(props.model.totalScore)} · ${attribution}（整通一次裁决，不归属本轮）${termNote}`
+        : contract
+          ? `质量分 ${fmtScore(turn.score)} · ${attribution}（pass 不由裁判给出，按契约闸门计算）${termNote}`
+          : `pass = ${turn.pass} · ${scoreName} ${fmtScore(turn.score)} · ${attribution}${termNote}`
   /** 复制文本补一行「校验」：pass = false 的分数或门槛依据要能自证，不能只丢一个布尔值 */
   const gatePart =
     terminationLabel.value && turn.verdict !== 'unknown'
@@ -859,9 +926,12 @@ const selfTriggerValue = computed(() => {
               </div>
 
               <div class="djv-body">
-                <span v-if="!turn.judgeReason && multiTurn && turn.sessionJudgeReason" class="djv-src">会话级结论 · 未拆分到本轮</span>
-                <p v-if="turn.judgeReason || (multiTurn && turn.sessionJudgeReason)">
+                <span v-if="showSessionJudgeReason" class="djv-src">会话级结论 · 未拆分到本轮</span>
+                <p v-if="turn.judgeReason || showSessionJudgeReason">
                   {{ turn.judgeReason || turn.sessionJudgeReason }}
+                </p>
+                <p v-else-if="missingTurnJudgeRecord" class="muted">
+                  本轮暂无裁判记录（本轮没有对应的 JudgeResult 行，可能裁判调用失败），不借用其他轮或会话级结论。
                 </p>
                 <p v-else class="muted">执行记录没有给出这一轮的裁判结论原文，不代裁判补写。</p>
                 <div class="djv-meta">
@@ -1072,14 +1142,18 @@ const selfTriggerValue = computed(() => {
                 </div>
               </div>
             </div>
-            <div v-else class="dempty">执行记录既没有裁决 Prompt，也没有裁判原始返回。</div>
+            <div v-else class="dempty">{{
+              missingTurnJudgeRecord
+                ? '本轮暂无裁判记录（无对应 JudgeResult 行），没有本轮裁决 Prompt 与裁判原始返回。'
+                : '执行记录既没有裁决 Prompt，也没有裁判原始返回。'
+            }}</div>
             <div class="dkv" style="margin-top: 8px">
               <div class="kv"><span class="k">裁判模型</span><span class="v">{{ judgeModel }}</span></div>
               <div class="kv"><span class="k">裁判 tokens</span><span class="v">{{ judgeTokensText }}<em v-if="judgeTokensNote">{{ judgeTokensNote }}</em></span></div>
               <div class="kv"><span class="k">trace</span><span class="v">{{ traceUid || '未记录' }}</span></div>
             </div>
             <div v-if="judgeRawScope" class="dsub">
-              本执行由 {{ model.judges.length }} 位裁判交叉裁决；上面展开的是{{ judgeRawScope }}的原始返回，不代表合并后的执行级结论。
+              本执行由 {{ turnJudges.length }} 位裁判交叉裁决；上面展开的是{{ judgeRawScope }}的原始返回，不代表合并后的执行级结论。
             </div>
           </section>
         </template>
@@ -1445,7 +1519,9 @@ const selfTriggerValue = computed(() => {
               <span>流程裁决</span>
               <span class="badge">输入 → 裁判 → 返回 → 校验</span>
               <span class="sp" />
-              <span v-if="multiTurn" class="badge">执行级 · 整通一次裁决</span>
+              <span v-if="multiTurn" class="badge">{{
+                hasTurnLevelJudges ? '轮次级 · 逐轮裁决' : '执行级 · 整通一次裁决'
+              }}</span>
               <span class="badge">
                 {{ judgeModel }}<template v-if="judgeTemperature !== null"> · temp {{ judgeTemperature }}</template>
               </span>
@@ -1467,13 +1543,19 @@ const selfTriggerValue = computed(() => {
                 </div>
                 <div class="ln">
                   <span class="k">调用</span>
-                  <span class="v">{{ judgeModel }}<em>裁判 tokens {{ judgeTokensText }}{{ judgeTokensNote }}{{ multiTurn ? ' · 整通一次裁决' : '' }}</em></span>
+                  <span class="v">{{ judgeModel }}<em>裁判 tokens {{ judgeTokensText }}{{ judgeTokensNote }}{{ missingTurnJudgeRecord ? ' · 本轮暂无裁判记录' : hasTurnLevelJudges ? ' · 本轮独立裁决' : multiTurn ? ' · 整通一次裁决' : '' }}</em></span>
                 </div>
                 <div class="ln">
                   <span class="k">返回</span>
                   <span class="v">
-                    <template v-if="model.gradingMode === 'ANSWER_CONTRACT'">
-                      <template v-if="multiTurn">
+                    <template v-if="missingTurnJudgeRecord">
+                      本轮暂无裁判记录（无对应 JudgeResult 行）<em>{{ judgeConclusion }}</em>
+                    </template>
+                    <template v-else-if="model.gradingMode === 'ANSWER_CONTRACT'">
+                      <template v-if="hasTurnLevelJudges">
+                        本轮质量分 {{ fmtScore(turn.score) }} · 错误归因 {{ tags.length + sessionTags.length }} 条<em>{{ judgeConclusion }}</em>
+                      </template>
+                      <template v-else-if="multiTurn">
                         执行级质量分 {{ fmtScore(model.totalScore) }} · 错误归因 {{ tags.length + sessionTags.length }} 条<em>{{ appendClause(judgeConclusion, '质量分与闸门都是执行级结果，不拆到本轮') }}</em>
                       </template>
                       <template v-else>
@@ -1481,7 +1563,10 @@ const selfTriggerValue = computed(() => {
                       </template>
                     </template>
                     <template v-else>
-                      <template v-if="multiTurn">
+                      <template v-if="hasTurnLevelJudges">
+                        本轮 pass = {{ turn.verdict === 'unknown' ? '—' : turn.pass }} · 本轮综合分 {{ fmtScore(turn.score) }} · 错误归因 {{ tags.length + sessionTags.length }} 条<em>{{ judgeConclusion }}</em>
+                      </template>
+                      <template v-else-if="multiTurn">
                         执行级 pass = {{ execPassLabel }} · 执行级综合分 {{ fmtScore(model.totalScore) }} · 错误归因 {{ tags.length + sessionTags.length }} 条<em>{{ judgeConclusion }}</em>
                       </template>
                       <template v-else-if="turn.verdict === 'unknown'">
@@ -1547,10 +1632,14 @@ const selfTriggerValue = computed(() => {
                   </div>
                 </div>
               </div>
-              <div v-else class="dempty">执行记录没有裁决 Prompt 与裁判原始返回。</div>
+              <div v-else class="dempty">{{
+                missingTurnJudgeRecord
+                  ? '本轮暂无裁判 Prompt 与原始返回（本轮没有对应 JudgeResult 行），不借用其他轮或会话级记录。'
+                  : '执行记录没有裁决 Prompt 与裁判原始返回。'
+              }}</div>
               <div class="dsub">
                 trace {{ traceUid || '未记录' }}；「判定」段的裁决记录只做就地预览，这里保存完整原始报文。
-                <template v-if="judgeRawScope">本执行由 {{ model.judges.length }} 位裁判交叉裁决，这里展开的是{{ judgeRawScope }}的原始返回，执行级结论按 {{ model.judges.length }} 位合并（{{ model.totalScore === null ? '未记录综合分' : `综合分 ${fmtScore(model.totalScore)}` }}）。</template>
+                <template v-if="judgeRawScope">本执行由 {{ turnJudges.length }} 位裁判交叉裁决，这里展开的是{{ judgeRawScope }}的原始返回，执行级结论按 {{ turnJudges.length }} 位合并（{{ model.totalScore === null ? '未记录综合分' : `综合分 ${fmtScore(model.totalScore)}` }}）。</template>
               </div>
             </section>
           </div>

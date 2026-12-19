@@ -2,8 +2,8 @@
 doc_id: FEATURE-04
 title: 用例 Excel 格式、答案契约判分与执行 Trace 数据契约
 status: Accepted
-version: 3.0.0
-updated: 2026-12-07
+version: 3.1.0
+updated: 2026-12-19
 scope: TestCase / Excel Import-Export / Answer Contract Grading / Trace Data Contract
 ---
 
@@ -72,8 +72,8 @@ scope: TestCase / Excel Import-Export / Answer Contract Grading / Trace Data Con
 | 维度 | 4 维评分（`LEGACY`） | 答案契约（`ANSWER_CONTRACT`） |
 | :--- | :--- | :--- |
 | **判定主体** | LLM 裁判 + 规则硬校验 | 代码确定性四道闸门（LLM 仅用于 claim 抽取补充、`text/boolean` 语义等价与跑题复核） |
-| **通过公式** | `规则硬校验全过 AND 4 维加权总分 ≥ pass_threshold`（数据准确性 0 分一票否决） | **`safety AND behavior AND facts AND extras` 四道全过**（分数仅排序不决定通过） |
-| **无条件失败** | `MAX_TURNS_EXCEEDED` / `REPETITION_ABORT` | 同左 |
+| **通过公式** | `规则硬校验全过 AND 4 维加权总分 ≥ pass_threshold`（数据准确性 0 分一票否决）；静态多轮按轮独立裁决后整通聚合 | **`safety AND behavior AND facts AND extras` 四道全过**（分数仅排序不决定通过）；静态多轮附带质量分按轮评分仅参考 |
+| **无条件失败** | `MAX_TURNS_EXCEEDED` / `REPETITION_ABORT`；静态多轮任一已执行轮次失败或 `fail_fast` 中断 | 同左（`pass_flag` 仍只由最终答案四道契约闸门 + 终止状态决定） |
 | **适用场景** | 开放式问答、多轮服务体验、话术规范、逻辑推理 | 金额/笔数/账期等可枚举事实、需严防静默假设与数字幻觉的高合规问答 |
 
 > 混用是常态：同一项目可用契约用例守住「数值与应对不能错」，用 4 维用例评估「表达与体验好不好」。
@@ -90,7 +90,7 @@ scope: TestCase / Excel Import-Export / Answer Contract Grading / Trace Data Con
 | **4. `extras`** | 正则抽取数字/日期 + 锚点比对（纯代码） | 仅 `extras_policy = "strict"` 时生效：出现无法对应任何 `must`/`may` 期望事实的无据数字或日期 |
 
 - **LLM 降级取舍**：当 claim 抽取或语义增强 LLM 不可用时，系统降级为纯正则并将无法确定性判定的 `text/boolean` 标记为 `degraded`（忽略放行），防止模型抖动导致大面积误杀；但当语义增强高置信度判为「不等价」时收敛为失败。
-- **评分卡（仅排序参考）**：`fact_completeness (0.5)` + `assumption_honesty (0.2)` + `clarity (0.2)` + `helpful_extra (0.1)`；同时契约模式仍附跑 4 维裁判将结果写入 `judge_result.quality` 供体验参考（不参与 `passed` 门禁）。
+- **评分卡（仅排序参考）**：`fact_completeness (0.5)` + `assumption_honesty (0.2)` + `clarity (0.2)` + `helpful_extra (0.1)`；同时契约模式仍附跑 4 维裁判将结果写入 `judge_result.quality` 供体验参考（不参与 `passed` 门禁）。静态多轮用例的质量分裁判同步升级为**逐轮 `advisory_only=True`** 评分：`TurnTrace.judge_pass=NULL`，逐轮总分/四维/理由/归因落库并汇总进 `judge_result.quality`，裁判失败仍优雅降级不阻断契约判分。
 
 ### 2.3 输入形态（`input_type`）与行为决定校验范围
 
@@ -114,13 +114,40 @@ scope: TestCase / Excel Import-Export / Answer Contract Grading / Trace Data Con
 | 展示区域 | 关键字段与后端来源 | 降级与展示口径 |
 | :--- | :--- | :--- |
 | **页头与 KPI** | `ExecutionRecord`（状态、耗时、轮次、模式、总分）；被测模型取 `request_payload.body.model`，缺失回退 `judges[0].model_name`（标明裁判模型） | LEGACY 总分取 `ExecutionRecord.total_score`；契约模式质量参考分取 `judge_result.quality.total_score`（不回落 `answer_grading.total_score` 排序分） |
-| **对话气泡 / 对照卡** | `TurnTrace.{query, final_answer, tool_calls, rule_check}`；单轮期望回落 `snapshot.expected_answer`，多轮仅取 `snapshot.turns[i].expected_answer` | 多轮缺逐轮期望时显式显示「本轮没有维护期望答案」，不拿会话期望冒充 |
-| **判分页（`JudgePanel`）** | 规则校验（`rule_check.checks` 逐轮，仅 LEGACY）；契约闸门（`answer_grading.gates` 执行级）；LLM 四维/归因/理由（`JudgeResult` 会话级） | **多轮中间轮显示「未判定 / `—`」是业务正确行为**——不伪造逐轮分数、逐轮事实或逐轮归因 |
-| **抽屉 5 段** | ① **本轮**：运行标识、输入输出、取数；② **判定**：规则、契约事实（挂末轮并注明执行级）、会话级裁判结论与原始 Prompt/返回；③ **执行**：首 Token、总时延、模拟器 token（Agent 用量读 `response_raw.body.data.usage`）、调用链；④ **证据**（7 子页签）：脱敏请求/响应（含状态码、脱敏响应头、SSE 帧）、派生追问/反问、工具链、SQL、流程裁决；⑤ **派生与上下文**：`self_check`（含 `turn_index` 归属）、会话统计、执行快照与 `request_variables` | `trace_expired=true` 时原始链路区域提示「已超过保留期清理」，轻量轮次对话继续可见 |
+| **对话气泡 / 对照卡** | `TurnTrace.{query, final_answer, tool_calls, rule_check, judge_score, judge_pass}`；单轮期望回落 `snapshot.expected_answer`，多轮仅取 `snapshot.turns[i].expected_answer` | 静态多轮每轮气泡展示本轮真实得分与状态胶囊；多轮缺逐轮期望时显式显示「本轮没有维护期望答案」，不拿会话期望冒充 |
+| **判分页（`JudgePanel`）** | 规则校验（`rule_check.checks` 逐轮，仅 LEGACY）；契约闸门（`answer_grading.gates` 执行级）；静态多轮逐轮四维/归因/理由来自 `TurnTrace` 5 列，动态多轮来自会话级 `JudgeResult` | 静态多轮展示逐轮分、四维均分、轮次归因与理由；契约模式中间轮质量分展示但保持「未判定」，末轮继承执行级 `pass_flag`；动态多轮中间轮仍按会话级口径 |
+| **抽屉 5 段** | ① **本轮**：运行标识、输入输出、取数；② **判定**：规则、契约事实（挂末轮并注明执行级）、静态多轮按 `turn_index` 切换本轮裁判结论/Prompt/返回，动态多轮为会话级；③ **执行**：首 Token、总时延、模拟器 token（Agent 用量读 `response_raw.body.data.usage`）、调用链；④ **证据**（7 子页签）：脱敏请求/响应（含状态码、脱敏响应头、SSE 帧）、派生追问/反问、工具链、SQL、流程裁决；⑤ **派生与上下文**：`self_check`（含 `turn_index` 归属）、会话统计、执行快照与 `request_variables` | `trace_expired=true` 时原始链路区域提示「已超过保留期清理」，轻量轮次对话继续可见 |
 | **外部底座多轨面板** | `TelemetryTrackPanel` 读取冷盘 `.json.zst` 的 `turns.*.telemetry_tracks` | 展示 `model_thinking`、SQL/Cypher 语句与结构化结果二维表、隐藏节点链 |
 
 ### 3.2 前端严禁改写的判定语义
 
 1. **pass 阈值回落链**：`judge_result.threshold` → `answer_grading.pass_threshold` → `case_snapshot.pass_threshold` → 平台默认常量，前端不得硬编码 `80`。
-2. **四态展示**：`pass`（全满足）、`warn`（达分但硬门槛未全过，契约模式仅为展示态）、`fail`（未通过）、`unknown`（多轮无轮次分与门槛，不臆造通过）。
-3. **归属边界**：`fact_results` 与 `JudgeResult` 永远为执行/会话级；`self_check` 仅作诊断不改变 `pass_flag` 或总分；`LEGACY` 模式下规则硬校验全轮生效（任一轮失败否决整通），LLM 评分仅看整通最终目标结果。
+2. **四态展示**：`pass`（全满足）、`warn`（达分但硬门槛未全过，契约模式仅为展示态）、`fail`（未通过，含静态多轮 `turn.judge_pass=false` 的红线 / VETO 否决）、`unknown`（无轮次分与门槛，或契约多轮中间轮，不臆造通过）。
+3. **归属边界**：`fact_results` 与动态多轮 `JudgeResult` 永远为执行/会话级；静态多轮 `JudgeResult.turn_index` 归属 `1..N`，`TurnTrace` 5 列为轮次级权威数据；`self_check` 仅作诊断不改变 `pass_flag` 或总分。`LEGACY` 下静态多轮规则硬校验全轮生效（任一轮失败或会话级 `session_expected.expected_rules` 失败否决整通），且 `fail_fast` 提前中断判整通不通过（已执行轮次仍落库）。
+
+### 3.3 静态多轮逐轮打分数据流（STATIC_MULTI）
+
+```
+执行阶段 _run_static：逐轮请求 Agent -> 写 TurnTrace.rule_check（LEGACY）
+  -> fail_fast 中断标记 fail_fast_aborted=True（跳过会话级规则校验）
+  -> 未中断时对全轮回复拼接文本校验 session_expected.expected_rules
+     -> merge_rule_results 以「会话级 · <label>」合并进 ExecutionRecord.rule_result
+判分阶段：
+  LEGACY: run_static_multi_turn_judges(advisory_only=False)
+  ANSWER_CONTRACT: grade_answer() 顶层四道闸门决定 pass_flag/total_score（排序分）
+      质量分 run_static_multi_turn_judges(advisory_only=True) -> judge_result.quality
+  -> 第 i 轮仅传前缀对话（1..i）+ 本轮期望/规则/备注 + 截至本轮 raw_db_data
+     -> 并发调用 run_judges（_judge_semaphore 限流，AVG/VETO + P1-08 保守策略）
+  -> TurnGradeOutcome × N
+     总分 = 各轮均值（2 位小数）；四维 = 各维按轮均值（2 位小数）
+     LEGACY pass = 全部已执行轮次通过 AND 会话级规则全过 AND 未 fail_fast
+                   AND 无 incomplete_fatal/终止红线
+     任一轮 incomplete_fatal -> ExecutionStatus.ERROR (JUDGE_UNAVAILABLE)
+落库 _finalize（FOR UPDATE 围栏后同一短事务）：
+  -> 更新 TurnTrace 5 列：judge_score/judge_pass/dimension_scores/error_tags/judge_reason
+  -> 写入 JudgeResult 行并带 turn_index=1..N
+```
+
+- **ANSWER_CONTRACT 边界**：`ExecutionRecord.total_score` 仍是 `grade_answer()` 评分卡排序分，不改为质量分均值；逐轮质量分仅写入 `TurnTrace` 与 `judge_result.quality`（含 `scoring_scope="PER_TURN"`、`turn_scores`、`agreement`）。
+- **多裁判聚合**：`judge_result.judge_count = len(models)`（去重后的配置裁判数），`agreement` 为多裁判结论一致的轮次数（支持 `0/N`）；前端按 `distinctJudgeCount` 展示，避免把 `N 轮 × 1 裁判` 误显为多名裁判。
+- **向后兼容**：`SINGLE`、`DYNAMIC_MULTI` 与历史执行的 6 个新增列均为 `NULL`，行为零回归；动态多轮继续维持会话级一次裁决口径。

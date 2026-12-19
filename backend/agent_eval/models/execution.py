@@ -259,6 +259,22 @@ class TurnTrace(Base, StrictProjectScopedMixin):
     rule_check: Mapped[dict | None] = mapped_column(JSON, comment="单轮规则校验结果")
     simulator_prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     simulator_completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    # ---- 轮次级判分（静态多轮逐轮裁决落库；单轮/动态多轮为 NULL）----
+    judge_score: Mapped[float | None] = mapped_column(
+        Float, nullable=True, comment="轮次级裁判总分（0-100）"
+    )
+    judge_pass: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, comment="轮次级综合通过判定（规则+裁判+红线）"
+    )
+    dimension_scores: Mapped[dict | None] = mapped_column(
+        JSON, nullable=True, comment="轮次级四维评分"
+    )
+    error_tags: Mapped[list | None] = mapped_column(
+        JSON, nullable=True, comment="轮次级错误归因标签"
+    )
+    judge_reason: Mapped[str | None] = mapped_column(
+        Text, nullable=True, comment="轮次级裁判归因说明"
+    )
     # ---- 冷热剥离（Phase 2）：重型字段落 .json.zst，PG 仅保留轻量检索列 ----
     trace_blob_ref: Mapped[str | None] = mapped_column(
         String(512), comment="轮次重型字段所在执行轨迹相对路径"
@@ -300,6 +316,11 @@ class JudgeResult(Base, StrictProjectScopedMixin):
     judge_prompt: Mapped[str | None] = mapped_column(Text, comment="渲染后的裁判 Prompt")
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    turn_index: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="归属轮次（静态多轮逐轮裁决时为 1..N；会话级/单轮为 NULL）",
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, nullable=False)
 
     execution: Mapped[ExecutionRecord] = relationship(back_populates="judges")

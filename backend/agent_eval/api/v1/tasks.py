@@ -2483,6 +2483,11 @@ def _turn_payload(turn: Any) -> dict[str, Any]:
         "rule_check": turn.rule_check,
         "simulator_prompt_tokens": turn.simulator_prompt_tokens,
         "simulator_completion_tokens": turn.simulator_completion_tokens,
+        "judge_score": getattr(turn, "judge_score", None),
+        "judge_pass": getattr(turn, "judge_pass", None),
+        "dimension_scores": getattr(turn, "dimension_scores", None),
+        "error_tags": getattr(turn, "error_tags", None),
+        "judge_reason": getattr(turn, "judge_reason", None),
         "created_at": format_datetime(turn.created_at),
         # ARCH-006：外部底座多轨调用链仅存冷盘，hydrate 后与单笔执行详情对齐导出。
         "telemetry_tracks": getattr(turn, "telemetry_tracks", None),
@@ -2502,6 +2507,7 @@ def _judge_payload(judge: Any) -> dict[str, Any]:
         "raw_response": judge.raw_response,
         "prompt_tokens": judge.prompt_tokens,
         "completion_tokens": judge.completion_tokens,
+        "turn_index": getattr(judge, "turn_index", None),
         "created_at": format_datetime(judge.created_at),
     }
 

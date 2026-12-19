@@ -61,6 +61,7 @@ class JudgeOutcome:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     policy_notes: list[str] = field(default_factory=list)
+    turn_index: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,7 +73,107 @@ class JudgeOutcome:
             "error_tags": self.error_tags,
             "reason": self.reason,
             "policy_notes": self.policy_notes,
+            "turn_index": self.turn_index,
         }
+
+
+@dataclass
+class TurnGradeOutcome:
+    """静态多轮单轮聚合裁决结果（供 TurnTrace 轮次判分裂落库）。"""
+
+    turn_index: int
+    pass_flag: bool | None
+    judge_passed: bool
+    rule_passed: bool
+    total_score: float | None
+    dimension_scores: dict[str, float] | None
+    error_tags: list[str] | None
+    reason: str
+    policy_notes: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    judge_tokens: int = 0
+    judge_count: int = 0
+    judge_total: int = 0
+    judge_incomplete: bool = False
+    incomplete_fatal: bool = False
+    all_judges_agree: bool | None = None
+    outcomes: list[JudgeOutcome] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "turn_index": self.turn_index,
+            "pass_flag": self.pass_flag,
+            "judge_passed": self.judge_passed,
+            "rule_passed": self.rule_passed,
+            "total_score": self.total_score,
+            "dimension_scores": self.dimension_scores,
+            "error_tags": self.error_tags,
+            "reason": self.reason,
+            "policy_notes": self.policy_notes,
+            "errors": self.errors,
+            "judge_tokens": self.judge_tokens,
+            "judge_count": self.judge_count,
+            "judge_total": self.judge_total,
+            "judge_incomplete": self.judge_incomplete,
+            "incomplete_fatal": self.incomplete_fatal,
+            "all_judges_agree": self.all_judges_agree,
+        }
+
+
+def _static_turn_index(item: dict[str, Any], position: int) -> int:
+    raw = item.get("index") if isinstance(item, dict) else None
+    if raw is not None:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    return position
+
+
+def _match_static_turn(
+    snapshot: dict[str, Any], turn_index: int
+) -> dict[str, Any] | None:
+    """按轮次匹配静态多轮用例快照中的轮次配置。
+
+    优先按 ``item.index`` 精确匹配；快照未写 ``index`` 时按位置兜底。
+    """
+    turns = snapshot.get("turns") or []
+    for item in turns:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("index")
+        if raw is None:
+            continue
+        try:
+            if int(raw) == int(turn_index):
+                return item
+        except (TypeError, ValueError):
+            continue
+    if 1 <= int(turn_index) <= len(turns):
+        candidate = turns[int(turn_index) - 1]
+        if isinstance(candidate, dict) and candidate.get("index") is None:
+            return candidate
+    return None
+
+
+def _append_turn_expectation_parts(
+    parts: list[str],
+    turn: dict[str, Any] | None,
+    *,
+    turn_index: int | None = None,
+) -> None:
+    if not isinstance(turn, dict):
+        return
+    prefix = f"第 {turn_index} 轮" if turn_index is not None else "本轮"
+    if turn.get("expected_answer"):
+        parts.append(f"【{prefix}预期口径】{turn['expected_answer']}")
+    if turn.get("expected_rules"):
+        parts.append(
+            f"【{prefix}规则】"
+            + json.dumps(turn["expected_rules"], ensure_ascii=False)
+        )
+    if turn.get("notes"):
+        parts.append(f"【{prefix}备注】{turn['notes']}")
 
 
 def build_expected_text(snapshot: dict[str, Any]) -> str:
@@ -84,6 +185,13 @@ def build_expected_text(snapshot: dict[str, Any]) -> str:
     if snapshot.get("expected_answer"):
         parts.append(f"【预期口径】{snapshot['expected_answer']}")
     if case_type == "STATIC_MULTI":
+        for position, turn in enumerate(snapshot.get("turns") or [], start=1):
+            if isinstance(turn, dict):
+                _append_turn_expectation_parts(
+                    parts,
+                    turn,
+                    turn_index=_static_turn_index(turn, position),
+                )
         session_expected = snapshot.get("session_expected") or {}
         if session_expected.get("expected_answer"):
             parts.append(f"【会话级预期】{session_expected['expected_answer']}")
@@ -103,6 +211,46 @@ def build_expected_text(snapshot: dict[str, Any]) -> str:
         )
     if not parts:
         parts.append("以完整对话是否解决用户诉求、数据是否自洽为准。")
+    return "\n".join(parts)
+
+
+def build_turn_expected_text(
+    snapshot: dict[str, Any],
+    turn_index: int,
+    *,
+    total_turns: int,
+    is_last_turn: bool,
+) -> str:
+    """构造静态多轮指定轮次的预期口径（仅注入本轮 + 会话级背景/最终预期）。"""
+    parts: list[str] = [f"【当前评判轮次】第 {turn_index} / {total_turns} 轮"]
+    if snapshot.get("user_goal"):
+        parts.append(f"【测试目标】{snapshot['user_goal']}")
+    turn = _match_static_turn(snapshot, turn_index)
+    _append_turn_expectation_parts(parts, turn, turn_index=turn_index)
+    session_expected = snapshot.get("session_expected") or {}
+    if isinstance(session_expected, dict):
+        session_prefix = "会话级最终预期（必检）" if is_last_turn else "会话级预期（背景参考）"
+        session_rules_prefix = (
+            "会话级最终规则（必检）" if is_last_turn else "会话级规则（背景参考）"
+        )
+        if session_expected.get("expected_answer"):
+            parts.append(f"【{session_prefix}】{session_expected['expected_answer']}")
+        if session_expected.get("expected_rules"):
+            parts.append(
+                f"【{session_rules_prefix}】"
+                + json.dumps(session_expected["expected_rules"], ensure_ascii=False)
+            )
+    if snapshot.get("expected_rules"):
+        parts.append(
+            "【规则硬校验期望】" + json.dumps(snapshot["expected_rules"], ensure_ascii=False)
+        )
+    if snapshot.get("hidden_context"):
+        parts.append(
+            "【隐藏信息（正确答案应覆盖）】"
+            + json.dumps(snapshot["hidden_context"], ensure_ascii=False)
+        )
+    if len(parts) == 1:
+        parts.append("以本轮回复是否解决该轮用户诉求、数据是否自洽为准。")
     return "\n".join(parts)
 
 
@@ -233,6 +381,139 @@ def build_judge_variables(
             and key.isidentifier()
             and not key.startswith("_")
         ):
+            variables[key] = redact_secrets(value, secrets)
+    return variables
+
+
+def _turn_record_index(item: dict[str, Any], position: int) -> int:
+    raw = item.get("turn_index") if isinstance(item, dict) else None
+    if raw is not None:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    return position
+
+
+def _prefix_records_for_turn(
+    turn_records: list[dict[str, Any]], turn_index: int
+) -> list[dict[str, Any]]:
+    prefix: list[dict[str, Any]] = []
+    for position, item in enumerate(turn_records, start=1):
+        current_index = _turn_record_index(item, position)
+        if current_index <= int(turn_index):
+            prefix.append(item)
+    return prefix
+
+
+def build_turn_judge_variables(
+    snapshot: dict[str, Any],
+    turn_records: list[dict[str, Any]],
+    turn_index: int,
+    termination_status: str,
+    *,
+    env_variables: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造静态多轮第 ``turn_index`` 轮的裁判变量。
+
+    - 只注入截至本轮的前缀对话历史与白盒取数，绝不泄漏后续轮次；
+    - ``final_answer`` 固定为本轮回复，并暴露 ``current_turn`` / ``current_query``；
+    - P1-04：预期口径、历史、白盒取数、变量上下文统一源头脱敏。
+    """
+    secrets: set[str] = set(current_secret_values_var.get())
+    prefix = _prefix_records_for_turn(turn_records, turn_index)
+    history: list[dict[str, str]] = []
+    raw_db_data: list[Any] = []
+    for position, item in enumerate(prefix, start=1):
+        history.append(
+            {
+                "role": "user",
+                "content": redact_secrets(str(item.get("query") or ""), secrets),
+            }
+        )
+        history.append(
+            {
+                "role": "assistant",
+                "content": redact_secrets(str(item.get("final_answer") or ""), secrets),
+            }
+        )
+        if item.get("raw_db_data") is not None:
+            raw_db_data.append(
+                {
+                    "turn": _turn_record_index(item, position),
+                    "raw_db_data": redact_secrets(item.get("raw_db_data"), secrets),
+                }
+            )
+    current_record: dict[str, Any] | None = None
+    for position, item in enumerate(turn_records, start=1):
+        if _turn_record_index(item, position) == int(turn_index):
+            current_record = item
+            break
+    if current_record is None and prefix:
+        current_record = prefix[-1]
+    current_query = redact_secrets(
+        str((current_record or {}).get("query") or ""), secrets
+    )
+    final_answer = redact_secrets(
+        str((current_record or {}).get("final_answer") or ""), secrets
+    )
+    case_type = str(snapshot.get("case_type") or "STATIC_MULTI")
+    raw_max_turns = snapshot.get("max_turns")
+    if case_type == "STATIC_MULTI":
+        effective_max_turns = (
+            len(snapshot.get("turns") or []) or len(turn_records) or 1
+        )
+    elif raw_max_turns:
+        effective_max_turns = int(raw_max_turns)
+    else:
+        effective_max_turns = 1
+    first_query = next(
+        (
+            redact_secrets(str(item.get("query") or ""), secrets)
+            for item in prefix
+            if item.get("query")
+        ),
+        "",
+    )
+    case_tags = snapshot.get("tags") or []
+    context_vars = _merge_context_variables(snapshot, env_variables)
+    expected_text = build_turn_expected_text(
+        snapshot,
+        int(turn_index),
+        total_turns=effective_max_turns,
+        is_last_turn=int(turn_index) >= effective_max_turns,
+    )
+    variables = {
+        "case_type": case_type,
+        "case_name": str(snapshot.get("name") or ""),
+        "case_code": str(snapshot.get("code") or ""),
+        "case_tags": "、".join(str(tag) for tag in case_tags) if case_tags else "",
+        "first_query": first_query,
+        "final_answer": final_answer,
+        "current_turn": int(turn_index),
+        "current_query": current_query,
+        "user_goal": redact_secrets(str(snapshot.get("user_goal") or ""), secrets),
+        "persona_description": redact_secrets(
+            str(snapshot.get("persona_description") or ""), secrets
+        ),
+        "request_variables": redact_secrets(
+            json.dumps(context_vars, ensure_ascii=False, default=str), secrets
+        )
+        if context_vars
+        else "{}",
+        "chat_history": format_history(history, style="text"),
+        "raw_db_data": redact_secrets(
+            json.dumps(raw_db_data, ensure_ascii=False, default=str), secrets
+        )
+        if raw_db_data
+        else "（本轮未采集到白盒取数明细）",
+        "expected_answer": redact_secrets(expected_text, secrets),
+        "actual_turns": len(prefix),
+        "max_turns": effective_max_turns,
+        "termination_status": termination_status,
+    }
+    for key, value in context_vars.items():
+        if key not in variables and key.isidentifier() and not key.startswith("_"):
             variables[key] = redact_secrets(value, secrets)
     return variables
 
@@ -525,6 +806,279 @@ async def run_judges(
         "degraded": judge_incomplete,
     }
     return aggregate, outcomes
+
+
+def _turn_rule_passed(record: dict[str, Any]) -> bool:
+    rule_check = record.get("rule_check")
+    if not isinstance(rule_check, dict) or not rule_check:
+        return True
+    passed = rule_check.get("passed")
+    if isinstance(passed, bool):
+        return passed
+    checks = rule_check.get("checks") or []
+    return all(
+        bool(item.get("passed"))
+        for item in checks
+        if isinstance(item, dict)
+    )
+
+
+async def run_static_multi_turn_judges(
+    *,
+    models: list[ModelContext],
+    prompt_template: str,
+    snapshot: dict[str, Any],
+    turn_records: list[dict[str, Any]],
+    termination_status: str,
+    strategy: str,
+    threshold: float,
+    temperature: float | None = None,
+    env_variables: dict[str, Any] | None = None,
+    fail_fast_aborted: bool = False,
+    advisory_only: bool = False,
+) -> tuple[dict[str, Any], list[TurnGradeOutcome], list[JudgeOutcome]]:
+    """静态多轮逐轮并发裁决并聚合整通结果。
+
+    每轮通过 ``run_judges`` 复用内置/自定义 LLM_JUDGE 模板、单/多裁判
+    ``AVG`` / ``VETO`` 与 P1-08 不完整保守策略；其内部 ``_judge_semaphore``
+    负责进程级并发限流。
+    """
+    if not models and not advisory_only:
+        raise LLMError("未配置可用的裁判模型")
+    indexed_records = [
+        (_turn_record_index(item, position), position, item)
+        for position, item in enumerate(turn_records, start=1)
+    ]
+    indexed_records.sort(key=lambda row: (row[0], row[1]))
+
+    async def _judge_turn(turn_index: int, record: dict[str, Any]) -> TurnGradeOutcome:
+        variables = build_turn_judge_variables(
+            snapshot,
+            turn_records,
+            turn_index,
+            termination_status,
+            env_variables=env_variables,
+        )
+        rule_passed = _turn_rule_passed(record)
+        try:
+            aggregate, outcomes = await run_judges(
+                models=models,
+                prompt_template=prompt_template,
+                variables=variables,
+                strategy=strategy,
+                threshold=threshold,
+                termination_status=termination_status,
+                temperature=temperature,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "静态多轮第 %s 轮裁判调用失败: %s", turn_index, message
+            )
+            return TurnGradeOutcome(
+                turn_index=turn_index,
+                pass_flag=None if advisory_only else False,
+                judge_passed=False,
+                rule_passed=rule_passed,
+                # 该轮所有裁判均不可用：不得伪造 0 分，标记为缺失（None）
+                total_score=None,
+                dimension_scores=None,
+                error_tags=None,
+                reason="",
+                policy_notes=[
+                    (
+                        f"质量分裁判不可用（共配置 {len(models)} 个），该轮不产生质量分"
+                        if advisory_only
+                        else f"裁判调用失败（共配置 {len(models)} 个），该轮裁决不可信"
+                    )
+                ],
+                errors=[message],
+                judge_tokens=0,
+                judge_count=0,
+                judge_total=len(models),
+                judge_incomplete=True,
+                incomplete_fatal=True,
+                all_judges_agree=None,
+                outcomes=[],
+            )
+        for outcome in outcomes:
+            outcome.turn_index = turn_index
+        judge_passed = bool(aggregate.get("pass"))
+        incomplete_fatal = bool(aggregate.get("incomplete_fatal"))
+        if advisory_only:
+            pass_flag: bool | None = None
+        else:
+            pass_flag = judge_passed and rule_passed and not incomplete_fatal
+        if len(models) > 1:
+            all_agree: bool | None = (
+                len(outcomes) == len(models)
+                and len({item.pass_flag for item in outcomes}) == 1
+            )
+        else:
+            all_agree = None
+        return TurnGradeOutcome(
+            turn_index=turn_index,
+            pass_flag=pass_flag,
+            judge_passed=judge_passed,
+            rule_passed=rule_passed,
+            total_score=float(aggregate.get("total_score") or 0.0),
+            dimension_scores={
+                name: float((aggregate.get("dimension_scores") or {}).get(name, 0.0))
+                for name in DIMENSION_MAX
+            },
+            error_tags=list(aggregate.get("error_tags") or []),
+            reason=str(aggregate.get("reason") or ""),
+            policy_notes=list(aggregate.get("policy_notes") or []),
+            errors=list(aggregate.get("errors") or []),
+            judge_tokens=int(aggregate.get("judge_tokens") or 0),
+            judge_count=int(aggregate.get("judge_count") or len(outcomes)),
+            judge_total=int(aggregate.get("judge_total") or len(models)),
+            judge_incomplete=bool(aggregate.get("judge_incomplete")),
+            incomplete_fatal=incomplete_fatal,
+            all_judges_agree=all_agree,
+            outcomes=list(outcomes),
+        )
+
+    if indexed_records:
+        results = await asyncio.gather(
+            *(
+                _judge_turn(turn_index, record)
+                for turn_index, _position, record in indexed_records
+            ),
+            return_exceptions=True,
+        )
+        turn_grades: list[TurnGradeOutcome] = []
+        for item in results:
+            if isinstance(item, asyncio.CancelledError):
+                raise item
+            if isinstance(item, BaseException):
+                raise item
+            turn_grades.append(item)
+    else:
+        turn_grades = []
+    turn_grades.sort(key=lambda grade: grade.turn_index)
+    outcomes: list[JudgeOutcome] = [
+        outcome for grade in turn_grades for outcome in grade.outcomes
+    ]
+
+    scored_grades = [grade for grade in turn_grades if grade.total_score is not None]
+    if scored_grades:
+        total_score = round(
+            sum(float(grade.total_score) for grade in scored_grades) / len(scored_grades), 2
+        )
+        dimension_scores = {
+            name: round(
+                sum(
+                    float((grade.dimension_scores or {}).get(name, 0.0))
+                    for grade in scored_grades
+                )
+                / len(scored_grades),
+                2,
+            )
+            for name in DIMENSION_MAX
+        }
+    else:
+        total_score = None
+        dimension_scores = None
+
+    merged_tags: list[str] = []
+    for grade in turn_grades:
+        for tag in grade.error_tags or []:
+            if tag not in merged_tags:
+                merged_tags.append(tag)
+    policy_notes: list[str] = []
+    errors: list[str] = []
+    notes: list[str] = []
+    for grade in turn_grades:
+        for note in grade.policy_notes:
+            text = f"T{grade.turn_index}：{note}"
+            if text not in policy_notes:
+                policy_notes.append(text)
+        for error in grade.errors:
+            text = f"T{grade.turn_index}：{error}"
+            if text not in errors:
+                errors.append(text)
+        if grade.total_score is None:
+            notes.append(
+                f"T{grade.turn_index}：质量分裁判不可用（裁判调用失败），该轮不参与质量分均值"
+            )
+    if turn_grades and not scored_grades:
+        notes.insert(0, "质量分裁判不可用：全部轮次裁判调用失败，未产生质量分与四维得分")
+    if fail_fast_aborted:
+        policy_notes.append("因 fail_fast 提前中断，仅评判已执行轮次，整通判为不通过")
+
+    incomplete_fatal = any(grade.incomplete_fatal for grade in turn_grades)
+    judge_incomplete = any(grade.judge_incomplete for grade in turn_grades)
+    passed = (
+        bool(turn_grades)
+        and all(grade.pass_flag is True for grade in turn_grades)
+        and not incomplete_fatal
+        and not fail_fast_aborted
+    )
+    reason_parts = []
+    for grade in turn_grades:
+        label = (
+            "通过"
+            if grade.pass_flag is True
+            or (grade.pass_flag is None and grade.judge_passed)
+            else "未通过"
+        )
+        score_text = (
+            f"{grade.total_score}分"
+            if grade.total_score is not None
+            else "质量分不可用"
+        )
+        reason_parts.append(
+            f"[T{grade.turn_index} · {score_text} · {label}] {grade.reason}"
+        )
+    if errors:
+        reason_parts.append("【调用失败】" + "; ".join(errors))
+    failed_turns = [
+        grade.turn_index for grade in turn_grades if grade.incomplete_fatal
+    ]
+    aggregate = {
+        "pass": passed,
+        "total_score": total_score,
+        "dimension_scores": dimension_scores,
+        "dimension_labels": DIMENSION_LABELS,
+        "error_tags": merged_tags,
+        "reason": "\n".join(reason_parts),
+        "strategy": strategy,
+        "threshold": threshold,
+        "scoring_scope": "PER_TURN",
+        "turn_count": len(turn_grades),
+        "turn_pass_count": sum(
+            1 for grade in turn_grades if grade.pass_flag is True
+        ),
+        "turn_scores": [grade.total_score for grade in turn_grades],
+        "turn_judge_tokens": [grade.judge_tokens for grade in turn_grades],
+        "judge_count": len(models),
+        "judge_total": len(models),
+        "successful_judge_count": sum(grade.judge_count for grade in turn_grades),
+        "successful_turn_count": sum(
+            1
+            for grade in turn_grades
+            if grade.judge_count > 0 and not grade.incomplete_fatal
+        ),
+        "failed_turns": failed_turns,
+        "agreement": (
+            sum(1 for grade in turn_grades if grade.all_judges_agree is True)
+            if len(models) > 1
+            else None
+        ),
+        "policy_notes": policy_notes,
+        "errors": errors,
+        "notes": notes,
+        "simulator_tokens": 0,
+        "judge_tokens": sum(grade.judge_tokens for grade in turn_grades),
+        "judge_incomplete": judge_incomplete,
+        "incomplete_fatal": incomplete_fatal,
+        "degraded": judge_incomplete,
+        "advisory_only": advisory_only,
+    }
+    return aggregate, turn_grades, outcomes
 
 
 def default_threshold() -> float:

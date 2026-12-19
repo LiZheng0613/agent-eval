@@ -83,6 +83,42 @@ const warnCount = computed(() => turns.value.filter((turn) => turn.verdict === '
 const failCount = computed(() => turns.value.filter((turn) => turn.verdict === 'fail').length)
 const unknownCount = computed(() => turns.value.filter((turn) => turn.verdict === 'unknown').length)
 const allUnknown = computed(() => turns.value.length > 0 && unknownCount.value === turns.value.length)
+/**
+ * 去重后的裁判数量：优先读后端聚合的 judge_count（静态多轮逐轮裁决时
+ * 每轮 × 每裁判都有 JudgeResult 行，直接数行数会把 2 轮 × 1 裁判误显为 2）。
+ */
+const distinctJudgeCount = computed(() => {
+  const rawJr = props.detail?.judge_result
+  const judgeResult =
+    rawJr && typeof rawJr === 'object' && !Array.isArray(rawJr)
+      ? (rawJr as Record<string, unknown>)
+      : null
+  const rawQuality = judgeResult?.quality
+  const quality =
+    rawQuality && typeof rawQuality === 'object' && !Array.isArray(rawQuality)
+      ? (rawQuality as Record<string, unknown>)
+      : null
+  const rawCount = judgeResult?.judge_count ?? quality?.judge_count
+  if (typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount > 0) {
+    return rawCount
+  }
+  const names = (props.detail?.judges ?? []).map((judge) => judge.model_name).filter(Boolean)
+  return new Set(names).size
+})
+const judgeAgreement = computed<number | null>(() => {
+  const rawJr = props.detail?.judge_result
+  const judgeResult =
+    rawJr && typeof rawJr === 'object' && !Array.isArray(rawJr)
+      ? (rawJr as Record<string, unknown>)
+      : null
+  const rawQuality = judgeResult?.quality
+  const quality =
+    rawQuality && typeof rawQuality === 'object' && !Array.isArray(rawQuality)
+      ? (rawQuality as Record<string, unknown>)
+      : null
+  const raw = judgeResult?.agreement ?? quality?.agreement
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null
+})
 
 /**
  * 执行级结论：`pass_flag` 是后端算出的权威值 —— LEGACY 按「硬门槛全过 + 综合分 ≥ 阈值」；
@@ -151,13 +187,22 @@ const dimCards = computed(() =>
 /** 没有任何执行级/轮次级四维数据时（如历史 RUBRIC 记录）不渲染四张空卡 */
 const hasDimData = computed(() => dimCards.value.some((dim) => dim.value !== null))
 
-const ruleFail = computed(() =>
-  turns.value.reduce((sum, turn) => sum + turn.rules.filter((rule) => !rule.pass).length, 0),
+const sessionRules = computed(() => props.model.sessionRules ?? [])
+const ruleFail = computed(
+  () =>
+    turns.value.reduce((sum, turn) => sum + turn.rules.filter((rule) => !rule.pass).length, 0) +
+    sessionRules.value.filter((rule) => !rule.pass).length,
 )
-const rulePassed = computed(() =>
-  turns.value.reduce((sum, turn) => sum + turn.rules.filter((rule) => rule.pass).length, 0),
+const rulePassed = computed(
+  () =>
+    turns.value.reduce((sum, turn) => sum + turn.rules.filter((rule) => rule.pass).length, 0) +
+    sessionRules.value.filter((rule) => rule.pass).length,
 )
-const ruleTotal = computed(() => turns.value.reduce((sum, turn) => sum + turn.rules.length, 0))
+const ruleTotal = computed(
+  () => turns.value.reduce((sum, turn) => sum + turn.rules.length, 0) + sessionRules.value.length,
+)
+const sessionRulePassed = computed(() => sessionRules.value.filter((rule) => rule.pass).length)
+const hasFailedSessionRule = computed(() => sessionRules.value.some((rule) => !rule.pass))
 
 /**
  * 执行级答案契约：后端只给整通执行的 facts，没有轮次级 contract 计数。
@@ -228,10 +273,11 @@ const hasJudgeRecord = computed(() => {
 })
 const conclusionTitle = computed(() => (hasJudgeRecord.value ? 'LLM 综合结论' : '综合结论'))
 
-/** 本轮是否真有未过的门槛（规则 / 轮次契约 / 执行级事实闸门）；没有时不能凭空说门槛未过 */
+/** 本轮是否真有未过的门槛（规则 / 会话级规则 / 轮次契约 / 执行级事实闸门）；没有时不能凭空说门槛未过 */
 function hasFailedGate(turn: TurnVM): boolean {
   return (
     turn.rules.some((rule) => !rule.pass) ||
+    hasFailedSessionRule.value ||
     Boolean(turn.contract && turn.contract.passed < turn.contract.total) ||
     (turn.factsScope === 'execution' && turn.facts.some((fact) => !fact.pass && fact.isGate))
   )
@@ -299,6 +345,36 @@ const conclusionParts = computed<Array<{ text: string; strong?: boolean }>>(() =
   const overallText = overall.value === null ? '—' : overall.value.toFixed(1)
   if (total === 1) {
     const turn = turns.value[0]
+    const failedSessionNames = sessionRules.value
+      .filter((rule) => !rule.pass)
+      .map((rule) => rule.name)
+    // 单轮/单轨迹会话级规则失败或执行级否决：不得再输出「本轮通过」，须与页头结论一致
+    if (
+      execPassed.value === false &&
+      ((!contractMode && hasFailedSessionRule.value) || turn.verdict === 'pass')
+    ) {
+      const parts: Array<{ text: string; strong?: boolean }> = [{ text: '整通未通过' }]
+      if (overall.value !== null) {
+        parts.push(
+          { text: `：本轮${scoreNoun} ` },
+          { text: `${overallText} / 100`, strong: true },
+        )
+      }
+      if (!contractMode && hasFailedSessionRule.value) {
+        parts.push({
+          text: `；但会话级规则硬校验未通过（${failedSessionNames.join('、')}），整通结论为「未通过」。`,
+        })
+      } else if (terminationLabel.value) {
+        parts.push({
+          text: `；逐轮判定已达线，但执行因${terminationLabel.value}按硬失败否决 pass，整通结论为「未通过」。`,
+        })
+      } else {
+        parts.push({
+          text: '；逐轮判定已达线，但执行级按落库判定为「未通过」，不据单轮结果改写整通结论。',
+        })
+      }
+      return parts
+    }
     if (turn.verdict === 'unknown') {
       return [
         { text: '本轮未判定：' },
@@ -411,33 +487,53 @@ const conclusionParts = computed<Array<{ text: string; strong?: boolean }>>(() =
         : `${unknownCount.value} 轮缺少轮次级门槛与分数，标记为未判定；`,
     })
   }
+  const failedSessionNames = sessionRules.value
+    .filter((rule) => !rule.pass)
+    .map((rule) => rule.name)
   parts.push({
     text:
       execPassed.value === false
         ? contractMode
           ? '执行级按落库判定记为「未通过」；契约闸门未全过或终止状态否决。'
-          : terminationLabel.value
-            ? `执行因${terminationLabel.value}按硬失败判「未通过」。`
-            : turns.value.some(hasFailedGate)
-              ? '硬门槛未全部通过，结论为「未通过」。'
-              : '执行记录判「未通过」，但页面未看到未过的硬门槛，不推断原因。'
+          : hasFailedSessionRule.value
+            ? `会话级规则硬校验未通过（${failedSessionNames.join('、')}），结论为「未通过」。`
+            : terminationLabel.value
+              ? `执行因${terminationLabel.value}按硬失败判「未通过」。`
+              : turns.value.some(hasFailedGate)
+                ? '硬门槛未全部通过，结论为「未通过」。'
+                : failCount.value > 0
+                  ? '存在未通过轮次，整通结论为「未通过」。'
+                  : '执行记录判「未通过」，但页面未看到未过的硬门槛，不推断原因。'
         : overall.value === null
           ? '整通执行按落库判定展示，不据分数定档。'
           : contractMode
             ? '契约闸门全部通过，执行级判定为「通过」；质量分只作参考。'
-            : turns.value.some(hasFailedGate)
-              ? '执行级按落库判定为「通过」；列出的未过门槛属于轮次级，只影响该轮结论，不改变执行级结果。'
-              : '硬门槛全部通过，按总分定档。',
+            : hasFailedSessionRule.value
+              ? '执行级按落库判定为「通过」；会话级规则未过属于整通门槛，不改变落库结论，请核对判定依据。'
+              : turns.value.some(hasFailedGate)
+                ? '执行级按落库判定为「通过」；列出的未过门槛属于轮次级，只影响该轮结论，不改变执行级结果。'
+                : '硬门槛全部通过，按总分定档。',
   })
   return parts
 })
 
 interface GateItem {
-  turn: number
+  /** 会话级规则无对应轮次（null），不得错误跳到不存在的轮次 */
+  turn: number | null
+  scope: 'session' | 'turn'
   kind: 'rule' | 'contract'
   title: string
   why: string
   tone: string
+}
+
+function failedRuleWhy(rule: { why: string; expected: string; actual: string }): string {
+  const parts: string[] = []
+  if (rule.why) parts.push(rule.why)
+  if (rule.expected || rule.actual) {
+    parts.push(`期望 ${rule.expected || '—'}，实际 ${rule.actual || '—'}`)
+  }
+  return parts.join('；') || '未命中'
 }
 
 const failedContractGates = computed(() =>
@@ -449,14 +545,27 @@ const lastTurnIndex = computed(() => turns.value[turns.value.length - 1]?.index 
 
 const gates = computed<GateItem[]>(() => {
   const rows: GateItem[] = []
+  for (const rule of sessionRules.value) {
+    if (!rule.pass) {
+      rows.push({
+        turn: null,
+        scope: 'session',
+        kind: 'rule',
+        title: rule.name,
+        why: failedRuleWhy(rule),
+        tone: 'rule',
+      })
+    }
+  }
   for (const turn of turns.value) {
     for (const rule of turn.rules) {
       if (!rule.pass) {
         rows.push({
           turn: turn.index,
+          scope: 'turn',
           kind: 'rule',
           title: rule.name,
-          why: rule.why || '未命中',
+          why: failedRuleWhy(rule),
           tone: 'rule',
         })
       }
@@ -465,6 +574,7 @@ const gates = computed<GateItem[]>(() => {
       const failedFact = turn.facts.find((fact) => !fact.pass)
       rows.push({
         turn: turn.index,
+        scope: 'turn',
         kind: 'contract',
         title: `facts ${turn.contract.passed}/${turn.contract.total} · ${failedFact?.label ?? '答案契约'}`,
         why: failedFact?.reason || '存在未命中的事实',
@@ -476,6 +586,7 @@ const gates = computed<GateItem[]>(() => {
       if (failedFact) {
         rows.push({
           turn: turn.index,
+          scope: 'turn',
           kind: 'contract',
           title: `执行级 facts ${turn.facts.filter((fact) => fact.pass).length}/${turn.facts.length} · ${failedFact.label}`,
           why: failedFact.reason || '存在未命中的事实',
@@ -490,6 +601,7 @@ const gates = computed<GateItem[]>(() => {
     for (const gate of failedContractGates.value) {
       rows.push({
         turn: lastTurnIndex.value,
+        scope: 'turn',
         kind: 'contract',
         title: `${gate.label}闸门`,
         why: `${gate.label}闸门未通过（执行级契约）`,
@@ -497,7 +609,12 @@ const gates = computed<GateItem[]>(() => {
       })
     }
   }
-  return rows.sort((a, b) => a.turn - b.turn || (a.kind === 'rule' ? -1 : 1))
+  return rows.sort(
+    (a, b) =>
+      (a.turn ?? 0) - (b.turn ?? 0) ||
+      (a.scope === b.scope ? 0 : a.scope === 'session' ? -1 : 1) ||
+      (a.kind === b.kind ? 0 : a.kind === 'rule' ? -1 : 1),
+  )
 })
 
 const expanded = ref<number | null>(pickDefault())
@@ -789,7 +906,7 @@ function copyConclusion(turn: TurnVM): void {
 
           <div v-if="turns.length" class="gate-flow">
             <span class="g" :class="{ bad: execPassed === false && !allUnknown }">
-              硬门槛 规则 <b>{{ rulePassed }}/{{ ruleTotal }}</b> · 契约
+              硬门槛 规则 <b>{{ rulePassed }}/{{ ruleTotal }}</b><template v-if="sessionRules.length">（含会话级 {{ sessionRulePassed }}/{{ sessionRules.length }}）</template> · 契约
               <b>{{ hasTurnContract ? `${contractPassed}/${contractTotal}` : '—' }}</b>
             </span>
             <span class="arr">→</span>
@@ -805,11 +922,11 @@ function copyConclusion(turn: TurnVM): void {
         <span v-if="warnCount" class="warnchip">部分命中 <b>{{ warnCount }}</b></span>
         <span v-if="failCount" class="failchip">未通过 <b>{{ failCount }}</b></span>
         <span v-if="unknownCount">未判定 <b>{{ unknownCount }}</b></span>
-        <span v-if="Number(detail.judge_result?.agreement) > 0">
-          双裁判一致 <b>{{ detail.judge_result?.agreement }}/{{ turns.length }}</b>
+        <span v-if="distinctJudgeCount > 1 && judgeAgreement !== null">
+          双裁判一致 <b>{{ judgeAgreement }}/{{ turns.length }}</b>
         </span>
-        <span v-else-if="detail.judges.length > 1">
-          裁判数量 <b>{{ detail.judges.length }}</b>
+        <span v-else-if="distinctJudgeCount > 1">
+          裁判数量 <b>{{ distinctJudgeCount }}</b>
         </span>
         <span v-else>评分来源 <b>单裁判</b></span>
         <span>规则失败 <b>{{ ruleFail }}</b> 条</span>
@@ -835,18 +952,18 @@ function copyConclusion(turn: TurnVM): void {
       <div class="jf-grid">
         <button
           v-for="gate in gates"
-          :key="`${gate.kind}-${gate.turn}-${gate.title}`"
+          :key="`${gate.scope}-${gate.kind}-${gate.turn ?? 'session'}-${gate.title}`"
           type="button"
           class="jf"
-          :title="`展开 T${gate.turn} 的判定依据`"
-          @click="expanded = gate.turn"
+          :title="gate.turn === null ? '会话级规则按整通执行判定' : `展开 T${gate.turn} 的判定依据`"
+          @click="gate.turn !== null && (expanded = gate.turn)"
         >
-          <span class="jf-k" :class="gate.tone">{{ gate.kind === 'rule' ? '规则' : '契约' }}</span>
+          <span class="jf-k" :class="gate.tone">{{ gate.scope === 'session' ? '会话级规则' : gate.kind === 'rule' ? '规则' : '契约' }}</span>
           <span class="jf-main">
-            <b>T{{ gate.turn }} · {{ gate.title }}</b>
+            <b>{{ gate.turn === null ? gate.title : `T${gate.turn} · ${gate.title}` }}</b>
             <em>{{ gate.why }}</em>
           </span>
-          <span class="jf-go">展开 <TraceIcon name="chev" :size="9" /></span>
+          <span v-if="gate.turn !== null" class="jf-go">展开 <TraceIcon name="chev" :size="9" /></span>
         </button>
       </div>
     </div>
@@ -1081,7 +1198,20 @@ function copyConclusion(turn: TurnVM): void {
                           <span class="why">未通过</span>
                         </div>
                       </template>
-                      <p v-if="!turn.rules.length && !turn.contract && turn.factsScope !== 'execution'" class="jdc-none">
+                      <template v-if="turn.index === lastTurnIndex && sessionRules.length">
+        <div class="jdc-sep">会话级规则（按整通判定，不计入单轮 pass）</div>
+        <div
+          v-for="rule in sessionRules"
+          :key="rule.name"
+          class="jdc"
+          :class="rule.pass ? 'ok' : 'bad'"
+        >
+          <span class="ic"><TraceIcon :name="rule.pass ? 'check' : 'x'" :size="11" /></span>
+          <span class="nm">{{ rule.name }}</span>
+          <span v-if="!rule.pass" class="why">{{ failedRuleWhy(rule) }}</span>
+        </div>
+      </template>
+      <p v-if="!turn.rules.length && !turn.contract && turn.factsScope !== 'execution'" class="jdc-none">
                         <template v-if="terminationLabel && !turn.pass && turn.verdict !== 'unknown'">
                           本轮没有规则或契约门槛；执行因{{ terminationLabel }}按硬失败判「未通过」。
                         </template>
@@ -1188,6 +1318,21 @@ function copyConclusion(turn: TurnVM): void {
           </tr>
         </tbody>
       </table>
+
+      <div v-if="sessionRules.length" class="jf-session-rules">
+        <span class="jscope" :title="SCOPE_META.session.hint">会话级规则</span>
+        <span
+          v-for="rule in sessionRules"
+          :key="rule.name"
+          class="session-rule"
+          :class="{ bad: !rule.pass }"
+        >
+          {{ rule.pass ? '通过' : '未通过' }} · {{ rule.name }}
+          <template v-if="!rule.pass && (rule.expected || rule.actual)">
+            （期望 {{ rule.expected || '—' }}，实际 {{ rule.actual || '—' }}）
+          </template>
+        </span>
+      </div>
 
       <div class="heat-legend">
         <span class="lg"><i style="background: #a7f3d0" />≥ 90% 优</span>

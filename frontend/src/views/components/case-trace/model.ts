@@ -236,6 +236,8 @@ export interface SessionStats {
 
 export interface TraceModel {
   turns: TurnVM[]
+  /** 静态多轮会话级规则（来自 ExecutionRecord.rule_result.checks 的「会话级 · 」前缀项） */
+  sessionRules: TurnRuleVM[]
   /** 用例类型是否为单轮（来自执行快照，运行中不会因轮次尚未到达而跳变） */
   singleCase: boolean
   session: SessionStats
@@ -390,6 +392,26 @@ function dimensionsOf(detail: ExecutionDetail): Array<{ key: string; label: stri
   }))
 }
 
+function ruleVMOf(raw: unknown): TurnRuleVM {
+  const item = obj(raw) ?? {}
+  const type = str(item.type)
+  // 后端每条 check 都写 passed（真实库 146 条 rule_result 全部带该字段）；
+  // 缺失时不能默认「通过」，按未通过展示并注明字段缺失，避免页面替记录下结论。
+  const hasPassed = typeof item.passed === 'boolean'
+  const passed = hasPassed ? (item.passed as boolean) : false
+  return {
+    name: str(item.label) || RULE_LABEL[type] || type || '校验项',
+    pass: passed,
+    why:
+      str(item.reason) ||
+      (hasPassed ? (passed ? '' : '未命中') : '后端未记录 passed，页面按未通过展示'),
+    type,
+    expected: str(item.expected),
+    actual: str(item.actual),
+    evidence: str(item.evidence),
+  }
+}
+
 function rulesOf(
   turn: TurnTrace,
   detail: ExecutionDetail,
@@ -399,25 +421,7 @@ function rulesOf(
   let checks = list(check?.checks)
   // 单轮执行时允许回退到执行级规则结果（多轮无法拆分，不硬塞）
   if (!checks.length && single) checks = list(obj(detail.rule_result)?.checks)
-  const rows: TurnRuleVM[] = checks.map((raw) => {
-    const item = obj(raw) ?? {}
-    const type = str(item.type)
-    // 后端每条 check 都写 passed（真实库 146 条 rule_result 全部带该字段）；
-    // 缺失时不能默认「通过」，按未通过展示并注明字段缺失，避免页面替记录下结论。
-    const hasPassed = typeof item.passed === 'boolean'
-    const passed = hasPassed ? (item.passed as boolean) : false
-    return {
-      name: str(item.label) || RULE_LABEL[type] || type || '校验项',
-      pass: passed,
-      why:
-        str(item.reason) ||
-        (hasPassed ? (passed ? '' : '未命中') : '后端未记录 passed，页面按未通过展示'),
-      type,
-      expected: str(item.expected),
-      actual: str(item.actual),
-      evidence: str(item.evidence),
-    }
-  })
+  const rows: TurnRuleVM[] = checks.map(ruleVMOf)
   if (!rows.length && check && check.passed === false) {
     rows.push({
       name: '本轮规则校验',
@@ -721,6 +725,16 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
     const contractOk = !contract || contract.passed >= contract.total
     const gateOk = rules.every((rule) => rule.pass) && contractOk
     const scoreValue = turnScore ?? (single ? score : null)
+    const isLast = turn.turn_index === lastIndex
+    const contractMode = detail?.grading_mode === 'ANSWER_CONTRACT'
+    const turnDimsRaw = obj(turn.dimension_scores)
+    const turnDims = turnDimsRaw
+      ? DIMENSIONS.filter((dim) => typeof turnDimsRaw[dim.key] === 'number').map((dim) => ({
+          ...dim,
+          value: Number(turnDimsRaw[dim.key]),
+        }))
+      : []
+    const turnJudgePass = typeof turn.judge_pass === 'boolean' ? turn.judge_pass : null
     let verdict: Verdict
     if (single && detail) {
       const passed = detail.pass_flag === true
@@ -734,6 +748,39 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
         // 否则本轮无判定依据，按「未判定」展示，不拿执行级 pass_flag=false 反推本轮结论。
         verdict = gateOk ? 'unknown' : 'fail'
       }
+    } else if (!single && contractMode) {
+      // 契约多轮：仅最终答案参与四道闸门，中间轮恒为未判定（忽略逐轮规则与契约字段）
+      if (!isLast) {
+        verdict = 'unknown'
+      } else {
+        const execPassed = detail?.pass_flag === true
+        if (execPassed) {
+          verdict = 'pass'
+        } else if (scoreValue !== null && scoreValue >= passLine.value) {
+          verdict = 'warn'
+        } else {
+          verdict = 'fail'
+        }
+      }
+    } else if (!single && turnJudgePass !== null) {
+      // LEGACY 多轮：优先采纳后端逐轮综合结论（含红线 / VETO / 规则否决），避免高分被误判通过
+      const dataAccuracy = turnDims.find((dim) => dim.key === 'data_accuracy')?.value ?? 0
+      if (turnJudgePass) {
+        verdict = gateOk
+          ? 'pass'
+          : scoreValue !== null && scoreValue >= passLine.value
+            ? 'warn'
+            : 'fail'
+      } else if (
+        !gateOk &&
+        scoreValue !== null &&
+        scoreValue >= passLine.value &&
+        dataAccuracy > 0
+      ) {
+        verdict = 'warn'
+      } else {
+        verdict = 'fail'
+      }
     } else if (scoreValue !== null) {
       verdict = gateOk && scoreValue >= passLine.value ? 'pass' : scoreValue >= passLine.value ? 'warn' : 'fail'
     } else if (!rules.length && !contract) {
@@ -746,14 +793,11 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
     const usage = usageOf(turn)
     const simulator = simulatorUsageOf(turn)
     const sql = turnSql(turn)
-    const isLast = turn.turn_index === lastIndex
     // 归因没有轮次字段：单轮可视为本轮；多轮统一放会话级，避免伪造归属
     const rawTurnTags = Array.isArray(turn.error_tags) ? turn.error_tags.map(String) : null
     const turnTags = rawTurnTags ?? (single ? judgeTags.filter((tag) => !SESSION_SCOPE_TAGS.has(tag)) : [])
     const sessionTags = rawTurnTags
-      ? judgeTags.filter(
-          (tag) => SESSION_SCOPE_TAGS.has(tag) || !assignedTurnTags.has(tag),
-        )
+      ? judgeTags.filter((tag) => !assignedTurnTags.has(tag))
       : single
         ? judgeTags.filter((tag) => SESSION_SCOPE_TAGS.has(tag))
         : judgeTags
@@ -761,13 +805,6 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
     const answer = turn.final_answer ?? ''
     const steps = stepsOf(turn)
     const evidence = Array.isArray(turn.evidence) ? turn.evidence : []
-    const turnDimsRaw = obj(turn.dimension_scores)
-    const turnDims = turnDimsRaw
-      ? DIMENSIONS.filter((dim) => typeof turnDimsRaw[dim.key] === 'number').map((dim) => ({
-          ...dim,
-          value: Number(turnDimsRaw[dim.key]),
-        }))
-      : []
     const turnFactsRaw = Array.isArray(turn.fact_results) ? turn.fact_results : null
     const turnFacts = turnFactsRaw ? mapFacts(turnFactsRaw) : []
     const turnJudgeReason = str(turn.judge_reason)
@@ -872,8 +909,16 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
     consistentSession: sessionIds.length <= 1,
   }
 
+  // 会话级跨轮规则：仅多轮提取，单轮已通过 rulesOf 回落读取，避免重复计入
+  const sessionRules = single
+    ? []
+    : list(obj(detail?.rule_result)?.checks)
+        .filter((raw) => str(obj(raw)?.label).startsWith('会话级 · '))
+        .map(ruleVMOf)
+
   return {
     turns: turnVMs,
+    sessionRules,
     singleCase: single,
     session,
     selfCheck,

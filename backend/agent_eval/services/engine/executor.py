@@ -8,7 +8,7 @@ import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, NoReturn
 
@@ -63,8 +63,10 @@ from agent_eval.services.engine.error_policy import (
 )
 from agent_eval.services.engine.judge import (
     JudgeOutcome,
+    TurnGradeOutcome,
     build_judge_variables,
     run_judges,
+    run_static_multi_turn_judges,
 )
 from agent_eval.services.engine.rule_evaluator import (
     RuleResult,
@@ -280,6 +282,7 @@ class ConversationResult:
     rule_result: dict[str, Any] | None = None
     simulator_tokens: int = 0
     notes: list[str] = field(default_factory=list)
+    fail_fast_aborted: bool = False
 
 
 @dataclass
@@ -297,6 +300,8 @@ class RunOutcome:
     judge_result: dict[str, Any] | None
     judges: list[JudgeOutcome]
     error_message: str | None = None
+    # ---- 静态多轮逐轮裁决结果（其他用例形态为空）----
+    turn_grades: list[TurnGradeOutcome] = field(default_factory=list)
     # ---- 答案契约判分（仅 ANSWER_CONTRACT 填充）----
     grading_mode: str | None = None
     answer_grading: dict[str, Any] | None = None
@@ -326,6 +331,20 @@ def _redact_judge_outcome(judge: JudgeOutcome, secrets: set[str] | frozenset[str
     judge.policy_notes = redact_secrets(judge.policy_notes, secrets)
     judge.dimension_scores = redact_secrets(judge.dimension_scores, secrets)
     return judge
+
+
+def _redact_turn_grade(
+    grade: TurnGradeOutcome, secrets: set[str] | frozenset[str]
+) -> TurnGradeOutcome:
+    """P1-04：轮次级裁决结果落库前纵深脱敏。"""
+    return replace(
+        grade,
+        reason=redact_secrets(grade.reason, secrets),
+        error_tags=redact_secrets(grade.error_tags, secrets),
+        dimension_scores=redact_secrets(grade.dimension_scores, secrets),
+        policy_notes=redact_secrets(grade.policy_notes, secrets),
+        errors=redact_secrets(grade.errors, secrets),
+    )
 
 
 class CaseExecutor:
@@ -819,6 +838,7 @@ class CaseExecutor:
         records: list[dict[str, Any]] = []
         rules: list[RuleResult] = []
         notes: list[str] = []
+        fail_fast_aborted = False
 
         for index, turn in enumerate(turns, start=1):
             query = (turn.get("query") or "").strip()
@@ -862,14 +882,35 @@ class CaseExecutor:
             history.append({"role": "assistant", "content": response.final_answer})
             if rules_enabled and fail_fast and rule and rule.checks and not rule.passed:
                 notes.append(f"第 {index} 轮规则校验失败，触发 fail_fast 中断")
+                fail_fast_aborted = True
                 break
 
-        merged = merge_rule_results(rules) if rules_enabled else None
+        merged: RuleResult | None = None
+        if rules_enabled:
+            session_result: RuleResult | None = None
+            session_expected = snapshot.get("session_expected") or {}
+            session_rules = (
+                session_expected.get("expected_rules")
+                if isinstance(session_expected, dict)
+                else None
+            )
+            if (
+                not fail_fast_aborted
+                and isinstance(session_rules, dict)
+                and session_rules
+                and records
+            ):
+                combined_answer = "\n".join(
+                    str(item.get("final_answer") or "") for item in records
+                )
+                session_result = evaluate_rules(combined_answer, session_rules)
+            merged = merge_rule_results(rules, session_result=session_result)
         return ConversationResult(
             records=records,
             termination=TerminationStatus.COMPLETED,
             rule_result=merged.to_dict() if merged else None,
             notes=notes,
+            fail_fast_aborted=fail_fast_aborted,
         )
 
     async def _run_dynamic(
@@ -1164,30 +1205,67 @@ class CaseExecutor:
         if not self._has_any_answer(conversation.records):
             return self._mark_empty_answer_outcome(base)
 
-        variables = build_judge_variables(
-            snapshot,
-            conversation.records,
-            conversation.termination,
-            env_variables=getattr(getattr(ctx, "env", None), "variables", None),
-        )
-        aggregate, outcomes = await run_judges(
-            models=ctx.judge_models,
-            prompt_template=ctx.judge_prompt,
-            variables=variables,
-            strategy=ctx.judge_strategy,
-            threshold=ctx.pass_threshold,
-            termination_status=conversation.termination,
-        )
+        case_type = str(snapshot.get("case_type") or "SINGLE")
+        turn_grades: list[TurnGradeOutcome] = []
+        if case_type == "STATIC_MULTI":
+            aggregate, turn_grades, outcomes = await run_static_multi_turn_judges(
+                models=ctx.judge_models,
+                prompt_template=ctx.judge_prompt,
+                snapshot=snapshot,
+                turn_records=conversation.records,
+                termination_status=conversation.termination,
+                strategy=ctx.judge_strategy,
+                threshold=ctx.pass_threshold,
+                temperature=getattr(ctx, "judge_temperature", None),
+                env_variables=getattr(getattr(ctx, "env", None), "variables", None),
+                fail_fast_aborted=conversation.fail_fast_aborted,
+            )
+        else:
+            variables = build_judge_variables(
+                snapshot,
+                conversation.records,
+                conversation.termination,
+                env_variables=getattr(getattr(ctx, "env", None), "variables", None),
+            )
+            aggregate, outcomes = await run_judges(
+                models=ctx.judge_models,
+                prompt_template=ctx.judge_prompt,
+                variables=variables,
+                strategy=ctx.judge_strategy,
+                threshold=ctx.pass_threshold,
+                termination_status=conversation.termination,
+            )
         if conversation.notes:
             aggregate.setdefault("notes", []).extend(conversation.notes)
+        aggregate.setdefault("policy_notes", [])
+        if conversation.fail_fast_aborted and not any(
+            "fail_fast" in str(note) for note in aggregate["policy_notes"]
+        ):
+            aggregate["policy_notes"].append(
+                "因 fail_fast 提前中断，仅评判已执行轮次，整通判为不通过"
+            )
 
         rule_passed = True
         if conversation.rule_result and conversation.rule_result.get("checks"):
             rule_passed = bool(conversation.rule_result.get("passed"))
         if not rule_passed:
             aggregate["policy_notes"].append("规则硬校验未通过，最终判定为不通过")
+            session_failed = any(
+                isinstance(check, dict)
+                and str(check.get("label") or "").startswith("会话级 · ")
+                and check.get("passed") is False
+                for check in (conversation.rule_result or {}).get("checks") or []
+            )
+            if session_failed:
+                aggregate["policy_notes"].append(
+                    "会话级规则硬校验未通过，最终判定为不通过"
+                )
 
-        passed = bool(aggregate.get("pass")) and rule_passed
+        passed = (
+            bool(aggregate.get("pass"))
+            and rule_passed
+            and not conversation.fail_fast_aborted
+        )
         if conversation.termination in {
             TerminationStatus.MAX_TURNS_EXCEEDED,
             TerminationStatus.REPETITION_ABORT,
@@ -1200,22 +1278,42 @@ class CaseExecutor:
         else:
             status = ExecutionStatus.PASS if passed else ExecutionStatus.FAIL
 
+        # 最终判定同步回写聚合结果，避免 pass_flag 与 judge_result.pass 矛盾，
+        # 并保证 LEGACY 追问自检能按聚合结论正确触发。
+        aggregate["pass"] = passed
+
         base.status = status
         base.pass_flag = passed
-        base.total_score = float(aggregate.get("total_score") or 0)
+        raw_total = aggregate.get("total_score")
+        base.total_score = float(raw_total) if raw_total is not None else None
         base.judge_tokens = int(aggregate.get("judge_tokens") or 0)
         base.judge_result = aggregate
         base.judges = outcomes
+        base.turn_grades = turn_grades
         if aggregate.get("incomplete_fatal"):
             # P1-08：成功裁判数不足有效多数，裁决不完整 → 可重试 ERROR，而非静默记 PASS/FAIL
             base.status = ExecutionStatus.ERROR
             base.pass_flag = False
+            aggregate["pass"] = False
             base.error_kind = ERROR_KIND_JUDGE_UNAVAILABLE
-            base.error_message = (
-                "裁判调用不完整（成功 "
-                f"{aggregate.get('judge_count')} / 配置 {len(ctx.judge_models)}），"
-                "裁决结果不可信: " + "; ".join(aggregate.get("errors") or [])[:1500]
-            )
+            if aggregate.get("scoring_scope") == "PER_TURN":
+                successful_turns = int(aggregate.get("successful_turn_count") or 0)
+                turn_count = int(aggregate.get("turn_count") or 0)
+                failed_turns = aggregate.get("failed_turns") or []
+                failed_text = (
+                    "、".join(f"T{int(index)}" for index in failed_turns) or "无"
+                )
+                base.error_message = (
+                    f"逐轮裁判不完整（成功轮次 {successful_turns} / 总轮次 {turn_count}，"
+                    f"失败轮次 {failed_text}），裁决结果不可信: "
+                    + "; ".join(aggregate.get("errors") or [])[:1500]
+                )
+            else:
+                base.error_message = (
+                    "裁判调用不完整（成功 "
+                    f"{aggregate.get('judge_count')} / 配置 {len(ctx.judge_models)}），"
+                    "裁决结果不可信: " + "; ".join(aggregate.get("errors") or [])[:1500]
+                )
         if conversation.termination in {
             TerminationStatus.GOAL_ACHIEVED,
             TerminationStatus.GIVE_UP,
@@ -1257,27 +1355,49 @@ class CaseExecutor:
 
         quality: dict[str, Any] | None = None
         outcomes: list[JudgeOutcome] = []
+        turn_grades: list[TurnGradeOutcome] = []
         try:
-            variables = build_judge_variables(
-                snapshot,
-                conversation.records,
-                conversation.termination,
-                env_variables=getattr(getattr(ctx, "env", None), "variables", None),
-            )
-            quality, outcomes = await run_judges(
-                models=ctx.judge_models,
-                prompt_template=ctx.judge_prompt,
-                variables=variables,
-                strategy=ctx.judge_strategy,
-                threshold=ctx.pass_threshold,
-                termination_status=conversation.termination,
-            )
+            case_type = str(snapshot.get("case_type") or "SINGLE")
+            if case_type == "STATIC_MULTI":
+                quality, turn_grades, outcomes = await run_static_multi_turn_judges(
+                    models=ctx.judge_models,
+                    prompt_template=ctx.judge_prompt,
+                    snapshot=snapshot,
+                    turn_records=conversation.records,
+                    termination_status=conversation.termination,
+                    strategy=ctx.judge_strategy,
+                    threshold=ctx.pass_threshold,
+                    temperature=getattr(ctx, "judge_temperature", None),
+                    env_variables=getattr(
+                        getattr(ctx, "env", None), "variables", None
+                    ),
+                    advisory_only=True,
+                )
+            else:
+                variables = build_judge_variables(
+                    snapshot,
+                    conversation.records,
+                    conversation.termination,
+                    env_variables=getattr(
+                        getattr(ctx, "env", None), "variables", None
+                    ),
+                )
+                quality, outcomes = await run_judges(
+                    models=ctx.judge_models,
+                    prompt_template=ctx.judge_prompt,
+                    variables=variables,
+                    strategy=ctx.judge_strategy,
+                    threshold=ctx.pass_threshold,
+                    termination_status=conversation.termination,
+                )
         except Exception as exc:
             logger.warning("契约模式质量分裁判不可用: %s", exc)
             quality = {
                 "error": f"{type(exc).__name__}: {exc}",
                 "notes": ["质量分裁判不可用，已跳过（不影响正确性）"],
             }
+            turn_grades = []
+            outcomes = []
 
         passed = grading.passed
         if conversation.termination in {
@@ -1321,6 +1441,7 @@ class CaseExecutor:
             grading.judge_tokens or 0
         )
         base.judges = outcomes
+        base.turn_grades = turn_grades
         base.judge_result = {
             "mode": "ANSWER_CONTRACT",
             "passed": passed,
@@ -2244,6 +2365,10 @@ class CaseExecutor:
         redacted_judges = [
             _redact_judge_outcome(judge, secrets) for judge in outcome.judges
         ]
+        redacted_turn_grades = [
+            _redact_turn_grade(grade, secrets)
+            for grade in (getattr(outcome, "turn_grades", None) or [])
+        ]
         # AUDIT-006：终态行锁内只做围栏复核与 DB 列写入；冷盘收口写盘与 Redis epoch
         # 刷新全部移到提交之后，行锁不再被压缩 / fsync 或 Redis 往返拖住。
         async with trace_store.write_permit():
@@ -2347,7 +2472,36 @@ class CaseExecutor:
                             judge_prompt=judge.judge_prompt,
                             prompt_tokens=judge.prompt_tokens,
                             completion_tokens=judge.completion_tokens,
+                            turn_index=judge.turn_index,
                         )
+                    )
+                # 静态多轮逐轮裁决：同一围栏事务内更新各轮 TurnTrace 5 个判分裂。
+                # 质量分不可用（该轮裁判全部失败）时 5 列保持 NULL，绝不写伪 0 分。
+                for grade in redacted_turn_grades:
+                    turn_values = (
+                        {
+                            "judge_score": None,
+                            "judge_pass": None,
+                            "dimension_scores": None,
+                            "error_tags": None,
+                            "judge_reason": None,
+                        }
+                        if grade.total_score is None
+                        else {
+                            "judge_score": grade.total_score,
+                            "judge_pass": grade.pass_flag,
+                            "dimension_scores": grade.dimension_scores,
+                            "error_tags": grade.error_tags,
+                            "judge_reason": grade.reason,
+                        }
+                    )
+                    await db.execute(
+                        update(TurnTrace)
+                        .where(
+                            TurnTrace.execution_id == execution_id,
+                            TurnTrace.turn_index == grade.turn_index,
+                        )
+                        .values(**turn_values)
                     )
                 record_source = str(getattr(record, "source", "") or "")
                 record_project_id = (

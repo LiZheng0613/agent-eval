@@ -1151,6 +1151,11 @@ async def get_execution_raw(
     if record is None:
         raise NotFoundError("执行记录不存在")
     await hydrate_execution_detail(db, record, record.turns)
+    judge_prompts_by_turn = {
+        int(judge.turn_index): judge.judge_prompt
+        for judge in record.judges
+        if judge.turn_index is not None and judge.judge_prompt
+    }
     return {
         "execution_id": record.id,
         "trace_uid": record.trace_uid,
@@ -1161,12 +1166,16 @@ async def get_execution_raw(
                 "turn": turn.turn_index,
                 "request": turn.request_payload,
                 "response": turn.response_raw,
-                "judge_prompt": None,
+                "judge_prompt": judge_prompts_by_turn.get(int(turn.turn_index)),
             }
             for turn in record.turns
         ],
         "judges": [
-            {"model": judge.model_name, "prompt": judge.judge_prompt}
+            {
+                "model": judge.model_name,
+                "prompt": judge.judge_prompt,
+                "turn_index": judge.turn_index,
+            }
             for judge in record.judges
         ],
     }

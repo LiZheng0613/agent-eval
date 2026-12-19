@@ -1905,7 +1905,8 @@ export interface TurnTrace {
   created_at: string
   /** ARCH-006：外部底座多轨调用链（冷盘解压后返回） */
   telemetry_tracks?: TelemetryTracks | null
-  /** 可选的轮次级判分：当前后端多轮执行不落库，缺失时前端如实降级为 — */
+  /** 静态多轮逐轮综合通过判定（规则+裁判+红线）；历史 / 非逐轮裁决为 null */
+  judge_pass?: boolean | null
   judge_score?: number | null
   dimension_scores?: Record<string, number> | null
   error_tags?: string[] | null
@@ -1928,6 +1929,8 @@ export interface JudgeResult {
   judge_prompt: string | null
   prompt_tokens: number
   completion_tokens: number
+  /** 静态多轮逐轮裁决归属轮次（1..N）；会话级 / 单轮为 null */
+  turn_index?: number | null
   created_at: string
 }
 

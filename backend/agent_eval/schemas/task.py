@@ -374,6 +374,12 @@ class TurnTraceOut(ORMModel):
     rule_check: dict | None
     simulator_prompt_tokens: int
     simulator_completion_tokens: int
+    # ---- 轮次级判分（静态多轮逐轮裁决；单轮/动态多轮/历史执行为 NULL）----
+    judge_score: float | None = None
+    judge_pass: bool | None = None
+    dimension_scores: dict[str, float] | None = None
+    error_tags: list[str] | None = None
+    judge_reason: str | None = None
     created_at: datetime
     # ARCH-006：外部调用链多轨数据（冷盘解压后注入，PG 无对应列）
     telemetry_tracks: dict[str, Any] | None = None
@@ -422,6 +428,7 @@ class JudgeResultOut(ORMModel):
     judge_prompt: str | None
     prompt_tokens: int
     completion_tokens: int
+    turn_index: int | None = None
     created_at: datetime
 
 
