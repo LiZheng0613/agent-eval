@@ -42,6 +42,28 @@ const stepCount = computed(() => props.turn.steps.length)
 const timeLabel = computed(() => `${props.turn.at ? props.turn.at.slice(11, 19) : '—'}`)
 const telemetry = computed(() => telemetrySummary(props.turn.telemetryTracks))
 const hasTelemetry = computed(() => telemetry.value.tracks.length > 0)
+const FLAG_LABEL_MAP: Record<string, string> = {
+  STALE_CACHE_SUSPECT: '疑似脏缓存未重查',
+  NULL_OR_ERROR_HALLUCINATION: '工具空值/报错疑似编造',
+  REDUNDANT_NODE_CALL: '静态轮冗余调工具',
+  LUCKY_PASS: '疑似幸运通过',
+}
+const checkpointConfigured = computed(() =>
+  Boolean(props.turn.checkpointResult && props.turn.checkpointResult.configured),
+)
+const checkpointPassed = computed(() =>
+  Boolean(props.turn.checkpointResult && props.turn.checkpointResult.passed),
+)
+const checkpointViolations = computed<string[]>(() => {
+  const raw = props.turn.checkpointResult?.violations
+  return Array.isArray(raw) ? raw.map((item) => String(item)) : []
+})
+const telemetryFlagChips = computed(() =>
+  props.turn.telemetryAuditFlags.map((flag) => ({
+    flag,
+    label: FLAG_LABEL_MAP[flag] ?? flag,
+  })),
+)
 const telemetryText = computed(() => {
   const stats = telemetry.value
   const parts: string[] = []
@@ -67,6 +89,25 @@ const telemetryText = computed(() => {
     >
       <span class="tn">T{{ turn.index }}</span>
       <span v-if="turn.intent" class="intent">{{ turn.intent }}</span>
+      <span
+        v-if="turn.isFirstErrorTurn"
+        class="rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-700 ring-1 ring-rose-200"
+        title="本轮为整通多轮对话中首次失守的轮次"
+      >
+        首次失守
+      </span>
+      <span
+        v-if="checkpointConfigured"
+        class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+        :class="
+          checkpointPassed
+            ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/80'
+            : 'bg-rose-50 text-rose-700 ring-1 ring-rose-200/80'
+        "
+        :title="checkpointViolations.join('；') || '轮级检查点已通过'"
+      >
+        {{ checkpointPassed ? '检查点 ✓' : '检查点 ✕' }}
+      </span>
       <span class="sp" />
       <span class="met">
         <TraceIcon name="bolt" :size="10" />
@@ -124,12 +165,25 @@ const telemetryText = computed(() => {
             </div>
           </div>
 
-          <div v-if="hasTelemetry" class="telemetry-line">
-            <button type="button" class="lk" title="打开右侧执行抽屉的外部轨道" @click="emit('open', 'exec')">
+          <div v-if="hasTelemetry || telemetryFlagChips.length" class="telemetry-line">
+            <button v-if="hasTelemetry" type="button" class="lk" title="打开右侧执行抽屉的外部轨道" @click="emit('open', 'exec')">
               <TraceIcon name="route" :size="11" />
               {{ telemetryText }}
               <span class="to"><TraceIcon name="chevron-r" :size="10" /></span>
             </button>
+            <div v-if="telemetryFlagChips.length" class="mt-1.5 flex flex-wrap gap-1.5">
+              <button
+                v-for="chip in telemetryFlagChips"
+                :key="chip.flag"
+                type="button"
+                class="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-800 transition hover:bg-amber-100"
+                :title="turn.telemetryAuditMessages.join('；')"
+                @click="emit('open', 'exec')"
+              >
+                <TraceIcon name="alert" :size="10" />
+                {{ chip.label }}
+              </button>
+            </div>
           </div>
 
           <div class="ans-foot">

@@ -820,6 +820,58 @@ function copyConclusion(turn: TurnVM): void {
 
 <template>
   <div ref="rootEl" class="judge2">
+    <!-- ===== 会话二元维度断言清单（Binary Aspect-Critics）===== -->
+    <div
+      v-if="model.aspectResults.length"
+      class="mt-3 rounded-2xl border border-line bg-white p-4 shadow-xs"
+    >
+      <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="h-1.5 w-1.5 rounded-full bg-brand" />
+          <span class="text-xs font-semibold text-ink">会话二元维度断言（Binary Critics）</span>
+          <span class="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-ink-muted">
+            {{ model.aspectResults.filter((a) => a.passed).length }} / {{ model.aspectResults.length }} 通过
+          </span>
+        </div>
+        <span
+          v-if="model.firstErrorTurn"
+          class="rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-700 ring-1 ring-rose-200"
+        >
+          首次失守：T{{ model.firstErrorTurn }}
+        </span>
+      </div>
+      <div class="divide-y divide-line-soft">
+        <div
+          v-for="item in model.aspectResults"
+          :key="item.key"
+          class="flex flex-wrap items-start justify-between gap-2 py-2 text-xs"
+        >
+          <div class="flex min-w-0 flex-1 items-start gap-2">
+            <span
+              class="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold"
+              :class="item.passed ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'"
+            >
+              {{ item.passed ? '✓' : '✕' }}
+            </span>
+            <div class="min-w-0 flex-1">
+              <p class="font-medium text-ink">{{ item.label }}</p>
+              <p v-if="item.reason" class="mt-0.5 text-[11px] leading-relaxed text-ink-muted">
+                {{ item.reason }}
+              </p>
+            </div>
+          </div>
+          <button
+            v-if="!item.passed && item.turn"
+            type="button"
+            class="shrink-0 rounded-lg border border-rose-200 bg-rose-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-700 transition hover:bg-rose-100"
+            @click="emit('locate', item.turn)"
+          >
+            定位至 T{{ item.turn }} →
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- ===== 概览：结论 + 四维 + 关键计数 + LLM 结论 + 归因 ===== -->
     <div class="jsum">
       <div class="jvcol">

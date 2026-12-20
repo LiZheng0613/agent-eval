@@ -6,6 +6,7 @@ import { caseWorkbenchApi } from '../api/caseWorkbench'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusPill from '../components/StatusPill.vue'
+import MultiTurnChatSandbox from './components/MultiTurnChatSandbox.vue'
 import TestCaseDrawer from './components/TestCaseDrawer.vue'
 import type {
   CaseFieldDefinition,
@@ -15,6 +16,7 @@ import type {
   ModelConfig,
   PromptListItem,
   TestCase,
+  TurnItem,
 } from '../types'
 import { buildDebugSnapshotOverride } from '../utils/caseDebug'
 import { errorMessage } from '../utils/errors'
@@ -117,6 +119,57 @@ async function loadQaDebugTargets(): Promise<void> {
   }
 }
 
+const workbenchMode = ref<'run' | 'chat'>('run')
+const activeChatEnv = computed(
+  () => environments.value.find((env) => env.id === (environmentId.value ?? item.value?.environment_id)) ?? environments.value[0] ?? null,
+)
+
+async function applySandboxTurnsToCase(nextTurns: TurnItem[]): Promise<void> {
+  const current = item.value
+  if (!current || !nextTurns.length) return
+  try {
+    const updated = await api.cases.update(current.id, {
+      turns: nextTurns,
+      change_summary: `从交互式多轮试聊写入 ${nextTurns.length} 轮话术`,
+    })
+    item.value = updated
+    savedVersion.value = updated.current_version
+    toast.success(`已将 ${nextTurns.length} 轮对话写入当前用例（v${updated.current_version}）`)
+    workbenchMode.value = 'run'
+  } catch (exc) {
+    toast.error(`写入当前用例失败：${errorMessage(exc)}`)
+  }
+}
+
+async function saveSandboxAsNewCase(payload: {
+  turns: TurnItem[]
+  environmentId: number | null
+}): Promise<void> {
+  if (!payload.turns.length) return
+  const stamp = Date.now().toString(36).slice(-5).toUpperCase()
+  const code = `MT-DBG-${stamp}`
+  const firstQ = payload.turns[0]?.query?.slice(0, 24) || '试聊沉淀'
+  try {
+    const created = await api.cases.create({
+      code,
+      name: `试聊沉淀 · ${firstQ}`,
+      case_type: 'STATIC_MULTI',
+      status: 'DRAFT',
+      priority: item.value?.priority || 'P1',
+      tags: ['试聊沉淀', '客服多轮'],
+      environment_id: payload.environmentId,
+      turns: payload.turns,
+      suite_track: 'REGRESSION',
+      mt_domain: item.value?.mt_domain || 'CONVERGENCE',
+      grading_mode: 'LEGACY',
+    })
+    toast.success(`已另存为静态多轮回归用例 ${created.code}`)
+    void router.push({ name: 'case-detail', params: { id: String(created.id) } })
+  } catch (exc) {
+    toast.error(`另存为用例失败：${errorMessage(exc)}`)
+  }
+}
+
 async function runQaProxyDebug(): Promise<void> {
   const current = item.value
   if (!current || !qaProxyEnvId.value || qaProxyRunning.value) return
@@ -124,13 +177,42 @@ async function runQaProxyDebug(): Promise<void> {
   qaProxyError.value = ''
   qaProxyResult.value = null
   try {
-    const result = await onboardingApi.environments.domainDebugChat(qaProxyEnvId.value, {
-      case_id: current.id,
-      query: current.query || current.initial_query || undefined,
-    })
-    qaProxyResult.value = result as unknown as Record<string, unknown>
-    if (result.ok !== true) qaProxyError.value = String(result.message ?? '调试失败')
-    else toast.success('同域 QA 环境单条调试已完成（响应已脱敏，不落 QA 统计）')
+    const staticTurns =
+      current.case_type === 'STATIC_MULTI' && current.turns?.length ? current.turns : null
+    if (staticTurns) {
+      let sid: string | null = null
+      const history: Array<{ role: 'user' | 'assistant'; content: string }> = []
+      const turnOutputs: Array<Record<string, unknown>> = []
+      let lastRes: Record<string, unknown> = {}
+      for (let i = 0; i < staticTurns.length; i += 1) {
+        const q = (staticTurns[i]?.query || '').trim()
+        if (!q) continue
+        const res = await onboardingApi.environments.domainDebugChat(qaProxyEnvId.value, {
+          case_id: current.id,
+          query: q,
+          session_id: sid,
+          history,
+          turn: i + 1,
+        })
+        lastRes = res
+        if (typeof res.session_id === 'string' && res.session_id) sid = res.session_id
+        const ans = String(res.final_answer ?? res.message ?? '')
+        history.push({ role: 'user', content: q }, { role: 'assistant', content: ans })
+        turnOutputs.push({ turn: i + 1, query: q, final_answer: ans, ok: res.ok })
+        if (res.ok !== true) break
+      }
+      qaProxyResult.value = { ...lastRes, multi_turn_outputs: turnOutputs }
+      if (lastRes.ok !== true) qaProxyError.value = String(lastRes.message ?? '代理调试失败')
+      else toast.success(`同域 QA 环境多轮代理调试已完成（共 ${turnOutputs.length} 轮，响应已脱敏）`)
+    } else {
+      const result = await onboardingApi.environments.domainDebugChat(qaProxyEnvId.value, {
+        case_id: current.id,
+        query: current.query || current.initial_query || undefined,
+      })
+      qaProxyResult.value = result as unknown as Record<string, unknown>
+      if (result.ok !== true) qaProxyError.value = String(result.message ?? '调试失败')
+      else toast.success('同域 QA 环境单条调试已完成（响应已脱敏，不落 QA 统计）')
+    }
   } catch (exc) {
     qaProxyError.value = errorMessage(exc)
   } finally {
@@ -364,12 +446,18 @@ function formatFactValue(value: unknown): string {
   return String(value)
 }
 
-function turnPreview(detail: ExecutionDetail): Array<{ index: number; query: string; answer: string }> {
-  return (detail.turns ?? []).slice(0, 3).map((turn) => ({
-    index: turn.turn_index,
-    query: turn.query,
-    answer: turn.final_answer ?? '',
-  }))
+function turnPreview(detail: ExecutionDetail): Array<{ index: number; query: string; answer: string; checkpointPassed: boolean | null; isFirstError: boolean }> {
+  return (detail.turns ?? []).map((turn) => {
+    const cp = turn.checkpoint_result as Record<string, unknown> | null | undefined
+    const cpPassed = cp && cp.configured ? Boolean(cp.passed) : null
+    return {
+      index: turn.turn_index,
+      query: turn.query,
+      answer: turn.final_answer ?? '',
+      checkpointPassed: cpPassed,
+      isFirstError: detail.first_error_turn === turn.turn_index,
+    }
+  })
 }
 
 function runThreshold(detail: ExecutionDetail): number | null {
@@ -499,6 +587,24 @@ watch(
         </p>
       </template>
       <template #actions>
+        <div class="inline-flex rounded-xl border border-line bg-canvas p-0.5 text-xs">
+          <button
+            type="button"
+            class="rounded-lg px-3 py-1 font-medium transition"
+            :class="workbenchMode === 'run' ? 'bg-white text-brand shadow-xs' : 'text-ink-muted hover:text-ink'"
+            @click="workbenchMode = 'run'"
+          >
+            按用例试跑
+          </button>
+          <button
+            type="button"
+            class="rounded-lg px-3 py-1 font-medium transition"
+            :class="workbenchMode === 'chat' ? 'bg-white text-brand shadow-xs' : 'text-ink-muted hover:text-ink'"
+            @click="workbenchMode = 'chat'"
+          >
+            交互式多轮试聊
+          </button>
+        </div>
         <button class="btn-ghost" :disabled="!item" @click="goDetail()">查看用例详情</button>
       </template>
     </PageHeader>
@@ -516,7 +622,36 @@ watch(
     </div>
 
     <template v-else>
-      <div class="flex min-h-0 flex-1 flex-col gap-3">
+      <div v-if="workbenchMode === 'chat'" class="flex min-h-0 flex-1 flex-col gap-3">
+        <div class="flex flex-wrap items-center gap-3 rounded-2xl border border-line bg-white px-4 py-2.5">
+          <span class="text-xs font-medium text-ink-soft">试聊环境</span>
+          <select
+            v-model="environmentId"
+            class="input w-80 max-w-full !py-1.5 text-xs"
+          >
+            <SelectButton />
+            <option v-for="env in environments" :key="env.id" :value="env.id">
+              {{ env.name }} · {{ env.code }}
+            </option>
+          </select>
+          <span class="text-[11px] text-ink-muted">
+            带入当前用例的请求变量进行连续多轮对话，聊完可一键写入当前用例或另存为回归用例
+          </span>
+        </div>
+        <MultiTurnChatSandbox
+          :environment-id="activeChatEnv?.id ?? null"
+          :environment-name="activeChatEnv ? `${activeChatEnv.name} (${activeChatEnv.code})` : ''"
+          :session-mode="activeChatEnv?.session_mode"
+          :locked-case-id="item.id"
+          :allow-apply-to-case="item.case_type === 'STATIC_MULTI'"
+          allow-save-new-case
+          body-height-class="h-[520px]"
+          @apply-turns="applySandboxTurnsToCase"
+          @save-as-case="saveSandboxAsNewCase"
+        />
+      </div>
+
+      <div v-else class="flex min-h-0 flex-1 flex-col gap-3">
         <div class="min-h-0 flex-1 overflow-y-auto pr-1 pb-2">
           <div class="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_clamp(360px,30vw,520px)]">
             <!-- 编辑区：所有分区常驻展开，不再折叠 -->
@@ -725,9 +860,22 @@ watch(
                             :key="turn.index"
                             class="overflow-hidden rounded-xl border border-line-soft"
                           >
-                            <div class="flex gap-2 border-b border-line-soft px-3 py-2 text-[11px] leading-relaxed">
+                            <div class="flex items-start gap-2 border-b border-line-soft px-3 py-2 text-[11px] leading-relaxed">
                               <span class="w-10 shrink-0 text-[10px] font-medium text-slate-400">第 {{ turn.index }} 轮</span>
-                              <p class="min-w-0 text-slate-500">{{ turn.query }}</p>
+                              <p class="min-w-0 flex-1 text-slate-500">{{ turn.query }}</p>
+                              <span
+                                v-if="turn.isFirstError"
+                                class="shrink-0 rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 ring-1 ring-rose-200"
+                              >
+                                首次失守
+                              </span>
+                              <span
+                                v-else-if="turn.checkpointPassed !== null"
+                                class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                                :class="turn.checkpointPassed ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'"
+                              >
+                                {{ turn.checkpointPassed ? '检查点 ✓' : '检查点 ✕' }}
+                              </span>
                             </div>
                             <div class="flex gap-2 px-3 py-2 text-[11px] leading-relaxed">
                               <span class="w-10 shrink-0 text-[10px] font-medium text-indigo-600">Agent</span>

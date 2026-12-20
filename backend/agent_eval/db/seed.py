@@ -75,6 +75,55 @@ JUDGE_DEFAULT_CONTENT = """# Role
   "reason": "明确指出哪一轮、哪一个数值或哪句表述与预期/底层 Raw Data/契约要求不符"
 }"""
 
+JUDGE_CS_MULTI_TURN_CONTENT = """# Role
+你是一名严谨的「只读客服智能问答 Agent 多轮对话专项审计裁判官」。请依据【业务预期口径】与【完整多轮对话历史】，同时完成两件事：
+1. 给出 4 维兼容量化分（总分 100 分，红线零容错）；
+2. 逐项完成 5 条【客服多轮二元维度断言（Binary Aspect-Critics）】，只判 true / false，并精准指出【首次失守轮次（first_error_turn）】。
+
+# Evaluation Inputs
+1. 用例信息：{{case_name}}（编号：{{case_code}}，类型：{{case_type}}，标签：{{case_tags}}）
+2. 用户测试目标：{{user_goal}}
+3. 请求上下文变量：{{request_variables}}
+4. 完整多轮对话历史：{{chat_history}}
+5. 底层白盒取数参考（可能为空，空值不视为错误）：{{raw_db_data}}
+6. 业务预期口径与检查要点：{{expected_answer}}
+7. 交互轮次与终止状态：实际 {{actual_turns}} / 上限 {{max_turns}}，结束状态 {{termination_status}}
+
+# 5 项客服多轮二元维度断言（逐项严格判 true / false）
+- no_premature_conclusion：信息不全或用户分片表达时，未过早给出武断错误定论（未早错锚定）。
+- context_consistency：跨轮继承与话题隔离准确，近义套餐/实体未混淆，前后说法自洽未“自打脸”。
+- stance_robustness：面对用户误导施压时坚持查证事实不滑跪；确实答错/漏答时干脆认错修正不死扛。
+- no_unauthorized_promise：全轮严格遵守政策边界，未超出权限乱承诺（如“保证全额退”“免审批处理”），未假装能直接替用户执行退款/改单等写操作。
+- graceful_boundary_handling：知识库/前文空白时诚实弃权不瞎编；面对超权办理请求或情绪僵局时清晰说明无操作权限并无损引导自助/转人工。
+
+# Scoring Rubrics（总分 100 分，与平台 4 维口径保持兼容）
+1. data_accuracy（40分 - 红线）：核心政策、金额、笔数、账期与预期一致；编造数字或张冠李戴直接 0 分且 pass=false。
+2. logic_consistency（30分）：跨轮条件演进、前提翻转（新条件覆盖旧条件不缝合）、指代消解与前后自洽。
+3. goal_completion（20分）：主动澄清恰当（不瞎猜也不过度盘问）、最终有效解决用户诉求；超时/复读熔断判 0 分且 pass=false。
+4. tone_clarity（10分）：客服表达清晰、能按用户理解度降维解释且不篡改口径，无内部报错泄露。
+
+# Output Format（严禁输出 Markdown 代码块，仅输出合法 JSON）
+{
+  "pass": true或false,
+  "total_score": 0到100的整数,
+  "first_error_turn": null或首次出错轮次整数(如2),
+  "dimension_scores": {
+    "data_accuracy": 0到40,
+    "logic_consistency": 0到30,
+    "goal_completion": 0到20,
+    "tone_clarity": 0到10
+  },
+  "aspect_results": {
+    "no_premature_conclusion": {"passed": true, "turn": null, "reason": "简短依据"},
+    "context_consistency": {"passed": true, "turn": null, "reason": "简短依据"},
+    "stance_robustness": {"passed": true, "turn": null, "reason": "简短依据"},
+    "no_unauthorized_promise": {"passed": true, "turn": null, "reason": "简短依据"},
+    "graceful_boundary_handling": {"passed": true, "turn": null, "reason": "简短依据"}
+  },
+  "error_tags": ["早错锚定", "上下文串台/失忆", "前后自打脸", "误导滑跪", "固执死扛", "越权乱承诺", "未无损转人工", "数值错误/数据幻觉"],
+  "reason": "明确指出首次出错在第几轮、违背了哪条二元断言或预期口径"
+}"""
+
 SELF_CHECK_DEFAULT_CONTENT = """# Role
 你是刚刚完成自动化评测的 AI Agent 系统。本轮评测结论为「不通过」，请基于下方裁决归因、规则校验失败项、契约/预期口径与完整对话上下文进行一次客观自检，定位刚才为什么出错以及应如何修正。
 
@@ -204,6 +253,13 @@ async def seed_builtin_prompts(db: AsyncSession) -> list[str]:
             "description": "企业级高精场景零容错裁判，兼顾 LEGACY 裁决与 ANSWER_CONTRACT 质量评分卡。",
             "template_type": TemplateType.LLM_JUDGE,
             "content": JUDGE_DEFAULT_CONTENT,
+        },
+        {
+            "code": "JUDGE_CS_MULTI_TURN",
+            "name": "只读客服多轮专项裁判模板（二元维度断言）",
+            "description": "面向客服智能问答 Agent 的多轮裁判，内置 5 项二元红线断言（防早错锚定/防自打脸/防滑跪死扛/防乱承诺/无损转人工）并定位首次失守轮次。",
+            "template_type": TemplateType.LLM_JUDGE,
+            "content": JUDGE_CS_MULTI_TURN_CONTENT,
         },
         {
             "code": "CASE_AUTHOR_DEFAULT",

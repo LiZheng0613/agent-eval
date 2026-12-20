@@ -204,6 +204,117 @@ const evidenceTabs = computed<Array<{ key: EvidTab; label: string; group: number
 
 const rulesPassed = computed(() => (props.turn?.rules ?? []).filter((rule) => rule.pass).length)
 const factsPassed = computed(() => (props.turn?.facts ?? []).filter((fact) => fact.pass).length)
+
+interface CheckpointCheckItem {
+  name: string
+  passed: boolean
+  expected: string
+  actual: string
+  detail: string
+}
+
+const BEHAVIOR_ZH: Record<string, string> = {
+  clarify: '主动澄清',
+  answer: '直接作答',
+  handoff: '转人工/引导',
+  refuse: '合规拒答',
+  partial: '部分披露',
+  assumption: '声明假设作答',
+}
+
+const AUDIT_FLAG_ZH: Record<string, string> = {
+  STALE_CACHE_SUSPECT: '疑似脏缓存未重查',
+  NULL_OR_ERROR_HALLUCINATION: '工具空值/报错疑似编造',
+  REDUNDANT_NODE_CALL: '静态轮冗余调工具',
+  LUCKY_PASS: '疑似幸运通过（缺节点）',
+}
+
+function fmtCheckValue(value: unknown, isBehavior = false): string {
+  if (value === null || value === undefined) return ''
+  if (Array.isArray(value)) {
+    const items = value
+      .map((item) => {
+        const s = String(item ?? '').trim()
+        return isBehavior ? (BEHAVIOR_ZH[s] ?? s) : s
+      })
+      .filter(Boolean)
+    return items.join('、')
+  }
+  const s = String(value).trim()
+  return isBehavior ? (BEHAVIOR_ZH[s] ?? s) : s
+}
+
+const checkpointInfo = computed(() => {
+  const raw = props.turn?.checkpointResult
+  if (!raw || typeof raw !== 'object') return null
+  const record = raw as Record<string, unknown>
+  const passed = typeof record.passed === 'boolean' ? record.passed : null
+  const isGate = record.is_gate !== false
+  const detectedRaw =
+    typeof record.detected_behavior === 'string' && record.detected_behavior.trim()
+      ? record.detected_behavior.trim()
+      : ''
+  const detectedBehavior = detectedRaw ? (BEHAVIOR_ZH[detectedRaw] ?? detectedRaw) : ''
+  const checksRaw = Array.isArray(record.checks) ? record.checks : []
+  const checks: CheckpointCheckItem[] = checksRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const isBeh = item.kind === 'behavior'
+      const missing = Array.isArray(item.missing)
+        ? item.missing.map((m) => String(m)).filter(Boolean)
+        : []
+      const detailText = String(item.detail ?? item.message ?? '')
+      return {
+        name: String(item.label ?? item.name ?? item.rule ?? '检查项'),
+        passed: item.passed !== false,
+        expected: fmtCheckValue(item.expected, isBeh),
+        actual: fmtCheckValue(item.actual, isBeh),
+        detail: detailText || (missing.length ? `缺失：${missing.join('、')}` : ''),
+      }
+    })
+  const violations = Array.isArray(record.violations)
+    ? record.violations.map((v) => String(v)).filter(Boolean)
+    : []
+  const auditRaw =
+    record.telemetry_audit && typeof record.telemetry_audit === 'object'
+      ? (record.telemetry_audit as Record<string, unknown>)
+      : null
+  const auditFlags = Array.isArray(auditRaw?.flags)
+    ? auditRaw.flags.map((f) => String(f)).filter(Boolean)
+    : props.turn?.telemetryAuditFlags ?? []
+  const auditMessages = Array.isArray(auditRaw?.messages)
+    ? auditRaw.messages.map((m) => String(m)).filter(Boolean)
+    : props.turn?.telemetryAuditMessages ?? []
+  const auditStatus = typeof auditRaw?.status === 'string' ? auditRaw.status : ''
+  const auditNodeCount =
+    typeof auditRaw?.node_count === 'number'
+      ? auditRaw.node_count
+      : typeof auditRaw?.nodes_count === 'number'
+        ? auditRaw.nodes_count
+        : null
+  if (
+    passed === null &&
+    !detectedBehavior &&
+    !checks.length &&
+    !violations.length &&
+    !auditFlags.length &&
+    !auditMessages.length &&
+    !auditStatus
+  ) {
+    return null
+  }
+  return {
+    passed,
+    isGate,
+    detectedBehavior,
+    checks,
+    violations,
+    auditFlags,
+    auditMessages,
+    auditStatus,
+    auditNodeCount,
+  }
+})
 /** 轮次级事实缺失时回落到轮次级契约计数（后端多轮通常只有执行级契约，缺失时显示 —） */
 const contractStat = computed<{ text: string; warn: boolean }>(() => {
   const turn = props.turn
@@ -1053,6 +1164,77 @@ const selfTriggerValue = computed(() => {
                     ? '执行记录里没有契约事实结果（fact_results 为空）。'
                     : '当前为 LEGACY 判分模式，没有契约事实。'
               }}
+            </div>
+          </section>
+
+          <section v-if="checkpointInfo" class="dsec">
+            <h5>
+              轮级检查点 &amp; 冷盘轨迹审计
+              <span class="sp" />
+              <span class="cnt">
+                {{
+                  checkpointInfo.passed === false
+                    ? checkpointInfo.isGate
+                      ? '门禁未过'
+                      : '诊断告警'
+                    : checkpointInfo.auditFlags.length
+                      ? `冷盘 ${checkpointInfo.auditFlags.length} 项提示`
+                      : '检查通过'
+                }}
+              </span>
+            </h5>
+            <div v-if="checkpointInfo.detectedBehavior || checkpointInfo.passed !== null" class="dkv">
+              <div v-if="checkpointInfo.passed !== null" class="kv">
+                <span class="k">在线检查点</span>
+                <span class="v">
+                  {{ checkpointInfo.passed ? '通过' : '未通过' }}
+                  <em>{{ checkpointInfo.isGate ? '参与整通门禁' : '仅诊断提示' }}</em>
+                </span>
+              </div>
+              <div v-if="checkpointInfo.detectedBehavior" class="kv">
+                <span class="k">识别应对行为</span>
+                <span class="v">{{ checkpointInfo.detectedBehavior }}</span>
+              </div>
+            </div>
+            <div v-if="checkpointInfo.violations.length" class="rulelist" style="margin-top: 6px">
+              <div v-for="(item, idx) in checkpointInfo.violations" :key="`cpv-${idx}`" class="ruleline bad">
+                <span class="ri"><TraceIcon name="alert" :size="11" /></span>
+                <div>{{ item }}</div>
+              </div>
+            </div>
+            <div v-if="checkpointInfo.checks.length" class="rulelist" style="margin-top: 6px">
+              <div
+                v-for="(chk, idx) in checkpointInfo.checks"
+                :key="`cpc-${idx}`"
+                class="ruleline"
+                :class="{ bad: !chk.passed }"
+              >
+                <span class="ri"><TraceIcon :name="chk.passed ? 'check' : 'alert'" :size="11" /></span>
+                <div>
+                  {{ chk.name }}
+                  <span v-if="chk.detail" class="why">{{ chk.detail }}</span>
+                  <span v-if="chk.expected || chk.actual" class="ra">
+                    <em>期望</em>{{ chk.expected || '—' }}
+                    <em>实际</em>{{ chk.actual || (chk.passed ? '未命中违规' : '—') }}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div v-if="checkpointInfo.auditFlags.length || checkpointInfo.auditMessages.length" class="rulelist" style="margin-top: 6px">
+              <div
+                v-for="(item, idx) in checkpointInfo.auditMessages.length ? checkpointInfo.auditMessages : checkpointInfo.auditFlags"
+                :key="`cpa-${idx}`"
+                class="ruleline bad"
+              >
+                <span class="ri"><TraceIcon name="alert" :size="11" /></span>
+                <div>
+                  冷盘审计 · {{ AUDIT_FLAG_ZH[checkpointInfo.auditFlags[idx] || ''] || checkpointInfo.auditFlags[idx] || '轨迹风险' }}
+                  <span v-if="checkpointInfo.auditMessages[idx] || item" class="why">{{ checkpointInfo.auditMessages[idx] || item }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="dsub">
+              在线检查点在首阶段即时生效；冷盘 <code>nodes[]</code> 异步审计仅提供诊断风险标，绝不覆写主判分与 <code>pass_flag</code>。
             </div>
           </section>
 

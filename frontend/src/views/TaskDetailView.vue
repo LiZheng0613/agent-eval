@@ -13,6 +13,7 @@ import PaginationBar from '../components/PaginationBar.vue'
 import StatusPill from '../components/StatusPill.vue'
 import SwapText from '../components/SwapText.vue'
 import BatchMonitor from './components/BatchMonitor.vue'
+import MultiTurnAnalyticsPanel from './components/MultiTurnAnalyticsPanel.vue'
 import TaskProcessingView from './components/TaskProcessingView.vue'
 import MultiRoundExportModal from './components/MultiRoundExportModal.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
@@ -21,6 +22,7 @@ import type {
   BatchTask,
   CaseExecutionItem,
   TaskMetrics,
+  TaskMultiTurnAnalytics,
   TaskProgressEvent,
   TaskRetryCandidates,
   TaskRunSummary,
@@ -90,7 +92,59 @@ const runtimeConfigTarget = computed<BatchTask | null>(() => {
   return null
 })
 const metrics = ref<TaskMetrics | null>(null)
+const mtAnalytics = ref<TaskMultiTurnAnalytics | null>(null)
 const executions = ref<CaseExecutionItem[]>([])
+
+let mtAnalyticsTimer: number | null = null
+let lastMtAnalyticsTaskId: number | null = null
+
+async function loadMtAnalytics(taskId: number): Promise<void> {
+  try {
+    const res = await api.tasks.multiTurnAnalytics(taskId)
+    if (task.value?.id === taskId) {
+      mtAnalytics.value = res
+    }
+  } catch {
+    // 多轮分析为增强视图，拉取失败不阻塞主监控
+  }
+}
+
+function scheduleMtAnalytics(taskId: number, immediate: boolean): void {
+  if (mtAnalyticsTimer !== null) {
+    window.clearTimeout(mtAnalyticsTimer)
+    mtAnalyticsTimer = null
+  }
+  if (immediate) {
+    void loadMtAnalytics(taskId)
+    return
+  }
+  mtAnalyticsTimer = window.setTimeout(() => {
+    mtAnalyticsTimer = null
+    if (task.value?.id === taskId) {
+      void loadMtAnalytics(taskId)
+    }
+  }, 850)
+}
+
+watch(
+  () => [task.value?.id, task.value?.finished_cases, task.value?.status] as const,
+  ([id, _finished, status]) => {
+    if (typeof id === 'number' && id > 0) {
+      const taskSwitched = id !== lastMtAnalyticsTaskId
+      lastMtAnalyticsTaskId = id
+      const isTerminal = status !== 'RUNNING' && status !== 'PENDING'
+      scheduleMtAnalytics(id, taskSwitched || isTerminal)
+    } else {
+      lastMtAnalyticsTaskId = null
+      if (mtAnalyticsTimer !== null) {
+        window.clearTimeout(mtAnalyticsTimer)
+        mtAnalyticsTimer = null
+      }
+      mtAnalytics.value = null
+    }
+  },
+  { immediate: true },
+)
 const retryCandidates = ref<TaskRetryCandidates | null>(null)
 const executionTotal = ref(0)
 const EXECUTION_PAGE_SIZE_OPTIONS = [10, 20, 30, 50]
@@ -922,6 +976,10 @@ function disconnectSocket(): void {
   if (pageReloadTimer !== null) {
     window.clearTimeout(pageReloadTimer)
     pageReloadTimer = null
+  }
+  if (mtAnalyticsTimer !== null) {
+    window.clearTimeout(mtAnalyticsTimer)
+    mtAnalyticsTimer = null
   }
   if (socket) {
     socket.onopen = null
@@ -1835,6 +1893,11 @@ onBeforeUnmount(() => {
             <span class="font-mono text-slate-700">{{ task.code }}</span>
             <span class="ml-1">{{ task.name }}</span>
           </p>
+          <MultiTurnAnalyticsPanel
+            v-if="mtAnalytics?.has_multi_turn"
+            :analytics="mtAnalytics"
+            @focus-execution="openExecution($event)"
+          />
           <BatchMonitor
             :task="task"
             :metrics="metrics"
@@ -1879,44 +1942,51 @@ onBeforeUnmount(() => {
     </template>
 
     <template v-else-if="detailTab === 'monitor' && task">
-      <BatchMonitor
-        :task="task"
-        :metrics="metrics"
-        :executions="executions"
-        :live="live"
-        :execution-total="executionTotal"
-        :execution-page="executionPage"
-        :execution-page-size="executionPageSize"
-        :execution-page-size-options="EXECUTION_PAGE_SIZE_OPTIONS"
-        :latest-per-case="latestPerCase"
-        :focus-execution-id="focusExecutionId"
-        :execution-status="executionStatus"
-        :execution-keyword="executionKeyword"
-        :execution-min-score="executionMinScore"
-        :execution-max-score="executionMaxScore"
-        :execution-sort="executionSort"
-        :exporting="exporting"
-        :retry-candidates="retryCandidates"
-        :refreshing-telemetry="refreshingTelemetry"
-        @start="startTask"
-        @abort="abortTask"
-        @resume="resumeTask"
-        @retry-failed="retryFailedTask"
-        @continue-rounds="continueRoundsTask"
-        @refresh-telemetry="refreshTaskTelemetry"
-        @run-now="runPlanNow"
-        @stop-plan="stopPlan"
-        @toggle-plan="togglePlan"
-        @select-execution="openExecution"
-        @open-case="openCaseDetail"
-        @retry-case="retryCase"
-        @retry-cases="retryCases"
-        @page-change="changeExecutionPage"
-        @page-size-change="changeExecutionPageSize"
-        @mode-change="changeMode"
-        @filter-change="applyExecutionFilters"
-        @export="exportResults"
-      />
+      <div class="space-y-4">
+        <MultiTurnAnalyticsPanel
+          v-if="mtAnalytics?.has_multi_turn"
+          :analytics="mtAnalytics"
+          @focus-execution="openExecution($event)"
+        />
+        <BatchMonitor
+          :task="task"
+          :metrics="metrics"
+          :executions="executions"
+          :live="live"
+          :execution-total="executionTotal"
+          :execution-page="executionPage"
+          :execution-page-size="executionPageSize"
+          :execution-page-size-options="EXECUTION_PAGE_SIZE_OPTIONS"
+          :latest-per-case="latestPerCase"
+          :focus-execution-id="focusExecutionId"
+          :execution-status="executionStatus"
+          :execution-keyword="executionKeyword"
+          :execution-min-score="executionMinScore"
+          :execution-max-score="executionMaxScore"
+          :execution-sort="executionSort"
+          :exporting="exporting"
+          :retry-candidates="retryCandidates"
+          :refreshing-telemetry="refreshingTelemetry"
+          @start="startTask"
+          @abort="abortTask"
+          @resume="resumeTask"
+          @retry-failed="retryFailedTask"
+          @continue-rounds="continueRoundsTask"
+          @refresh-telemetry="refreshTaskTelemetry"
+          @run-now="runPlanNow"
+          @stop-plan="stopPlan"
+          @toggle-plan="togglePlan"
+          @select-execution="openExecution"
+          @open-case="openCaseDetail"
+          @retry-case="retryCase"
+          @retry-cases="retryCases"
+          @page-change="changeExecutionPage"
+          @page-size-change="changeExecutionPageSize"
+          @mode-change="changeMode"
+          @filter-change="applyExecutionFilters"
+          @export="exportResults"
+        />
+      </div>
     </template>
 
     <TaskProcessingView

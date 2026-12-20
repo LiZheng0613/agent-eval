@@ -67,6 +67,9 @@ _UPPER_FIELDS = {
     "judge_strategy",
     "simulator_template_strategy",
     "judge_template_strategy",
+    "mt_domain",
+    "suite_track",
+    "pair_polarity",
 }
 
 ALLOWED_FIELDS = (set(SNAPSHOT_FIELDS) | set(REFERENCE_CODES) | {"judge_model_ids"}) - READONLY_FIELDS

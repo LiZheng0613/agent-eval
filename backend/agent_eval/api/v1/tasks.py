@@ -2398,10 +2398,120 @@ async def task_executions(
                 manual_issue_type=record.manual_issue_type,
                 manual_root_cause=record.manual_root_cause,
                 marked_at=record.marked_at,
+                first_error_turn=record.first_error_turn,
+                trajectory_flags=record.trajectory_flags,
             )
         )
     return Page[CaseExecutionItem](
         items=items, total=int(total), page=page, page_size=page_size
+    )
+
+
+@router.get(
+    "/{task_id}/multi-turn-analytics",
+    summary="任务多轮质量、稳定性（pass@k/pass^k）与防偏科平衡分析",
+)
+async def get_task_multi_turn_analytics(
+    task_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """返回当前批次（及所属连续轮次链）的多轮质量与冷盘风险标聚合视图。"""
+    from agent_eval.services.multi_turn_analytics import compute_task_multi_turn_analytics
+
+    task = await _get_task(db, task_id)
+    # 收集所属连续轮次链（若 repeat_rounds > 1），用于计算 pass@k / pass^k
+    chain_task_ids: list[int] = [int(task.id)]
+    root_id = int(task.schedule_source_id or task.id)
+    if int(task.repeat_rounds or 1) > 1 or task.schedule_source_id is not None:
+        sibling_rows = (
+            await db.execute(
+                select(BatchTask.id).where(
+                    BatchTask.task_role == "RUN",
+                    or_(
+                        BatchTask.id == root_id,
+                        BatchTask.schedule_source_id == root_id,
+                    ),
+                )
+            )
+        ).scalars().all()
+        if sibling_rows:
+            chain_task_ids = sorted({int(tid) for tid in sibling_rows} | {int(task.id)})
+
+    # 当前任务每用例最新一次尝试
+    exec_rows = (
+        await db.execute(
+            select(
+                ExecutionRecord.id,
+                ExecutionRecord.task_id,
+                ExecutionRecord.case_id,
+                ExecutionRecord.attempt_no,
+                ExecutionRecord.status,
+                ExecutionRecord.pass_flag,
+                ExecutionRecord.first_error_turn,
+                ExecutionRecord.trajectory_flags,
+                ExecutionRecord.judge_result,
+            ).where(ExecutionRecord.task_id.in_(chain_task_ids))
+        )
+    ).all()
+
+    case_ids = {int(cid) for cid in (task.case_ids or [])} | {int(r.case_id) for r in exec_rows}
+    case_map: dict[int, dict[str, Any]] = {}
+    if case_ids:
+        c_rows = (
+            await db.execute(
+                select(
+                    TestCase.id,
+                    TestCase.code,
+                    TestCase.name,
+                    TestCase.case_type,
+                    TestCase.mt_domain,
+                    TestCase.suite_track,
+                    TestCase.pair_group_id,
+                    TestCase.pair_polarity,
+                ).where(TestCase.id.in_(case_ids))
+            )
+        ).all()
+        case_map = {
+            int(row.id): {
+                "code": row.code,
+                "name": row.name,
+                "case_type": row.case_type,
+                "mt_domain": row.mt_domain,
+                "suite_track": row.suite_track,
+                "pair_group_id": row.pair_group_id,
+                "pair_polarity": row.pair_polarity,
+            }
+            for row in c_rows
+        }
+
+    all_dicts = [
+        {
+            "id": int(r.id),
+            "task_id": int(r.task_id or 0),
+            "case_id": int(r.case_id),
+            "attempt_no": int(r.attempt_no or 1),
+            "status": r.status,
+            "pass_flag": r.pass_flag,
+            "first_error_turn": r.first_error_turn,
+            "trajectory_flags": r.trajectory_flags,
+            "judge_result": r.judge_result,
+        }
+        for r in exec_rows
+    ]
+    current_latest: dict[int, dict[str, Any]] = {}
+    for item in all_dicts:
+        if item["task_id"] != int(task.id):
+            continue
+        cid = item["case_id"]
+        prev = current_latest.get(cid)
+        if prev is None or item["attempt_no"] >= prev["attempt_no"]:
+            current_latest[cid] = item
+
+    return compute_task_multi_turn_analytics(
+        cases=case_map,
+        current_executions=list(current_latest.values()),
+        chain_executions=all_dicts,
+        rounds_count=len(chain_task_ids),
     )
 
 

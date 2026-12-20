@@ -7,11 +7,14 @@ import type {
   CaseFieldDefinitionPayload,
   CaseSavedView,
   CaseSavedViewPayload,
+  MultiTurnPreset,
 } from '../types'
 
 const BASE = '/cases'
 
 export const caseWorkbenchApi = {
+  multiTurnPresets: () => http.get<MultiTurnPreset[]>(`${BASE}/multi-turn-presets`),
+
   facets: (facetField: string, execEnvId?: number | null) =>
     http.get<CaseFacets>(`${BASE}/facets`, {
       facet_field: facetField,

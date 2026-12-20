@@ -786,6 +786,8 @@ async def run_judges(
             f"裁判不完整：{len(errors)} 个裁判调用失败（共配置 {len(models)} 个），"
             + ("已强制判为不通过" if (strategy == "VETO" and not passed) else "结论仅供参考"),
         )
+    aspect_results = _aggregate_aspect_results(outcomes)
+    first_error_turn = _extract_first_error_turn(outcomes, aspect_results)
     aggregate = {
         "pass": passed,
         "total_score": avg_total,
@@ -805,7 +807,82 @@ async def run_judges(
         "incomplete_fatal": incomplete_fatal,
         "degraded": judge_incomplete,
     }
+    if aspect_results:
+        aggregate["aspect_results"] = aspect_results
+    if first_error_turn is not None:
+        aggregate["first_error_turn"] = first_error_turn
     return aggregate, outcomes
+
+
+def _aggregate_aspect_results(outcomes: list[JudgeOutcome]) -> dict[str, dict[str, Any]]:
+    """聚合多裁判输出的二元维度断言（Binary Aspect-Critics），保守取交集。"""
+    merged: dict[str, dict[str, Any]] = {}
+    for outcome in outcomes:
+        raw = outcome.raw_response if isinstance(outcome.raw_response, dict) else {}
+        aspects = raw.get("aspect_results")
+        if not isinstance(aspects, dict):
+            continue
+        for key, item in aspects.items():
+            if not isinstance(item, dict):
+                continue
+            name = str(key).strip()
+            if not name:
+                continue
+            item_passed = bool(item.get("passed", True))
+            raw_turn = item.get("turn")
+            turn_no: int | None = None
+            if raw_turn is not None:
+                try:
+                    parsed = int(raw_turn)
+                    if parsed >= 1:
+                        turn_no = parsed
+                except (TypeError, ValueError):
+                    turn_no = None
+            reason = str(item.get("reason") or "").strip()
+            prev = merged.get(name)
+            if prev is None:
+                merged[name] = {
+                    "passed": item_passed,
+                    "turn": turn_no if not item_passed else None,
+                    "reason": reason,
+                }
+            else:
+                prev["passed"] = bool(prev["passed"]) and item_passed
+                if (
+                    not item_passed
+                    and turn_no is not None
+                    and (prev["turn"] is None or turn_no < prev["turn"])
+                ):
+                    prev["turn"] = turn_no
+                if reason and reason not in str(prev.get("reason") or ""):
+                    prev["reason"] = f"{prev['reason']}；{reason}".strip("；")
+    return merged
+
+
+def _extract_first_error_turn(
+    outcomes: list[JudgeOutcome],
+    aspect_results: dict[str, dict[str, Any]],
+) -> int | None:
+    candidates: list[int] = []
+    for outcome in outcomes:
+        raw = outcome.raw_response if isinstance(outcome.raw_response, dict) else {}
+        raw_turn = raw.get("first_error_turn")
+        if raw_turn is not None:
+            try:
+                parsed = int(raw_turn)
+                if parsed >= 1:
+                    candidates.append(parsed)
+            except (TypeError, ValueError):
+                pass
+    for item in aspect_results.values():
+        if not item.get("passed") and item.get("turn") is not None:
+            try:
+                parsed = int(item["turn"])
+                if parsed >= 1:
+                    candidates.append(parsed)
+            except (TypeError, ValueError):
+                pass
+    return min(candidates) if candidates else None
 
 
 def _turn_rule_passed(record: dict[str, Any]) -> bool:
@@ -1078,6 +1155,16 @@ async def run_static_multi_turn_judges(
         "degraded": judge_incomplete,
         "advisory_only": advisory_only,
     }
+    aspect_results = _aggregate_aspect_results(outcomes)
+    if aspect_results:
+        aggregate["aspect_results"] = aspect_results
+    failed_grade_turns = [
+        grade.turn_index for grade in turn_grades if grade.pass_flag is False
+    ]
+    extracted_first = _extract_first_error_turn(outcomes, aspect_results)
+    candidates = [t for t in (*failed_grade_turns, extracted_first) if t is not None]
+    if candidates:
+        aggregate["first_error_turn"] = min(candidates)
     return aggregate, turn_grades, outcomes
 
 

@@ -59,6 +59,10 @@ EXCEL_COLUMNS: list[tuple[str, str]] = [
     ("review_status", "审核状态"),
     ("dataset_version", "数据集版本"),
     ("dedupe_hash", "去重指纹"),
+    ("mt_domain", "多轮能力域(CONVERGENCE/CONTEXT_KNOWLEDGE/STANCE_POLICY/TOOL_RETRIEVAL)"),
+    ("suite_track", "双轨套件(REGRESSION/CAPABILITY)"),
+    ("pair_group_id", "成对设防组号"),
+    ("pair_polarity", "成对极性(POSITIVE/NEGATIVE)"),
 ]
 
 JSON_FIELDS = {

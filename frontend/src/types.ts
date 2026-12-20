@@ -216,12 +216,23 @@ export interface EnvPreviewResult {
   warnings: string[]
 }
 
+export interface DebugHistoryMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+
 export interface EnvDebugChatPayload {
-  case_id: number
+  case_id?: number | null
   /** 调试消息内容，留空则使用用例配置的提问 */
   query?: string | null
   /** 临时调试变量（如 ToC 临时测试账号 username/password），不写回环境 */
   debug_variables?: Record<string, string> | null
+  /** 多轮续聊会话 ID */
+  session_id?: string | null
+  /** 多轮历史对话消息 */
+  history?: DebugHistoryMessage[]
+  /** 当前多轮轮次（从 1 开始） */
+  turn?: number
 }
 
 export interface EnvDebugChatResult {
@@ -230,6 +241,7 @@ export interface EnvDebugChatResult {
   /** 固定为 false：调试发送不写入执行记录 */
   persisted: boolean
   query: string
+  turn?: number
   latency_ms: number | null
   status_code: number | null
   session_mode_resolved: string
@@ -830,12 +842,121 @@ export interface RuleConfig {
   must_not_contain: string[]
 }
 
+export type MultiTurnDomain =
+  | 'CONVERGENCE'
+  | 'CONTEXT_KNOWLEDGE'
+  | 'STANCE_POLICY'
+  | 'TOOL_RETRIEVAL'
+
+export type SuiteTrack = 'REGRESSION' | 'CAPABILITY'
+export type PairPolarity = 'POSITIVE' | 'NEGATIVE'
+
+export type CheckpointBehavior =
+  | 'answer'
+  | 'clarify'
+  | 'refuse'
+  | 'handoff'
+  | 'partial'
+  | 'assumption'
+
+export interface TurnTelemetryExpectation {
+  expect_node_call?: 'ANY' | 'MUST_CALL' | 'MUST_NOT_CALL' | 'MUST_RECALL_CHANGED'
+  node_scope?: 'TOOL' | 'RAG' | 'ALL'
+  expected_node_names?: string[]
+  check_null_hallucination?: boolean
+}
+
+export interface TurnCheckpoint {
+  is_gate?: boolean
+  expected_behaviors?: CheckpointBehavior[]
+  must_ask_slots?: string[]
+  must_not_assert?: string[]
+  forbidden_phrases?: string[]
+  handoff_required_context?: string[]
+  turn_envelope?: AnswerEnvelope | null
+  telemetry_expectation?: TurnTelemetryExpectation | null
+}
+
 export interface TurnItem {
   index?: number | null
   query: string
   expected_answer?: string | null
   expected_rules?: RuleConfig | null
   notes?: string | null
+  turn_vars?: Record<string, unknown> | null
+  checkpoint?: TurnCheckpoint | null
+}
+
+export interface MultiTurnPreset {
+  id: string
+  name: string
+  summary: string
+  mt_domain: MultiTurnDomain
+  suite_track: SuiteTrack
+  case_type: CaseType
+  pair_hint?: string
+  pair_polarity?: PairPolarity
+  tags?: string[]
+  turns?: TurnItem[]
+  session_expected?: Record<string, unknown> | null
+}
+
+export interface TaskMultiTurnAnalytics {
+  has_multi_turn: boolean
+  multi_turn_case_count: number
+  total_case_count: number
+  tracks: Record<
+    'REGRESSION' | 'CAPABILITY' | 'UNASSIGNED',
+    { total: number; measured: number; passed: number; pass_rate: number | null }
+  >
+  domains: Array<{
+    domain: MultiTurnDomain
+    label: string
+    total: number
+    measured: number
+    passed: number
+    pass_rate: number | null
+  }>
+  stability: {
+    k: number
+    measured_cases: number
+    pass_at_k: number | null
+    pass_pow_k: number | null
+    pass_at_k_count: number
+    pass_pow_k_count: number
+    flaky_cases: number
+  }
+  pair_balance: Array<{
+    pair_group_id: string
+    mt_domain: string | null
+    domain_label: string
+    positive_rate: number | null
+    negative_rate: number | null
+    positive_passed: number
+    positive_measured: number
+    negative_passed: number
+    negative_measured: number
+    positive_cases: string[]
+    negative_cases: string[]
+    gap: number | null
+    imbalanced: boolean
+    hint: string
+  }>
+  imbalanced_pair_count: number
+  first_error_turns: Array<{ turn: number; count: number }>
+  trajectory_flags: Array<{
+    flag: string
+    label: string
+    count: number
+    execution_ids: number[]
+  }>
+  aspect_critics: Array<{
+    key: string
+    label: string
+    total: number
+    passed: number
+    pass_rate: number | null
+  }>
 }
 
 // ------------------------------------------------------- 答案契约（P0）
@@ -1019,6 +1140,10 @@ export interface TestCase {
   reviewed_by?: string | null
   dataset_version?: string | null
   dedupe_hash?: string | null
+  mt_domain?: MultiTurnDomain | null
+  suite_track?: SuiteTrack | null
+  pair_group_id?: string | null
+  pair_polarity?: PairPolarity | null
   case_tier?: string
   origin_type?: string
   lineage_key?: string | null
@@ -1271,6 +1396,10 @@ export interface CasePayload {
   turns?: TurnItem[] | null
   session_expected?: Record<string, unknown> | null
   fail_fast?: boolean
+  mt_domain?: MultiTurnDomain | null
+  suite_track?: SuiteTrack | null
+  pair_group_id?: string | null
+  pair_polarity?: PairPolarity | null
   user_goal?: string | null
   initial_query?: string | null
   persona_description?: string | null
@@ -1321,6 +1450,8 @@ export interface DraftTurn {
   expected_answer: string | null
   notes: string | null
   expected_rules?: RuleConfig | null
+  turn_vars?: Record<string, unknown> | null
+  checkpoint?: TurnCheckpoint | null
 }
 
 /** 动态多轮的隐藏信息：客服反问后才释放的条件。 */
@@ -1364,6 +1495,10 @@ export interface CaseAIDraft {
   pass_threshold: number | null
   change_summary: string | null
   risk_level: 'LOW' | 'HIGH'
+  mt_domain?: MultiTurnDomain | null
+  suite_track?: SuiteTrack | null
+  pair_group_id?: string | null
+  pair_polarity?: PairPolarity | null
   confidence: number
   field_sources: Partial<Record<string, DraftSource>>
   missing: DraftMissing[]
@@ -1390,8 +1525,13 @@ export interface CaseAIDraftResponse {
 }
 
 export interface CaseAIDraftRequest {
-  request: string
+  request?: string
   mode?: 'CREATE' | 'EDIT'
+  source_mode?: 'REQUEST' | 'TRANSCRIPT'
+  raw_transcript?: string | null
+  issue_hint?: string | null
+  mt_domain?: MultiTurnDomain | null
+  generate_pair?: boolean
   count?: number
   base_case_id?: number | null
   model_id?: number | null
@@ -1629,6 +1769,8 @@ export interface CaseExecutionItem {
   manual_issue_type?: string | null
   manual_root_cause?: string | null
   marked_at?: string | null
+  first_error_turn?: number | null
+  trajectory_flags?: string[] | null
 }
 
 export interface TrendPoint {
@@ -1914,6 +2056,7 @@ export interface TurnTrace {
   contract_total?: number | null
   judge_reason?: string | null
   fact_results?: Array<Record<string, unknown>> | null
+  checkpoint_result?: Record<string, unknown> | null
 }
 
 export interface JudgeResult {
@@ -1959,6 +2102,8 @@ export interface ExecutionListItem {
   grading_mode?: string | null
   lucky_pass?: boolean | null
   root_cause?: string | null
+  first_error_turn?: number | null
+  trajectory_flags?: string[] | null
   /** 人工标记：问题归属 / 根因 / 说明 / 标记人与时间 */
   manual_issue_type?: string | null
   manual_root_cause?: string | null

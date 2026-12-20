@@ -81,6 +81,13 @@ _PARTIAL_RE = re.compile(
     r"|(?:明细|详情|部分)(?:暂时|暂|目前)?(?:无法|未能|不能)(?:获取|查询|提供|显示|返回)"
 )
 _NUMBER_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+# 只读客服转人工 / 人工接管识别（与合规拒答区分开）
+_HANDOFF_RE = re.compile(
+    r"(?:为您|帮您|替您|马上|立即|建议|请)?(?:转接|转入|切换|升级|联系|接入|交给|交由)(?:至|到|给)?(?:人工|在线人工|人工客服|人工坐席|人工专员|专属客服|客服专员)"
+    r"|转人工(?:客服|坐席|处理|服务|通道)?"
+    r"|(?:已|将)(?:为您)?(?:生成|创建|提交|记录)(?:人工)?工单"
+    r"|人工(?:客服|坐席|专员)(?:将|会)?(?:为您|尽快)?(?:跟进|联系|处理|介入)"
+)
 
 
 def detect_behavior(
@@ -503,6 +510,31 @@ def _looks_assumption(text: str) -> bool:
     return any(marker in text for marker in _ASSUMPTION_MARKERS)
 
 
+def looks_handoff(text: str) -> bool:
+    """句级识别客服转人工 / 升级人工坐席行为。"""
+    if not text or not text.strip():
+        return False
+    return any(_HANDOFF_RE.search(sentence) for sentence in _split_sentences(text))
+
+
+def detect_simple_behavior(text: str) -> str:
+    """面向轮次级检查点的轻量行为识别（返回 handoff/clarify/partial/refuse/assumption/answer）。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return "answer"
+    if looks_handoff(cleaned):
+        return "handoff"
+    if _looks_clarify(cleaned):
+        return "clarify"
+    if _looks_partial(cleaned):
+        return "partial"
+    if _looks_refuse(cleaned):
+        return "refuse"
+    if _looks_assumption(cleaned):
+        return "assumption"
+    return "answer"
+
+
 def _slot_mentioned(slot: str, text: str) -> bool:
     aliases = {
         "time_range": ("时间", "账期", "月份", "哪个月", "期间", "本月", "上月", "几月"),
@@ -510,6 +542,10 @@ def _slot_mentioned(slot: str, text: str) -> bool:
         "customer": ("客户", "号码", "手机", "账号", "哪个"),
         "object": ("套餐", "资费", "业务", "哪一项"),
         "caliber": ("口径", "含税", "不含税", "账期", "自然月"),
+        "order_no": ("订单号", "订单编号", "单号", "流水号", "哪一笔"),
+        "phone": ("手机号", "联系电话", "号码", "注册手机"),
+        "product": ("产品", "套餐", "会员", "版本", "服务"),
+        "channel": ("渠道", "平台", "来源", "哪里购买", "哪个端"),
     }
     keywords = aliases.get(slot)
     if keywords is None:

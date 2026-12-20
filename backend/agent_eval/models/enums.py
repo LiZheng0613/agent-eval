@@ -387,3 +387,26 @@ class ExecutionIssueType(StrEnum):
     DATA = "DATA"
     PROMPT = "PROMPT"
     UNKNOWN = "UNKNOWN"
+
+
+class SuiteTrack(StrEnum):
+    """双轨评测套件定位：回归守门 / 能力爬坡。"""
+
+    REGRESSION = "REGRESSION"
+    CAPABILITY = "CAPABILITY"
+
+
+class PairPolarity(StrEnum):
+    """成对防偏科用例极性：正向（该做）/ 反向（不该做）。"""
+
+    POSITIVE = "POSITIVE"
+    NEGATIVE = "NEGATIVE"
+
+
+class MultiTurnDomain(StrEnum):
+    """只读客服多轮 4 大核心能力域。"""
+
+    CONVERGENCE = "CONVERGENCE"
+    CONTEXT_KNOWLEDGE = "CONTEXT_KNOWLEDGE"
+    STANCE_POLICY = "STANCE_POLICY"
+    TOOL_RETRIEVAL = "TOOL_RETRIEVAL"

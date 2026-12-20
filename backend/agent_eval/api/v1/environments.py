@@ -1115,9 +1115,13 @@ def _render_preview_request(
     session_id: str | None,
     *,
     mask_keys: set[str] | None = None,
+    history: list[dict[str, str]] | None = None,
+    turn: int = 1,
 ) -> tuple[dict[str, Any], Any, list[str], list[str]]:
     """用环境模板 + 用例变量渲染一次请求（不发起真实前置接口）。"""
-    variables: dict[str, Any] = build_runtime_extra_variables(env=ctx, history=[], turn=1)
+    variables: dict[str, Any] = build_runtime_extra_variables(
+        env=ctx, history=history or [], turn=int(turn)
+    )
     variables.update(ctx.variables)
     if mask_keys:
         for key in mask_keys:
@@ -1132,9 +1136,9 @@ def _render_preview_request(
         {
             "query": query,
             "session_id": session_id or "",
-            "history": format_history([], style="messages"),
-            "history_text": format_history([], style="text"),
-            "turn": 1,
+            "history": format_history(history or [], style="messages"),
+            "history_text": format_history(history or [], style="text"),
+            "turn": int(turn),
             "timestamp_iso": now_iso(),
         }
     )
@@ -1185,10 +1189,42 @@ async def preview_request(
     )
     case_vars = normalize_request_variables(case.request_variables) or {}
     mode = resolve_session_mode(ctx.session_mode)
-    query = _preview_query(case)
-    session_id = init_session_id(mode, None)
+    preview_turn = max(1, int(payload.turn or 1))
+    history_list: list[dict[str, str]] = [
+        {"role": msg.role, "content": msg.content} for msg in (payload.history or [])
+    ]
+    # 预览 T2+ 且未手动传入 history 时，自动注入一条样例历史和模拟 session_id，直观核对续聊报文
+    if preview_turn >= 2 and not history_list:
+        first_q = _preview_query(case)
+        history_list = [
+            {"role": "user", "content": first_q},
+            {"role": "assistant", "content": "<第 1 轮 Agent 示例回复>"},
+        ]
+    turns = case.turns or []
+    if (
+        preview_turn >= 2
+        and isinstance(turns, list)
+        and len(turns) >= preview_turn
+        and isinstance(turns[preview_turn - 1], dict)
+        and str(turns[preview_turn - 1].get("query") or "").strip()
+    ):
+        query = str(turns[preview_turn - 1]["query"]).strip()
+    else:
+        query = _preview_query(case)
+    if payload.session_id is not None and payload.session_id.strip():
+        session_id = payload.session_id.strip()
+    elif preview_turn >= 2 and mode == "SERVER_RETURNED":
+        session_id = "<第 1 轮服务端返回的 session_id>"
+    else:
+        session_id = init_session_id(mode, None)
     headers, body, missing, errors = _render_preview_request(
-        ctx, case_vars, query, session_id, mask_keys=secret_keys
+        ctx,
+        case_vars,
+        query,
+        session_id,
+        mask_keys=secret_keys,
+        history=history_list,
+        turn=preview_turn,
     )
 
     warnings: list[str] = []
@@ -1210,6 +1246,7 @@ async def preview_request(
         session_mode_resolved=mode,
         session_id=session_id,
         query=query,
+        turn=preview_turn,
         warnings=warnings,
     )
 
@@ -1225,13 +1262,15 @@ async def debug_chat(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvDebugChatResult:
-    """探活调试：选一条用例把消息直发目标环境，仅回显报文，不写执行记录。"""
-    if PermissionCode.CASE_READ.value not in user.permissions:
+    """探活调试：选一条用例或直接输入消息直发目标环境，仅回显报文，不写执行记录。"""
+    if payload.case_id is not None and PermissionCode.CASE_READ.value not in user.permissions:
         raise ForbiddenError("使用示例用例调试发送消息需要 case:read 权限")
     env = await _get_env(db, env_id, user)
-    case = await db.get(TestCase, payload.case_id)
-    if case is None or case.deleted_at is not None:
-        raise NotFoundError("调试用例不存在或已删除")
+    case: TestCase | None = None
+    if payload.case_id is not None:
+        case = await db.get(TestCase, payload.case_id)
+        if case is None or case.deleted_at is not None:
+            raise NotFoundError("调试用例不存在或已删除")
 
     ctx = EnvContext.from_orm(env)
     # 事务释放（下方 rollback）后 ORM 属性不可再懒加载，提前快照并发治理所需字段
@@ -1244,15 +1283,23 @@ async def debug_chat(
         if not _can_reveal_env_secret(user, env)
         else None
     )
-    case_vars = normalize_request_variables(case.request_variables) or {}
+    case_vars = normalize_request_variables(case.request_variables) if case is not None else {}
+    case_vars = case_vars or {}
     # ARCH-006：试跑临时变量（如 ToC 临时账号）优先覆盖用例 request_variables，不落库
     if payload.debug_variables:
         case_vars = {**case_vars, **{str(k): str(v) for k, v in payload.debug_variables.items()}}
     mode = resolve_session_mode(ctx.session_mode)
-    query = (payload.query or "").strip() or _preview_query(case)
+    query = (payload.query or "").strip() or (_preview_query(case) if case is not None else "")
     if not query:
         raise ValidationError("调试消息内容不能为空")
-    session_id = init_session_id(mode, None)
+    history_list: list[dict[str, str]] = [
+        {"role": msg.role, "content": msg.content} for msg in (payload.history or [])
+    ]
+    current_turn = max(1, int(payload.turn or (len(history_list) // 2 + 1)))
+    if payload.session_id is not None and payload.session_id.strip():
+        session_id: str | None = payload.session_id.strip()
+    else:
+        session_id = init_session_id(mode, None)
     # 已解密密钥（变量 / BasicAuth / mTLS / 模板敏感字面量）不得回显：须在释放事务前计算
     secret_values = _env_secret_values(env)
     if payload.debug_variables:
@@ -1266,7 +1313,13 @@ async def debug_chat(
 
     # 无论本次调用成败，都回显渲染后的请求报文，便于排查模板/鉴权/变量问题
     headers, body, _, _ = _render_preview_request(
-        ctx, case_vars, query, session_id, mask_keys=secret_keys
+        ctx,
+        case_vars,
+        query,
+        session_id,
+        mask_keys=secret_keys,
+        history=history_list,
+        turn=current_turn,
     )
     request_preview = {
         "method": ctx.api_method,
@@ -1300,6 +1353,7 @@ async def debug_chat(
             result = await adapter.chat(
                 query=query,
                 session_id=session_id,
+                history=history_list,
                 extra_variables=case_vars,
             )
     except TargetApiError as exc:
@@ -1329,6 +1383,7 @@ async def debug_chat(
         message=message,
         persisted=False,
         query=query,
+        turn=current_turn,
         latency_ms=latency,
         status_code=result.status_code if result is not None else None,
         session_mode_resolved=mode,

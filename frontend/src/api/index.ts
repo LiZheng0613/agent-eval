@@ -88,6 +88,7 @@ import type {
   SystemUser,
   SystemUserDetail,
   TaskMetrics,
+  TaskMultiTurnAnalytics,
   TaskRetryCandidates,
   TaskTelemetryRefreshResult,
   TriageAssignee,
@@ -351,8 +352,21 @@ export const api = {
         kind: 'ENV_SHARE_IN_PROJECT',
         env_id: id,
       }),
-    preview: (id: number, caseId: number) =>
-      http.post<EnvPreviewResult>(`/environments/${id}/preview`, { case_id: caseId }),
+    preview: (
+      id: number,
+      caseId: number,
+      options?: {
+        turn?: number
+        session_id?: string | null
+        history?: Array<{ role: 'user' | 'assistant'; content: string }>
+      },
+    ) =>
+      http.post<EnvPreviewResult>(`/environments/${id}/preview`, {
+        case_id: caseId,
+        ...(options?.turn ? { turn: options.turn } : {}),
+        ...(options?.session_id ? { session_id: options.session_id } : {}),
+        ...(options?.history?.length ? { history: options.history } : {}),
+      }),
     debugChat: (id: number, payload: EnvDebugChatPayload) =>
       http.post<EnvDebugChatResult>(`/environments/${id}/debug-chat`, payload),
   },
@@ -708,6 +722,8 @@ export const api = {
     retryCandidates: (taskId: number) =>
       http.get<TaskRetryCandidates>(`/tasks/${taskId}/retry-candidates`),
     metrics: (id: number) => http.get<TaskMetrics>(`/tasks/${id}/metrics`),
+    multiTurnAnalytics: (id: number) =>
+      http.get<TaskMultiTurnAnalytics>(`/tasks/${id}/multi-turn-analytics`),
     runs: (id: number, query?: { page?: number; page_size?: number }) =>
       http.get<TaskRunsPage>(`/tasks/${id}/runs`, query),
     executions: (

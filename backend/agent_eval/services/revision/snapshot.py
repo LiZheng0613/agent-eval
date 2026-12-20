@@ -54,6 +54,10 @@ SNAPSHOT_FIELDS: tuple[str, ...] = (
     "review_status",
     "dataset_version",
     "dedupe_hash",
+    "mt_domain",
+    "suite_track",
+    "pair_group_id",
+    "pair_polarity",
 )
 
 #: 跨阶段流转时的阶段本地字段：CREATE 时重置（environment_id 另走同 code 重映射），UPDATE 时保留目标值
@@ -151,6 +155,10 @@ FIELD_LABELS: dict[str, str] = {
     "review_status": "审核状态",
     "dataset_version": "数据集版本",
     "dedupe_hash": "去重指纹",
+    "mt_domain": "多轮能力域",
+    "suite_track": "双轨套件",
+    "pair_group_id": "成对设防组号",
+    "pair_polarity": "成对极性",
     "gold_queries": "取证 SQL 证据",
 }
 

@@ -3,6 +3,8 @@ import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { api } from '../../api'
 import ScopeBadge from '../../components/ScopeBadge.vue'
 import UserSearchSelect from '../../components/UserSearchSelect.vue'
+import MultiTurnGovernanceStrip from './MultiTurnGovernanceStrip.vue'
+import TurnCheckpointEditor from './TurnCheckpointEditor.vue'
 import { ENV_RUNTIME_VARS } from '../../utils/templateVariables'
 import { clearMissingCustomFields, filterActiveCustomFields } from '../../utils/caseWorkbench'
 import type {
@@ -25,13 +27,18 @@ import type {
   InputType,
   JudgeStrategy,
   ModelConfig,
+  MultiTurnDomain,
+  MultiTurnPreset,
   NumericExpectation,
+  PairPolarity,
   PlanSpec,
   PromptListItem,
   ResponseContract,
   RuleConfig,
+  SuiteTrack,
   TemplateStrategy,
   TestCase,
+  TurnCheckpoint,
   TurnItem,
 } from '../../types'
 import { caseTypeLabel } from '../../utils/format'
@@ -100,6 +107,8 @@ interface TurnRule {
   expected_answer: string
   notes: string
   rulesJson: string
+  turn_vars: Record<string, unknown> | null
+  checkpoint: TurnCheckpoint | null
 }
 
 interface FactRow {
@@ -249,6 +258,10 @@ const form = reactive({
   mustNotContainText: '',
   turns: [] as TurnRule[],
   failFast: false,
+  mtDomain: null as MultiTurnDomain | null,
+  suiteTrack: null as SuiteTrack | null,
+  pairGroupId: '',
+  pairPolarity: null as PairPolarity | null,
   userGoal: '',
   initialQuery: '',
   persona: '',
@@ -548,6 +561,10 @@ function sectionSignature(key: string): string {
         turns: form.turns,
         session: sessionExpectedText.value,
         fail_fast: form.failFast,
+        mt_domain: form.mtDomain,
+        suite_track: form.suiteTrack,
+        pair_group_id: form.pairGroupId,
+        pair_polarity: form.pairPolarity,
         user_goal: form.userGoal,
         initial_query: form.initialQuery,
         persona: form.persona,
@@ -1324,12 +1341,18 @@ function resetForm(): void {
           expected_answer: turn.expected_answer ?? '',
           notes: turn.notes ?? '',
           rulesJson: turn.expected_rules ? JSON.stringify(turn.expected_rules, null, 2) : '',
+          turn_vars: turn.turn_vars ?? null,
+          checkpoint: turn.checkpoint ?? null,
         }))
-      : [{ query: '', expected_answer: '', notes: '', rulesJson: '' }]
+      : [{ query: '', expected_answer: '', notes: '', rulesJson: '', turn_vars: null, checkpoint: null }]
   sessionExpectedText.value = source?.session_expected
     ? JSON.stringify(source.session_expected, null, 2)
     : ''
   form.failFast = source?.fail_fast ?? false
+  form.mtDomain = (source?.mt_domain as MultiTurnDomain | null) ?? null
+  form.suiteTrack = (source?.suite_track as SuiteTrack | null) ?? null
+  form.pairGroupId = source?.pair_group_id ?? ''
+  form.pairPolarity = (source?.pair_polarity as PairPolarity | null) ?? null
   form.userGoal = source?.user_goal ?? ''
   form.initialQuery = source?.initial_query ?? ''
   form.persona = source?.persona_description ?? ''
@@ -1354,7 +1377,7 @@ function resetForm(): void {
   form.judgeVersion = source?.judge_template_version ?? null
   form.judge_model_ids = source
     ? [...(source.judge_model_ids ?? [])]
-    : judgeModels.value.map((item) => item.id)
+    : judgeModels.value.filter((item) => item.is_active !== false).map((item) => item.id)
   form.judgeStrategy = (source?.judge_strategy as JudgeStrategy) ?? 'AVG'
   form.pass_threshold = source ? source.pass_threshold ?? null : 60
   form.riskLevel = (source?.risk_level as 'LOW' | 'HIGH') ?? 'LOW'
@@ -1479,6 +1502,12 @@ const aiSelected = ref<Set<string>>(new Set())
 const aiMissingValues = ref<Record<string, string>>({})
 const aiRestored = ref(false)
 const aiRestoredApplied = ref(false)
+const aiSourceMode = ref<'REQUEST' | 'TRANSCRIPT'>('REQUEST')
+const aiTranscript = ref('')
+const aiIssueHint = ref('')
+const aiGeneratePair = ref(false)
+const creatingCompanion = ref(false)
+const companionCreatedCode = ref('')
 const drawerBody = ref<HTMLElement | null>(null)
 
 watch(
@@ -1520,6 +1549,24 @@ watch(
   },
 )
 
+// 新建态下若模型列表晚于抽屉打开才异步加载完成，自动补勾启用中的裁判模型（不覆写用户已手动选择）。
+watch(
+  judgeModels,
+  (list, prev) => {
+    if (
+      props.modelValue &&
+      !copySource.value &&
+      (!prev || prev.length === 0) &&
+      list.length > 0 &&
+      form.judge_model_ids.length === 0
+    ) {
+      form.judge_model_ids = list
+        .filter((item) => item.is_active !== false)
+        .map((item) => item.id)
+    }
+  },
+)
+
 function close(): void {
   emit('update:modelValue', false)
 }
@@ -1550,7 +1597,40 @@ function addCount(): void {
 }
 
 function addTurn(): void {
-  form.turns.push({ query: '', expected_answer: '', notes: '', rulesJson: '' })
+  form.turns.push({
+    query: '',
+    expected_answer: '',
+    notes: '',
+    rulesJson: '',
+    turn_vars: null,
+    checkpoint: null,
+  })
+}
+
+function applyMultiTurnPreset(preset: MultiTurnPreset): void {
+  if (!form.name.trim()) form.name = preset.name
+  if (!form.description.trim()) form.description = preset.summary
+  form.mtDomain = preset.mt_domain
+  form.suiteTrack = preset.suite_track
+  if (preset.pair_polarity) form.pairPolarity = preset.pair_polarity
+  if (preset.tags?.length && !form.tagsText.trim()) {
+    form.tagsText = preset.tags.join(', ')
+  }
+  if (preset.turns?.length) {
+    form.case_type = 'STATIC_MULTI'
+    form.turns = preset.turns.map((t) => ({
+      query: t.query,
+      expected_answer: t.expected_answer ?? '',
+      notes: t.notes ?? '',
+      rulesJson: t.expected_rules ? JSON.stringify(t.expected_rules, null, 2) : '',
+      turn_vars: t.turn_vars ?? null,
+      checkpoint: t.checkpoint ?? null,
+    }))
+  }
+  if (preset.session_expected) {
+    sessionExpectedText.value = JSON.stringify(preset.session_expected, null, 2)
+  }
+  toast.success(`已套用客服多轮模板「${preset.name}」`)
 }
 
 function addHidden(): void {
@@ -1732,6 +1812,12 @@ function buildPayload(): CasePayload | null {
     payload.response_contract = null
     payload.plan_spec = null
   }
+  payload.mt_domain = form.case_type === 'SINGLE' ? null : form.mtDomain
+  payload.suite_track = form.case_type === 'SINGLE' ? null : form.suiteTrack
+  payload.pair_group_id =
+    form.case_type === 'SINGLE' ? null : form.pairGroupId.trim() || null
+  payload.pair_polarity =
+    form.case_type === 'SINGLE' || !form.pairGroupId.trim() ? null : form.pairPolarity
 
   if (form.case_type === 'SINGLE') {
     payload.query = form.query.trim()
@@ -1753,6 +1839,8 @@ function buildPayload(): CasePayload | null {
           expected_answer: turn.expected_answer.trim() || null,
           notes: turn.notes.trim() || null,
           expected_rules: parseTurnRules(turn.rulesJson),
+          turn_vars: turn.turn_vars && Object.keys(turn.turn_vars).length ? turn.turn_vars : null,
+          checkpoint: turn.checkpoint ?? null,
         })
       } catch {
         toast.error(`第 ${index + 1} 轮的预期规则 JSON 格式不正确`)
@@ -3083,11 +3171,84 @@ function resetAiState(): void {
   aiMissingValues.value = {}
   aiRestored.value = false
   aiRestoredApplied.value = false
+  aiSourceMode.value = 'REQUEST'
+  aiTranscript.value = ''
+  aiIssueHint.value = ''
+  aiGeneratePair.value = false
+  companionCreatedCode.value = ''
+}
+
+const canGenerateAiDraft = computed(() => {
+  if (!isEdit.value && aiSourceMode.value === 'TRANSCRIPT') {
+    return Boolean(aiTranscript.value.trim())
+  }
+  return Boolean(aiPrompt.value.trim())
+})
+
+const companionDraft = computed(() => {
+  const current = aiDraft.value
+  if (!current?.pair_group_id) return null
+  return (
+    aiDrafts.value.find(
+      (item, idx) =>
+        idx !== aiDraftIndex.value &&
+        item.pair_group_id === current.pair_group_id &&
+        item.pair_polarity &&
+        item.pair_polarity !== current.pair_polarity,
+    ) ?? null
+  )
+})
+
+async function createCompanionCase(): Promise<void> {
+  const companion = companionDraft.value
+  if (!companion || creatingCompanion.value) return
+  creatingCompanion.value = true
+  try {
+    const stamp = Date.now().toString(36).slice(-5).toUpperCase()
+    const baseCode = (companion.suggested_code || `MT-PAIR-${stamp}`).trim()
+    const caseType = companion.case_type || 'STATIC_MULTI'
+    const created = await api.cases.create({
+      code: baseCode,
+      name: companion.name || '成对防偏科用例',
+      description: companion.description ?? null,
+      case_type: caseType,
+      status: 'DRAFT',
+      priority: companion.priority || form.priority || 'P1',
+      tags: companion.tags?.length ? companion.tags : ['成对设防', '客服多轮'],
+      environment_id: form.environment_id,
+      query: caseType === 'SINGLE' ? (companion.query ?? null) : null,
+      expected_answer: caseType === 'SINGLE' ? (companion.expected_answer ?? null) : null,
+      turns: caseType === 'STATIC_MULTI' ? (companion.turns ?? []) : null,
+      user_goal: caseType === 'DYNAMIC_MULTI' ? (companion.user_goal ?? null) : null,
+      initial_query: caseType === 'DYNAMIC_MULTI' ? (companion.initial_query ?? null) : null,
+      persona_description: caseType === 'DYNAMIC_MULTI' ? (companion.persona_description ?? null) : null,
+      max_turns: companion.max_turns ?? form.maxTurns,
+      grading_mode: companion.grading_mode || 'LEGACY',
+      mt_domain: companion.mt_domain ?? aiDraft.value?.mt_domain ?? form.mtDomain ?? null,
+      suite_track: companion.suite_track ?? aiDraft.value?.suite_track ?? form.suiteTrack ?? 'REGRESSION',
+      pair_group_id: companion.pair_group_id ?? aiDraft.value?.pair_group_id ?? (form.pairGroupId.trim() || null),
+      pair_polarity: companion.pair_polarity ?? null,
+      change_summary: '由 AI 成对防偏科草稿一键创建配对用例',
+    })
+    companionCreatedCode.value = created.code
+    toast.success(`已同步创建配对用例 ${created.code}（草稿态，已绑定同组号）`)
+  } catch (exc) {
+    toast.error(`创建配对用例失败：${exc instanceof Error ? exc.message : String(exc)}`)
+  } finally {
+    creatingCompanion.value = false
+  }
 }
 
 async function generateDraft(): Promise<void> {
+  const isTranscript = aiSourceMode.value === 'TRANSCRIPT' && !isEdit.value
   const text = aiPrompt.value.trim()
-  if (!text) {
+  const transcript = aiTranscript.value.trim()
+  if (isTranscript) {
+    if (!transcript) {
+      aiError.value = '请先粘贴一段客服多轮对话记录（格式不限）'
+      return
+    }
+  } else if (!text) {
     aiError.value = '请先用一句话描述要生成的用例'
     return
   }
@@ -3095,9 +3256,14 @@ async function generateDraft(): Promise<void> {
   aiError.value = ''
   try {
     const response = await api.cases.aiDraft({
-      request: text,
+      request: isTranscript ? '' : text,
       mode: isEdit.value ? 'EDIT' : 'CREATE',
-      count: aiCount.value,
+      source_mode: isTranscript ? 'TRANSCRIPT' : 'REQUEST',
+      raw_transcript: isTranscript ? transcript : undefined,
+      issue_hint: isTranscript && aiIssueHint.value.trim() ? aiIssueHint.value.trim() : undefined,
+      mt_domain: form.mtDomain ?? undefined,
+      generate_pair: !isEdit.value && aiGeneratePair.value,
+      count: aiGeneratePair.value && !isEdit.value ? Math.max(2, aiCount.value) : aiCount.value,
       base_case_id: isEdit.value ? props.caseData?.id ?? null : null,
       environment_id: form.environment_id,
     })
@@ -3217,9 +3383,11 @@ function applyTurnsGroup(picked?: AiChangeChild[]): void {
               rulesJson: turn.expected_rules
                 ? JSON.stringify(turn.expected_rules)
                 : (existing?.rulesJson ?? ''),
+              turn_vars: turn.turn_vars ?? existing?.turn_vars ?? null,
+              checkpoint: turn.checkpoint ?? existing?.checkpoint ?? null,
             }
           })
-        : [{ query: '', expected_answer: '', notes: '', rulesJson: '' }]
+        : [{ query: '', expected_answer: '', notes: '', rulesJson: '', turn_vars: null, checkpoint: null }]
       return
     }
     // 仅填空白：已有轮次一律保留，只追加草稿里多出来的尾部轮次，避免改写被重复插入。
@@ -3232,6 +3400,8 @@ function applyTurnsGroup(picked?: AiChangeChild[]): void {
         expected_answer: turn.expected_answer ?? '',
         notes: turn.notes ?? '',
         rulesJson: turn.expected_rules ? JSON.stringify(turn.expected_rules) : '',
+        turn_vars: turn.turn_vars ?? null,
+        checkpoint: turn.checkpoint ?? null,
       }))
     if (additions.length) form.turns = [...form.turns, ...additions]
     return
@@ -3244,6 +3414,8 @@ function applyTurnsGroup(picked?: AiChangeChild[]): void {
       expected_answer: turn.expected_answer,
       notes: turn.notes,
       rulesJson: turn.rulesJson,
+      turn_vars: turn.turn_vars ?? null,
+      checkpoint: turn.checkpoint ?? null,
     }))
   for (const child of picked) {
     if (child.draftIndex === undefined) continue
@@ -3258,18 +3430,22 @@ function applyTurnsGroup(picked?: AiChangeChild[]): void {
       target.rulesJson = draftTurn.expected_rules
         ? JSON.stringify(draftTurn.expected_rules)
         : ''
+      if (draftTurn.turn_vars !== undefined) target.turn_vars = draftTurn.turn_vars ?? null
+      if (draftTurn.checkpoint !== undefined) target.checkpoint = draftTurn.checkpoint ?? null
     } else {
       result.push({
         query: draftTurn.query,
         expected_answer: draftTurn.expected_answer ?? '',
         notes: draftTurn.notes ?? '',
         rulesJson: draftTurn.expected_rules ? JSON.stringify(draftTurn.expected_rules) : '',
+        turn_vars: draftTurn.turn_vars ?? null,
+        checkpoint: draftTurn.checkpoint ?? null,
       })
     }
   }
   form.turns = result.length
     ? result
-    : [{ query: '', expected_answer: '', notes: '', rulesJson: '' }]
+    : [{ query: '', expected_answer: '', notes: '', rulesJson: '', turn_vars: null, checkpoint: null }]
 }
 
 /** 隐藏信息按条应用：勾选的条目覆盖 / 新增，未勾选的现有条目原样保留。 */
@@ -3508,6 +3684,8 @@ function applyMissingValue(
       expected_answer: '',
       notes: '',
       rulesJson: '',
+      turn_vars: null,
+      checkpoint: null,
     })
     highlighted.add('turns')
     return true
@@ -3826,6 +4004,10 @@ function applyDraft(): void {
   }
 
   if (draft.grading_mode === 'ANSWER_CONTRACT') contractTab.value = 'facts'
+  if (draft.mt_domain) form.mtDomain = draft.mt_domain
+  if (draft.suite_track) form.suiteTrack = draft.suite_track
+  if (draft.pair_group_id) form.pairGroupId = draft.pair_group_id
+  if (draft.pair_polarity) form.pairPolarity = draft.pair_polarity
   aiHighlight.value = highlighted
   aiAppliedCount.value = count
   aiApplied.value = true
@@ -4064,7 +4246,7 @@ function openDraftResult(): void {
               </div>
               <div class="ml-auto flex shrink-0 items-center gap-1">
                 <button
-                  v-if="aiDrafts.length || aiPrompt.trim()"
+                  v-if="aiDrafts.length || aiPrompt.trim() || aiTranscript.trim()"
                   class="rounded-md px-1.5 py-1 text-[9px] font-medium text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
                   title="清除本地保存的 AI 草稿"
                   @click="discardAiDraft"
@@ -4085,32 +4267,91 @@ function openDraftResult(): void {
 
             <div class="min-h-0 flex-1 overflow-y-auto px-3.5 py-3">
               <template v-if="aiPane === 'input'">
-                <textarea
-                  ref="aiPromptInput"
-                  v-model="aiPrompt"
-                  class="input min-h-[72px] resize-y text-xs leading-relaxed"
-                  rows="3"
-                  :placeholder="
-                    isEdit
-                      ? form.case_type === 'STATIC_MULTI'
-                        ? '例如：把第二轮问得更口语化；各轮账期改成 2026-11'
-                        : '例如：把 13800138000 在 2026-10 的账单金额改成 300 元，优先级改为 P0'
-                      : '例如：生成一条答案契约用例，验证 13800138000 在 2026-10 的账单总额（268.50 元）和费用项数'
-                  "
-                  @keydown.ctrl.enter.prevent="generateDraft"
-                />
-                <div class="mt-2 flex flex-wrap gap-1.5">
+                <!-- 新建态分段切换：需求描述生成 / 粘贴任意对话提炼 -->
+                <div
+                  v-if="!isEdit"
+                  class="mb-2.5 grid grid-cols-2 gap-1 rounded-xl border border-line bg-canvas p-0.5 text-[11px]"
+                >
                   <button
-                    v-for="example in aiExamples"
-                    :key="example"
                     type="button"
-                    class="rounded-full border border-slate-200 bg-white px-2 py-1 text-[9.5px] font-medium text-slate-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
-                    title="追加到输入框，不覆盖已写内容"
-                    @click="applyAiExample(example)"
+                    class="rounded-lg py-1 font-medium transition"
+                    :class="
+                      aiSourceMode === 'REQUEST'
+                        ? 'bg-white text-brand shadow-xs'
+                        : 'text-ink-muted hover:text-ink'
+                    "
+                    @click="aiSourceMode = 'REQUEST'"
                   >
-                    {{ example }}
+                    需求描述生成
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-lg py-1 font-medium transition"
+                    :class="
+                      aiSourceMode === 'TRANSCRIPT'
+                        ? 'bg-white text-brand shadow-xs'
+                        : 'text-ink-muted hover:text-ink'
+                    "
+                    @click="aiSourceMode = 'TRANSCRIPT'"
+                  >
+                    粘贴对话提炼（不限格式）
                   </button>
                 </div>
+
+                <template v-if="!isEdit && aiSourceMode === 'TRANSCRIPT'">
+                  <textarea
+                    v-model="aiTranscript"
+                    class="input min-h-[120px] resize-y font-mono text-[11px] leading-relaxed"
+                    rows="5"
+                    placeholder="直接粘贴任意格式的客服多轮聊天记录（后台复制、工单片段、JSON 或纯文本均可；内部工具自动保留原始单号与参数）"
+                    @keydown.ctrl.enter.prevent="generateDraft"
+                  />
+                  <input
+                    v-model="aiIssueHint"
+                    type="text"
+                    class="input mt-2 !py-1.5 text-xs"
+                    placeholder="一句话说明问题或预期（选填，如：第2轮改问11月但客服还用10月数据）"
+                  />
+                  <label class="mt-2 flex cursor-pointer items-center gap-2 text-[11px] text-ink-soft">
+                    <input v-model="aiGeneratePair" type="checkbox" class="h-3.5 w-3.5" />
+                    同时生成成对正/反防偏科草稿（自动绑定同组 pair_group_id）
+                  </label>
+                </template>
+                <template v-else>
+                  <textarea
+                    ref="aiPromptInput"
+                    v-model="aiPrompt"
+                    class="input min-h-[72px] resize-y text-xs leading-relaxed"
+                    rows="3"
+                    :placeholder="
+                      isEdit
+                        ? form.case_type === 'STATIC_MULTI'
+                          ? '例如：把第二轮问得更口语化；各轮账期改成 2026-11'
+                          : '例如：把 13800138000 在 2026-10 的账单金额改成 300 元，优先级改为 P0'
+                        : '例如：生成一条答案契约用例，验证 13800138000 在 2026-10 的账单总额（268.50 元）和费用项数'
+                    "
+                    @keydown.ctrl.enter.prevent="generateDraft"
+                  />
+                  <div class="mt-2 flex flex-wrap gap-1.5">
+                    <button
+                      v-for="example in aiExamples"
+                      :key="example"
+                      type="button"
+                      class="rounded-full border border-slate-200 bg-white px-2 py-1 text-[9.5px] font-medium text-slate-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                      title="追加到输入框，不覆盖已写内容"
+                      @click="applyAiExample(example)"
+                    >
+                      {{ example }}
+                    </button>
+                  </div>
+                  <label
+                    v-if="!isEdit"
+                    class="mt-2 flex cursor-pointer items-center gap-2 text-[11px] text-ink-soft"
+                  >
+                    <input v-model="aiGeneratePair" type="checkbox" class="h-3.5 w-3.5" />
+                    同时生成成对正/反防偏科草稿
+                  </label>
+                </template>
                 <div class="mt-2.5 flex items-center gap-2">
                   <span class="text-[9.5px] font-medium text-slate-500">生成方案</span>
                   <div class="flex items-center gap-1">
@@ -4409,6 +4650,51 @@ function openDraftResult(): void {
                   </div>
                 </div>
 
+                <div
+                  v-if="companionDraft"
+                  class="mt-2 rounded-xl border border-indigo-200/80 bg-indigo-50/45 px-2.5 py-2"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-1.5">
+                      <span class="rounded-full bg-indigo-600 px-1.5 py-0.5 text-[8.5px] font-semibold text-white">
+                        配对草稿 · {{ companionDraft.pair_polarity === 'NEGATIVE' ? '反向' : '正向' }}
+                      </span>
+                      <b class="truncate text-[10.5px] text-indigo-950">
+                        {{ companionDraft.name || '成对防偏科用例' }}
+                      </b>
+                    </div>
+                    <span
+                      v-if="companionDraft.pair_group_id"
+                      class="shrink-0 font-mono text-[9px] text-indigo-600"
+                    >
+                      {{ companionDraft.pair_group_id }}
+                    </span>
+                  </div>
+                  <p v-if="companionDraft.description" class="mt-1 line-clamp-2 text-[9.5px] leading-relaxed text-slate-600">
+                    {{ companionDraft.description }}
+                  </p>
+                  <div class="mt-2 flex items-center justify-between gap-2">
+                    <span class="text-[9px] text-slate-500">
+                      共 {{ companionDraft.turns?.length ?? 0 }} 轮 · 与主草稿互为正/反镜像
+                    </span>
+                    <span
+                      v-if="companionCreatedCode"
+                      class="rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-[9.5px] font-semibold text-emerald-700"
+                    >
+                      已创建 {{ companionCreatedCode }}
+                    </span>
+                    <button
+                      v-else
+                      type="button"
+                      class="rounded-lg border border-indigo-300 bg-white px-2 py-1 text-[10px] font-semibold text-indigo-700 transition hover:bg-indigo-600 hover:text-white disabled:opacity-50"
+                      :disabled="creatingCompanion"
+                      @click="createCompanionCase"
+                    >
+                      {{ creatingCompanion ? '创建中…' : '同步创建配对用例' }}
+                    </button>
+                  </div>
+                </div>
+
                 <p class="mt-2 text-[9px] leading-relaxed text-slate-400">
                   整组替换会按草稿写入并清空草稿留空项；仅填空白只补空值，保留已有内容。
                   编号不会被覆盖，应用后可用顶部「撤销」恢复。
@@ -4424,10 +4710,10 @@ function openDraftResult(): void {
               <template v-if="aiPane === 'input'">
                 <button
                   class="btn-primary h-8 !px-3 !text-xs"
-                  :disabled="aiLoading || !aiPrompt.trim()"
+                  :disabled="aiLoading || !canGenerateAiDraft"
                   @click="generateDraft"
                 >
-                  {{ aiLoading ? '生成中…' : '生成草稿' }}
+                  {{ aiLoading ? '生成中…' : aiSourceMode === 'TRANSCRIPT' && !isEdit ? '提炼用例草稿' : '生成草稿' }}
                 </button>
                 <span class="ml-auto text-[9px] text-slate-400">
                   <kbd class="rounded-sm border border-slate-300 bg-white px-1">Ctrl</kbd>
@@ -4805,6 +5091,13 @@ function openDraftResult(): void {
                 <button v-if="!isSectionCollapsed('content')" class="btn-ghost btn-xs" @click="addTurn">添加一轮</button>
               </div>
               <div v-show="!isSectionCollapsed('content')" class="space-y-3">
+              <MultiTurnGovernanceStrip
+                v-model:mt-domain="form.mtDomain"
+                v-model:suite-track="form.suiteTrack"
+                v-model:pair-group-id="form.pairGroupId"
+                v-model:pair-polarity="form.pairPolarity"
+                @apply-preset="applyMultiTurnPreset"
+              />
               <div
                 v-for="(turn, index) in form.turns"
                 :key="index"
@@ -4830,6 +5123,10 @@ function openDraftResult(): void {
                     class="input font-mono text-xs"
                     rows="2"
                     placeholder='本轮规则 JSON（可选）：{"amounts":[{"label":"金额","value":12345.67}]}'
+                  />
+                  <TurnCheckpointEditor
+                    v-model:checkpoint="turn.checkpoint"
+                    v-model:turn-vars="turn.turn_vars"
                   />
                 </div>
               </div>
@@ -4861,6 +5158,13 @@ function openDraftResult(): void {
                 <span v-if="collapsible" class="section-chev">{{ isSectionCollapsed('content') ? '⌄' : '⌃' }}</span>
               </h3>
               <div v-show="!isSectionCollapsed('content')" class="space-y-3">
+              <MultiTurnGovernanceStrip
+                v-model:mt-domain="form.mtDomain"
+                v-model:suite-track="form.suiteTrack"
+                v-model:pair-group-id="form.pairGroupId"
+                v-model:pair-polarity="form.pairPolarity"
+                @apply-preset="applyMultiTurnPreset"
+              />
               <div>
                 <label class="label">用户目标（user_goal）</label>
                 <textarea v-model="form.userGoal" class="input" rows="2" placeholder="在不直接提供订单号的前提下，通过追问拿到订单 A2024001 的含税金额与明细笔数" />

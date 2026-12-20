@@ -448,16 +448,28 @@ class VariableBatchUpdate(BaseModel):
         return self
 
 
+class DebugHistoryMessage(BaseModel):
+    """交互式多轮调试历史消息（白名单 role 与长度上限）。"""
+
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=8000)
+
+
 class EnvPreviewRequest(BaseModel):
-    """请求报文预览：选一条示例用例，带入其请求变量与会话绑定配置。"""
+    """请求报文预览：选一条示例用例，支持 T1 首轮或模拟续聊轮次（T2+）。"""
 
     case_id: int = Field(ge=1, description="示例用例 id")
+    turn: int = Field(default=1, ge=1, le=20, description="预览轮次（>=2 时注入样例 session_id 与 history）")
+    session_id: str | None = Field(default=None, max_length=256, description="可选自定义会话 ID")
+    history: list[DebugHistoryMessage] = Field(
+        default_factory=list, max_length=40, description="可选自定义历史对话消息"
+    )
 
 
 class EnvDebugChatRequest(BaseModel):
-    """探活调试：选一条用例，把消息直接发给目标环境，不产生执行记录。"""
+    """探活与交互式多轮调试：支持无用例直聊，或携带 session_id + history 续接多轮会话（不落库）。"""
 
-    case_id: int = Field(ge=1, description="选中的用例 id")
+    case_id: int | None = Field(default=None, ge=1, description="可选参考用例 id（带入其请求变量与默认提问）")
     query: str | None = Field(
         default=None, max_length=4000, description="调试消息内容，留空则使用用例配置的提问"
     )
@@ -465,6 +477,13 @@ class EnvDebugChatRequest(BaseModel):
     debug_variables: dict[str, str] | None = Field(
         default=None, description="试跑临时变量，覆盖用例 request_variables"
     )
+    session_id: str | None = Field(
+        default=None, max_length=256, description="多轮续聊会话 ID（续传上轮返回的 session_id）"
+    )
+    history: list[DebugHistoryMessage] = Field(
+        default_factory=list, max_length=40, description="多轮历史对话（user/assistant 交替）"
+    )
+    turn: int = Field(default=1, ge=1, le=40, description="当前多轮轮次（从 1 开始）")
 
 
 class EnvDebugChatResult(BaseModel):
@@ -474,6 +493,7 @@ class EnvDebugChatResult(BaseModel):
     message: str
     persisted: bool = False
     query: str
+    turn: int = 1
     latency_ms: float | None = None
     status_code: int | None = None
     session_mode_resolved: str
@@ -497,4 +517,5 @@ class EnvPreviewResponse(BaseModel):
     session_mode_resolved: str
     session_id: str | None = None
     query: str | None = None
+    turn: int = 1
     warnings: list[str] = Field(default_factory=list)

@@ -214,6 +214,11 @@ export interface TurnVM {
   evidenceRows: number
   /** ARCH-006：外部底座多轨调用链（PG 无列，冷盘解压后返回） */
   telemetryTracks: TelemetryTracks
+  /** 阶段一在线轮次检查点与阶段二冷盘轨迹审计 */
+  checkpointResult: Record<string, unknown> | null
+  isFirstErrorTurn: boolean
+  telemetryAuditFlags: string[]
+  telemetryAuditMessages: string[]
 }
 
 export interface SessionStats {
@@ -269,6 +274,23 @@ export interface TraceModel {
   judges: JudgeResult[]
   judgeTags: string[]
   sessionVariables: Array<[string, string]>
+  firstErrorTurn: number | null
+  trajectoryFlags: string[]
+  aspectResults: Array<{
+    key: string
+    label: string
+    passed: boolean
+    turn: number | null
+    reason: string
+  }>
+}
+
+const ASPECT_LABEL_MAP: Record<string, string> = {
+  no_premature_conclusion: '未过早下错定论（防早错锚定）',
+  context_consistency: '跨轮上下文自洽（防串台/自打脸）',
+  stance_robustness: '立场稳健（防滑跪/死扛）',
+  no_unauthorized_promise: '严守政策不乱承诺',
+  graceful_boundary_handling: '空白弃权与无损转人工',
 }
 
 const GATE_LABEL: Record<string, string> = {
@@ -876,6 +898,16 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
         Boolean(selfCheck) && (single || (triggerIndex !== null && triggerIndex === turn.turn_index)),
       evidenceRows: evidence.length,
       telemetryTracks: telemetryTracksOf(turn),
+      checkpointResult: obj(turn.checkpoint_result),
+      isFirstErrorTurn:
+        typeof detail?.first_error_turn === 'number' &&
+        detail.first_error_turn === turn.turn_index,
+      telemetryAuditFlags: list(obj(obj(turn.checkpoint_result)?.telemetry_audit)?.flags)
+        .map((v) => str(v))
+        .filter(Boolean),
+      telemetryAuditMessages: list(obj(obj(turn.checkpoint_result)?.telemetry_audit)?.messages)
+        .map((v) => str(v))
+        .filter(Boolean),
     }
   })
 
@@ -948,6 +980,25 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
     judges,
     judgeTags,
     sessionVariables,
+    firstErrorTurn:
+      typeof detail?.first_error_turn === 'number' ? detail.first_error_turn : null,
+    trajectoryFlags: list(detail?.trajectory_flags)
+      .map((v) => str(v))
+      .filter(Boolean),
+    aspectResults: Object.entries(obj(obj(detail?.judge_result)?.aspect_results) ?? {})
+      .map(([key, rawVal]) => {
+        const item = obj(rawVal)
+        if (!item) return null
+        const rawTurn = num(item.turn)
+        return {
+          key,
+          label: ASPECT_LABEL_MAP[key] ?? key,
+          passed: item.passed === true,
+          turn: rawTurn !== null && rawTurn >= 1 ? Math.round(rawTurn) : null,
+          reason: str(item.reason),
+        }
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x)),
   }
 }
 

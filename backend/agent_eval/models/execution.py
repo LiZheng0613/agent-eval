@@ -132,6 +132,14 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
     diagnostics: Mapped[dict | None] = mapped_column(JSON, comment="轨迹诊断（0 权重）")
     lucky_pass: Mapped[bool | None] = mapped_column(Boolean, comment="答案对但路径无效")
     root_cause: Mapped[str | None] = mapped_column(String(32), comment="失败根因（仅诊断）")
+    first_error_turn: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="多轮首次失守轮次（1..N）"
+    )
+    trajectory_flags: Mapped[list | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="冷盘异步轨迹审计产出的风险标列表（如 STALE_CACHE_SUSPECT）",
+    )
     grader_version: Mapped[str | None] = mapped_column(String(32), comment="判分器版本")
     as_of: Mapped[str | None] = mapped_column(String(32), comment="执行时冻结时间")
     # ---- 失败追问自检（LLM 裁决失败后追问被测 Agent 的自检结论）----
@@ -274,6 +282,11 @@ class TurnTrace(Base, StrictProjectScopedMixin):
     )
     judge_reason: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="轮次级裁判归因说明"
+    )
+    checkpoint_result: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="本轮在线检查点与冷盘异步轨迹审计结果",
     )
     # ---- 冷热剥离（Phase 2）：重型字段落 .json.zst，PG 仅保留轻量检索列 ----
     trace_blob_ref: Mapped[str | None] = mapped_column(

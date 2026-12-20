@@ -137,6 +137,18 @@ async function loadOptions(): Promise<void> {
   }
 }
 
+const selectedMultiTurnCount = computed(() => {
+  if (form.case_scope === 'ALL_ACTIVE') {
+    return cases.value.filter(
+      (item) => item.status === 'ACTIVE' && item.case_type !== 'SINGLE',
+    ).length
+  }
+  const picked = new Set(form.case_ids)
+  return cases.value.filter(
+    (item) => picked.has(item.id) && item.case_type !== 'SINGLE',
+  ).length
+})
+
 function suggestCopyName(name: string): string {
   const suffix = '-副本'
   const base = (name || '').trim() || '批量任务'
@@ -315,6 +327,22 @@ watch(
           <textarea v-model="form.description" class="input" rows="2" placeholder="可选，用于标记本次回归目的" />
         </div>
         <ScheduleField v-model="form.schedule" :disabled="creating" />
+        <div
+          v-if="selectedMultiTurnCount > 0 && (form.schedule.repeatRounds ?? 1) === 1"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-edge bg-brand-soft/65 px-3 py-2 text-[11px] text-brand-deep"
+        >
+          <span>
+            已包含 <b>{{ selectedMultiTurnCount }}</b> 条多轮用例：多轮对话波动较高，建议开启 3 轮采样以评估
+            <code class="font-mono font-semibold">pass^3</code> 上线稳定性。
+          </span>
+          <button
+            type="button"
+            class="shrink-0 rounded-lg bg-brand px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-brand-deep"
+            @click="form.schedule = { ...form.schedule, repeatRounds: 3 }"
+          >
+            一键设为 3 轮
+          </button>
+        </div>
         <div class="grid gap-3 sm:grid-cols-2">
           <div>
             <label class="label">并发数</label>

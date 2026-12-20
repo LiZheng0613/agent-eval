@@ -65,7 +65,15 @@ router = APIRouter(
 )
 
 _CAN_UPDATE = "case:update"
-_SYSTEM_FACET_FIELDS = {"case_tier", "status", "priority", "exec_status", "owner"}
+_SYSTEM_FACET_FIELDS = {
+    "case_tier",
+    "status",
+    "priority",
+    "exec_status",
+    "owner",
+    "mt_domain",
+    "suite_track",
+}
 
 
 def _can_update_team(user: CurrentUser) -> bool:
@@ -139,12 +147,23 @@ def _facet_expression(field: str, stat: Any) -> Any:
         return TestCase.priority
     if field == "owner":
         return func.coalesce(TestCase.owner, "未分配")
+    if field == "mt_domain":
+        return TestCase.mt_domain
+    if field == "suite_track":
+        return TestCase.suite_track
     if field == "exec_status":
         # 与列表筛选共用同一口径（D2-03：ERROR 桶按 last_status 推导，波动用例不计入 PASS/FAIL）。
         return exec_status_sql(stat)
     if field.startswith("custom:"):
         return TestCase.custom_fields[field[len("custom:") :]].as_string()
     raise ValidationError(f"不支持的 facet_field: {field}")
+
+
+@router.get("/multi-turn-presets", summary="只读客服多轮场景预设模板库")
+async def get_multi_turn_presets() -> list[dict[str, Any]]:
+    from agent_eval.services.author.cs_presets import list_cs_multi_turn_presets
+
+    return list_cs_multi_turn_presets()
 
 
 @router.get("/facets", response_model=CaseFacetsOut, summary="左侧维度与标签聚合")

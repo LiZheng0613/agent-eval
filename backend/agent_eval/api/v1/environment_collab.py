@@ -212,9 +212,11 @@ async def domain_debug_chat(
 ) -> dict:
     """通道 A：由服务端受控代发单条请求；响应经 ``redact_secrets`` 脱敏；记录归属 DEV SANDBOX（不落 QA 统计）。"""
     env, owner_project = await _load_domain_debug_env(db, env_id, user)
-    case = await db.get(TestCase, payload.case_id)
-    if case is None or case.deleted_at is not None or case.project_id != (current_project_var.get().id if current_project_var.get() else None):
-        raise NotFoundError("调试用例不存在或不属于当前 DEV 项目")
+    case: TestCase | None = None
+    if payload.case_id is not None:
+        case = await db.get(TestCase, payload.case_id)
+        if case is None or case.deleted_at is not None or case.project_id != (current_project_var.get().id if current_project_var.get() else None):
+            raise NotFoundError("调试用例不存在或不属于当前 DEV 项目")
     ctx = EnvContext.from_orm(env)
     # 事务释放（下方 rollback）后 ORM 属性不可再懒加载，提前快照并发治理所需字段
     env_max_concurrency = int(env.max_concurrency or 0)
@@ -227,15 +229,30 @@ async def domain_debug_chat(
     # QA 内网地址（host / netloc / 完整 URL）同样不得出现在响应中
     for candidate in _url_candidates(ctx.base_url):
         secret_values.add(candidate)
-    case_vars = normalize_request_variables(case.request_variables) or {}
+    case_vars = (normalize_request_variables(case.request_variables) if case is not None else {}) or {}
     if payload.debug_variables:
         case_vars = {**case_vars, **{str(k): str(v) for k, v in payload.debug_variables.items()}}
     mode = resolve_session_mode(ctx.session_mode)
-    query = (payload.query or "").strip() or _preview_query(case)
+    query = (payload.query or "").strip() or (_preview_query(case) if case is not None else "")
     if not query:
         raise ValidationError("调试消息内容不能为空")
-    session_id = init_session_id(mode, None)
-    headers, body, _, _ = _render_preview_request(ctx, case_vars, query, session_id, mask_keys={item.key for item in env.variables if item.is_secret})
+    history_list: list[dict[str, str]] = [
+        {"role": msg.role, "content": msg.content} for msg in (payload.history or [])
+    ]
+    current_turn = max(1, int(payload.turn or (len(history_list) // 2 + 1)))
+    if payload.session_id is not None and payload.session_id.strip():
+        session_id: str | None = payload.session_id.strip()
+    else:
+        session_id = init_session_id(mode, None)
+    headers, body, _, _ = _render_preview_request(
+        ctx,
+        case_vars,
+        query,
+        session_id,
+        mask_keys={item.key for item in env.variables if item.is_secret},
+        history=history_list,
+        turn=current_turn,
+    )
     request_preview = redact_secrets(
         {
             "method": ctx.api_method,
@@ -281,7 +298,12 @@ async def domain_debug_chat(
                     code="DEBUG_CONCURRENCY_LIMIT",
                     status_code=429,
                 )
-            result = await adapter.chat(query=query, session_id=session_id, extra_variables=case_vars)
+            result = await adapter.chat(
+                query=query,
+                session_id=session_id,
+                history=history_list,
+                extra_variables=case_vars,
+            )
     except TargetApiError as exc:
         ok = False
         message = str(exc)
@@ -305,6 +327,7 @@ async def domain_debug_chat(
             message=message,
             persisted=False,
             query=query,
+            turn=current_turn,
             latency_ms=latency,
             status_code=result.status_code if result is not None else None,
             session_mode_resolved=mode,

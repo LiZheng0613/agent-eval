@@ -5,9 +5,12 @@ import type { ExecutionEnvironmentTrendSeries } from '../../types'
 const props = defineProps<{ series: ExecutionEnvironmentTrendSeries[] }>()
 
 const WIDTH = 762
-const HEIGHT = 232
-const LEFT = 44
-const RIGHT = 704
+const HEIGHT = 236
+const LEFT = 46
+const RIGHT = 700
+const PLOT_PAD_X = 28
+const PLOT_LEFT = LEFT + PLOT_PAD_X
+const PLOT_RIGHT = RIGHT - PLOT_PAD_X
 const TOP = 18
 const BOTTOM = 196
 
@@ -28,7 +31,7 @@ const minRate = computed(() => {
 })
 
 const step = computed(() =>
-  dates.value.length > 1 ? (RIGHT - LEFT) / (dates.value.length - 1) : 0,
+  dates.value.length > 1 ? (PLOT_RIGHT - PLOT_LEFT) / (dates.value.length - 1) : 0,
 )
 
 const gridValues = computed(() => {
@@ -40,7 +43,8 @@ const gridValues = computed(() => {
 const labelEvery = computed(() => Math.max(1, Math.ceil(dates.value.length / 9)))
 
 function x(index: number): number {
-  return LEFT + step.value * index
+  if (dates.value.length <= 1) return (PLOT_LEFT + PLOT_RIGHT) / 2
+  return PLOT_LEFT + step.value * index
 }
 
 function y(rate: number): number {
@@ -224,7 +228,7 @@ const tooltip = computed(() => {
           <text
             v-if="index % labelEvery === 0 || index === dates.length - 1"
             :x="x(index)"
-            :y="BOTTOM + 18"
+            :y="BOTTOM + 20"
           >
             {{ dateLabel(date) }}
           </text>

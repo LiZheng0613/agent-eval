@@ -148,13 +148,18 @@ def _runtime_variables(
     execution_id: int,
     progress: _RunProgress | None,
     turn_index: int,
+    *,
+    turn_vars: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """构造单轮请求变量：保留用例自定义变量并注入保留幂等键（ARCH-005 Fix-4）。
+    """构造单轮请求变量：合并用例变量与轮级变量覆写，并注入保留幂等键。
 
+    优先级：运行时变量 > turn_vars > case_vars。
     格式：``exec-{execution_id}-r{reclaim_count}-t{turn_index}``；故障接管重跑时
     ``reclaim_count`` 变化，下游有写副作用/计费扣减类 Agent 可据此实现幂等。
     """
     variables: dict[str, Any] = dict(case_vars or {})
+    if isinstance(turn_vars, dict) and turn_vars:
+        variables.update(normalize_request_variables(turn_vars) or {})
     reclaim = int(progress.reclaim_count or 0) if progress is not None else 0
     variables["idempotency_key"] = (
         f"exec-{int(execution_id)}-r{reclaim}-t{int(turn_index)}"
@@ -302,6 +307,9 @@ class RunOutcome:
     error_message: str | None = None
     # ---- 静态多轮逐轮裁决结果（其他用例形态为空）----
     turn_grades: list[TurnGradeOutcome] = field(default_factory=list)
+    # ---- 多轮在线检查点与首次失守轮次（阶段一即时判分）----
+    turn_checkpoints: dict[int, dict[str, Any]] = field(default_factory=dict)
+    first_error_turn: int | None = None
     # ---- 答案契约判分（仅 ANSWER_CONTRACT 填充）----
     grading_mode: str | None = None
     answer_grading: dict[str, Any] | None = None
@@ -856,7 +864,11 @@ class CaseExecutor:
                 session_id=session_id,
                 history=history,
                 extra_variables=_runtime_variables(
-                    case_vars, execution_id, progress, index
+                    case_vars,
+                    execution_id,
+                    progress,
+                    index,
+                    turn_vars=turn.get("turn_vars") if isinstance(turn, dict) else None,
                 ),
             )
             session_id = session_updates_from_response(
@@ -1261,9 +1273,19 @@ class CaseExecutor:
                     "会话级规则硬校验未通过，最终判定为不通过"
                 )
 
+        from agent_eval.services.grading.multi_turn_online import evaluate_online_multi_turn
+
+        online_mt = evaluate_online_multi_turn(snapshot, conversation.records)
+        if online_mt.has_checks:
+            aggregate["multi_turn_online"] = online_mt.to_summary_dict()
+            for note in online_mt.policy_notes:
+                if note not in aggregate["policy_notes"]:
+                    aggregate["policy_notes"].append(note)
+
         passed = (
             bool(aggregate.get("pass"))
             and rule_passed
+            and online_mt.gate_passed
             and not conversation.fail_fast_aborted
         )
         if conversation.termination in {
@@ -1282,6 +1304,19 @@ class CaseExecutor:
         # 并保证 LEGACY 追问自检能按聚合结论正确触发。
         aggregate["pass"] = passed
 
+        first_err_candidates = [
+            t
+            for t in (
+                online_mt.first_error_turn,
+                aggregate.get("first_error_turn"),
+                *(g.turn_index for g in turn_grades if g.pass_flag is False),
+            )
+            if isinstance(t, int) and t >= 1
+        ]
+        first_error_turn = min(first_err_candidates) if first_err_candidates else None
+        if not passed and first_error_turn is not None:
+            aggregate["first_error_turn"] = first_error_turn
+
         base.status = status
         base.pass_flag = passed
         raw_total = aggregate.get("total_score")
@@ -1290,6 +1325,8 @@ class CaseExecutor:
         base.judge_result = aggregate
         base.judges = outcomes
         base.turn_grades = turn_grades
+        base.turn_checkpoints = online_mt.turn_results
+        base.first_error_turn = first_error_turn if not passed else None
         if aggregate.get("incomplete_fatal"):
             # P1-08：成功裁判数不足有效多数，裁决不完整 → 可重试 ERROR，而非静默记 PASS/FAIL
             base.status = ExecutionStatus.ERROR
@@ -1399,7 +1436,10 @@ class CaseExecutor:
             turn_grades = []
             outcomes = []
 
-        passed = grading.passed
+        from agent_eval.services.grading.multi_turn_online import evaluate_online_multi_turn
+
+        online_mt = evaluate_online_multi_turn(snapshot, conversation.records)
+        passed = grading.passed and online_mt.gate_passed
         if conversation.termination in {
             TerminationStatus.MAX_TURNS_EXCEEDED,
             TerminationStatus.REPETITION_ABORT,
@@ -1412,7 +1452,19 @@ class CaseExecutor:
         else:
             status = ExecutionStatus.PASS if passed else ExecutionStatus.FAIL
 
-        notes = list(grading.notes) + list(conversation.notes)
+        notes = list(grading.notes) + list(conversation.notes) + list(online_mt.policy_notes)
+        first_err_candidates = [
+            t
+            for t in (
+                online_mt.first_error_turn,
+                (quality or {}).get("first_error_turn") if isinstance(quality, dict) else None,
+            )
+            if isinstance(t, int) and t >= 1
+        ]
+        first_error_turn = min(first_err_candidates) if first_err_candidates else None
+        if not passed and first_error_turn is None and conversation.records:
+            first_error_turn = len(conversation.records)
+
         base.status = status
         base.pass_flag = passed
         base.total_score = grading.total_score
@@ -1420,6 +1472,8 @@ class CaseExecutor:
         # 熔断覆盖 passed=False 时同步回写 answer_grading 与 judge_result，保证追问自检准确触发
         base.answer_grading["passed"] = passed
         base.answer_grading["pass_threshold"] = ctx.pass_threshold
+        if online_mt.has_checks:
+            base.answer_grading["multi_turn_online"] = online_mt.to_summary_dict()
         if grading.unverified:
             # P0-05：全部 Must 事实无法验证 → 可重试 ERROR，绝不落 PASS
             base.status = ExecutionStatus.ERROR
@@ -1442,6 +1496,8 @@ class CaseExecutor:
         )
         base.judges = outcomes
         base.turn_grades = turn_grades
+        base.turn_checkpoints = online_mt.turn_results
+        base.first_error_turn = first_error_turn if not passed else None
         base.judge_result = {
             "mode": "ANSWER_CONTRACT",
             "passed": passed,
@@ -1457,6 +1513,12 @@ class CaseExecutor:
             "unverified": grading.unverified,
             "unverified_reason": grading.unverified_reason,
         }
+        if online_mt.has_checks:
+            base.judge_result["multi_turn_online"] = online_mt.to_summary_dict()
+        if isinstance(quality, dict) and quality.get("aspect_results"):
+            base.judge_result["aspect_results"] = quality["aspect_results"]
+        if not passed and first_error_turn is not None:
+            base.judge_result["first_error_turn"] = first_error_turn
         if grading.unverified:
             base.judge_result["passed"] = False
         if conversation.termination in {
@@ -2419,6 +2481,7 @@ class CaseExecutor:
                 record.diagnostics = redacted_diagnostics
                 record.lucky_pass = outcome.lucky_pass
                 record.root_cause = outcome.root_cause
+                record.first_error_turn = outcome.first_error_turn
                 record.grader_version = outcome.grader_version
                 record.as_of = outcome.as_of
                 # ARCH-006：仅落 3 个调度列；轨道明细全部在冷盘 .json.zst
@@ -2502,6 +2565,15 @@ class CaseExecutor:
                             TurnTrace.turn_index == grade.turn_index,
                         )
                         .values(**turn_values)
+                    )
+                for turn_idx, cp_result in (getattr(outcome, "turn_checkpoints", None) or {}).items():
+                    await db.execute(
+                        update(TurnTrace)
+                        .where(
+                            TurnTrace.execution_id == execution_id,
+                            TurnTrace.turn_index == int(turn_idx),
+                        )
+                        .values(checkpoint_result=redact_secrets(cp_result, secrets))
                     )
                 record_source = str(getattr(record, "source", "") or "")
                 record_project_id = (

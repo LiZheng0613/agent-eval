@@ -56,6 +56,9 @@ class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
             postgresql_using="gin",
             postgresql_ops={"custom_fields": "jsonb_path_ops"},
         ),
+        # 多轮治理：按项目 + 套件轨道 / 成对设防组快速过滤与聚合
+        Index("ix_test_case_project_mt_track", "project_id", "suite_track", "mt_domain"),
+        Index("ix_test_case_project_pair_group", "project_id", "pair_group_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -194,6 +197,28 @@ class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
         default="MANUAL",
         server_default="MANUAL",
         comment="MANUAL / PULLED_FROM_QA / PROMOTED_FROM_DEV / MINED_FROM_TRACE",
+    )
+
+    # ---- 多轮评测治理（只读客服多轮 Phase 1）----
+    mt_domain: Mapped[str | None] = mapped_column(
+        String(24),
+        nullable=True,
+        comment="多轮能力域：CONVERGENCE / CONTEXT_KNOWLEDGE / STANCE_POLICY / TOOL_RETRIEVAL",
+    )
+    suite_track: Mapped[str | None] = mapped_column(
+        String(16),
+        nullable=True,
+        comment="双轨套件：REGRESSION（回归守门）/ CAPABILITY（能力爬坡）",
+    )
+    pair_group_id: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="成对防偏科组标识（同组关联正/反两条用例）",
+    )
+    pair_polarity: Mapped[str | None] = mapped_column(
+        String(16),
+        nullable=True,
+        comment="成对极性：POSITIVE（正向该做）/ NEGATIVE（反向不该做）",
     )
 
     revisions: Mapped[list[TestCaseRevision]] = relationship(

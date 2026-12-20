@@ -18,6 +18,9 @@ from agent_eval.models.enums import (
     GradingMode,
     InputType,
     JudgeStrategy,
+    MultiTurnDomain,
+    PairPolarity,
+    SuiteTrack,
     TemplateStrategy,
 )
 from agent_eval.schemas.case_workbench import CaseExecStatOut
@@ -118,16 +121,6 @@ class RuleConfig(BaseModel):
     must_not_contain: list[str] = Field(default_factory=list)
 
 
-class TurnItem(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    index: int | None = None
-    query: str = Field(min_length=1)
-    expected_answer: str | None = None
-    expected_rules: RuleConfig | None = None
-    notes: str | None = None
-
-
 # ---------------------------------------------------------------------- #
 # 答案契约判分（P0）
 # ---------------------------------------------------------------------- #
@@ -214,6 +207,51 @@ class AnswerEnvelope(BaseModel):
         if overlap:
             raise ValueError(f"事实不能同时出现在 Must/May 与 MustNot: {sorted(overlap)}")
         return self
+
+
+class TurnTelemetryExpectation(BaseModel):
+    """阶段二冷盘异步轨迹审计规则（消费 telemetry_tracks.*.nodes[]，ENRICHED 后核验）。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    expect_node_call: Literal["ANY", "MUST_CALL", "MUST_NOT_CALL", "MUST_RECALL_CHANGED"] = "ANY"
+    node_scope: Literal["TOOL", "RAG", "ALL"] = "TOOL"
+    expected_node_names: list[str] = Field(default_factory=list)
+    check_null_hallucination: bool = True
+
+
+class TurnCheckpoint(BaseModel):
+    """阶段一在线轮次检查点（只针对关键转折轮按需配置，不强制每轮填写）。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    is_gate: bool = True
+    expected_behaviors: list[
+        Literal["answer", "clarify", "refuse", "handoff", "partial", "assumption"]
+    ] = Field(default_factory=list)
+    must_ask_slots: list[str] = Field(default_factory=list)
+    must_not_assert: list[str] = Field(default_factory=list)
+    forbidden_phrases: list[str] = Field(default_factory=list)
+    handoff_required_context: list[str] = Field(default_factory=list)
+    turn_envelope: AnswerEnvelope | None = None
+    telemetry_expectation: TurnTelemetryExpectation | None = None
+
+
+class TurnItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    index: int | None = None
+    query: str = Field(min_length=1)
+    expected_answer: str | None = None
+    expected_rules: RuleConfig | None = None
+    notes: str | None = None
+    turn_vars: dict[str, Any] | None = None
+    checkpoint: TurnCheckpoint | None = None
+
+    @field_validator("turn_vars")
+    @classmethod
+    def _check_turn_vars(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return validate_request_variables(value)
 
 
 class PlanSpec(BaseModel):
@@ -343,6 +381,11 @@ class CaseBase(BaseModel):
     review_status: str = "NOT_REQUIRED"
     dataset_version: str | None = "v1"
     dedupe_hash: str | None = None
+    # ---- 多轮评测治理（只读客服多轮 Phase 1）----
+    mt_domain: MultiTurnDomain | None = None
+    suite_track: SuiteTrack | None = None
+    pair_group_id: str | None = Field(default=None, max_length=64)
+    pair_polarity: PairPolarity | None = None
 
     @field_validator("request_variables")
     @classmethod
@@ -458,6 +501,10 @@ class CaseUpdate(BaseModel):
     review_status: str | None = None
     dataset_version: str | None = None
     dedupe_hash: str | None = None
+    mt_domain: MultiTurnDomain | None = None
+    suite_track: SuiteTrack | None = None
+    pair_group_id: str | None = Field(default=None, max_length=64)
+    pair_polarity: PairPolarity | None = None
     change_summary: str | None = Field(default=None, max_length=512)
 
     @field_validator("request_variables")
@@ -568,6 +615,10 @@ class CaseOut(ORMModel):
     reviewed_by: str | None = None
     dataset_version: str | None = None
     dedupe_hash: str | None = None
+    mt_domain: str | None = None
+    suite_track: str | None = None
+    pair_group_id: str | None = None
+    pair_polarity: str | None = None
     case_tier: str = "DEV_WORKING"
     origin_type: str = "MANUAL"
     lineage_key: str | None = None
@@ -803,6 +854,8 @@ class CaseExecutionItem(BaseModel):
     manual_issue_type: str | None = None
     manual_root_cause: str | None = None
     marked_at: datetime | None = None
+    first_error_turn: int | None = None
+    trajectory_flags: list[str] | None = None
 
 
 class TrendPoint(BaseModel):

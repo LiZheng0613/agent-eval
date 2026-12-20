@@ -1024,6 +1024,15 @@ def plan_overview_sections(
     never_pass = [
         s.case_code for s in stabilities if s.measured and s.passed == 0
     ]
+    measured_cases = [s for s in stabilities if s.measured > 0]
+    pass_at_k_count = sum(1 for s in measured_cases if s.passed >= 1)
+    pass_pow_k_count = sum(1 for s in measured_cases if s.passed == s.measured)
+    pass_at_k_rate = (
+        round(pass_at_k_count / len(measured_cases) * 100, 1) if measured_cases else None
+    )
+    pass_pow_k_rate = (
+        round(pass_pow_k_count / len(measured_cases) * 100, 1) if measured_cases else None
+    )
 
     all_rows = [row for rd in rounds for row in rd.rows]
     scores = [score for score in (_round_score(r) for r in all_rows) if score is not None]
@@ -1130,6 +1139,18 @@ def plan_overview_sections(
             "稳定性分布",
             [
                 ("稳定通过", level_counts.get("稳定通过", 0)),
+                (
+                    f"pass@{total_rounds}（能力上限 · 至少通过 1 轮）",
+                    f"{pass_at_k_rate}%（{pass_at_k_count}/{len(measured_cases)}）"
+                    if pass_at_k_rate is not None
+                    else "—",
+                ),
+                (
+                    f"pass^{total_rounds}（上线可靠性 · 连续全过）",
+                    f"{pass_pow_k_rate}%（{pass_pow_k_count}/{len(measured_cases)}）"
+                    if pass_pow_k_rate is not None
+                    else "—",
+                ),
                 ("波动", level_counts.get("波动", 0)),
                 ("稳定失败", level_counts.get("稳定失败", 0)),
                 ("数据不足", level_counts.get("数据不足", 0)),

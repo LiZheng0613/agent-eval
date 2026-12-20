@@ -15,6 +15,7 @@ import ScopeSelect from '../components/ScopeSelect.vue'
 import StatusPill from '../components/StatusPill.vue'
 import TemplateVariableTips from '../components/TemplateVariableTips.vue'
 import EnvironmentAuthPipelineEditor from './components/EnvironmentAuthPipelineEditor.vue'
+import MultiTurnChatSandbox from './components/MultiTurnChatSandbox.vue'
 import TelemetryProvidersPanel from './components/TelemetryProvidersPanel.vue'
 import {
   ENV_RUNTIME_VARS,
@@ -571,6 +572,8 @@ async function loadPreviewCases(envId: number): Promise<void> {
   }
 }
 
+const previewTurn = ref<1 | 2>(1)
+
 async function runPreview(): Promise<void> {
   if (!editingEnv.value || !previewCaseId.value) return
   previewLoading.value = true
@@ -579,6 +582,7 @@ async function runPreview(): Promise<void> {
     previewResult.value = await api.environments.preview(
       editingEnv.value.id,
       previewCaseId.value,
+      { turn: previewTurn.value },
     )
   } catch (exc) {
     previewResult.value = null
@@ -1050,6 +1054,37 @@ function envRowActions(item: Environment): RowActionItem[] {
 
 // ---- 探活调试：选用例内容直发目标环境，不写执行记录 ----
 const debugOpen = ref(false)
+const debugTab = ref<'single' | 'multi'>('single')
+
+async function saveSandboxAsStaticCase(payload: {
+  turns: Array<{ index?: number | null; query: string; expected_answer?: string | null; notes?: string | null; turn_vars?: Record<string, unknown> | null }>
+  environmentId: number | null
+}): Promise<void> {
+  if (!payload.turns.length) return
+  const stamp = Date.now().toString(36).slice(-5).toUpperCase()
+  const code = `MT-DBG-${stamp}`
+  const firstQ = payload.turns[0]?.query?.slice(0, 24) || '多轮试聊沉淀'
+  try {
+    const created = await api.cases.create({
+      code,
+      name: `试聊沉淀 · ${firstQ}`,
+      case_type: 'STATIC_MULTI',
+      status: 'DRAFT',
+      priority: 'P1',
+      tags: ['试聊沉淀', '客服多轮'],
+      environment_id: payload.environmentId,
+      turns: payload.turns,
+      suite_track: 'REGRESSION',
+      mt_domain: 'CONVERGENCE',
+      grading_mode: 'LEGACY',
+    })
+    toast.success(`已固化为静态多轮用例 ${created.code}`)
+    debugOpen.value = false
+    void router.push({ name: 'case-detail', params: { id: String(created.id) } })
+  } catch (exc) {
+    toast.error(`固化用例失败：${errorMessage(exc)}`)
+  }
+}
 const debugEnv = ref<Environment | null>(null)
 const debugCases = ref<TestCase[]>([])
 const debugCaseId = ref<number | null>(null)
@@ -1096,6 +1131,7 @@ const debugOpenLatest = useLatestRequest()
 async function openDebug(item: Environment): Promise<void> {
   const run = debugOpenLatest.begin()
   debugEnv.value = item
+  debugTab.value = 'single'
   debugCases.value = []
   debugCaseId.value = null
   debugQuery.value = ''
@@ -2769,11 +2805,29 @@ onMounted(() => {
                 选一条示例用例，带入其请求变量与会话配置；基于已保存的环境配置渲染
               </div>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="inline-flex rounded-lg border border-line bg-white p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  class="rounded-md px-2 py-0.5 font-medium transition"
+                  :class="previewTurn === 1 ? 'bg-brand text-white' : 'text-ink-muted hover:text-ink'"
+                  @click="previewTurn = 1; runPreview()"
+                >
+                  首轮 T1
+                </button>
+                <button
+                  type="button"
+                  class="rounded-md px-2 py-0.5 font-medium transition"
+                  :class="previewTurn === 2 ? 'bg-brand text-white' : 'text-ink-muted hover:text-ink'"
+                  @click="previewTurn = 2; runPreview()"
+                >
+                  续聊 T2 模拟
+                </button>
+              </div>
               <select
                 v-if="previewCases.length"
                 v-model.number="previewCaseId"
-                class="input h-8 max-w-[240px] text-xs"
+                class="input h-8 max-w-[220px] text-xs"
                 @change="runPreview"
               >
                 <SelectButton />
@@ -3213,22 +3267,55 @@ onMounted(() => {
       </template>
     </BaseModal>
 
-    <!-- ---------------------------------------------------------- 探活调试 -->
+    <!-- ---------------------------------------------------------- 探活与多轮联调调试 -->
     <BaseModal
       v-model="debugOpen"
-      :title="debugEnv ? `探活调试 · ${debugEnv.code}` : '探活调试'"
+      :title="debugEnv ? `环境联调调试 · ${debugEnv.code}` : '环境联调调试'"
       width="xl"
-      subtitle="选择用例内容直发目标执行环境，仅回显报文；本次执行不记录数据"
+      subtitle="支持单轮报文探活或多轮交互试聊（自动延续 session_id 与 history）；调试请求不落正式统计"
     >
       <div class="space-y-3">
-        <div class="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] leading-relaxed text-amber-800">
-          调试发送不会写入执行记录、任务结果或更新探活状态，仅用于连通性与功能验证。
+        <!-- 顶部模式切换 + 环境元信息 -->
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="inline-flex rounded-xl border border-line bg-canvas p-0.5 text-xs">
+            <button
+              type="button"
+              class="rounded-lg px-3 py-1 font-medium transition"
+              :class="debugTab === 'single' ? 'bg-white text-brand shadow-xs' : 'text-ink-muted hover:text-ink'"
+              @click="debugTab = 'single'"
+            >
+              单轮探活
+            </button>
+            <button
+              type="button"
+              class="rounded-lg px-3 py-1 font-medium transition"
+              :class="debugTab === 'multi' ? 'bg-white text-brand shadow-xs' : 'text-ink-muted hover:text-ink'"
+              @click="debugTab = 'multi'"
+            >
+              多轮试聊
+            </button>
+          </div>
+          <span class="text-[11px] text-amber-700">
+            调试请求不写入执行记录，仅用于连通性与多轮会话验证
+          </span>
         </div>
 
-        <div
-          v-if="debugEnv"
-          class="grid gap-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-[11px] text-slate-600 sm:grid-cols-2"
-        >
+        <MultiTurnChatSandbox
+          v-if="debugTab === 'multi' && debugEnv"
+          :environment-id="debugEnv.id"
+          :environment-name="`${debugEnv.name} (${debugEnv.code})`"
+          :session-mode="debugEnv.session_mode"
+          :cases="debugCases"
+          :default-case-id="debugCaseId"
+          body-height-class="h-[380px]"
+          @save-as-case="saveSandboxAsStaticCase"
+        />
+
+        <template v-else>
+          <div
+            v-if="debugEnv"
+            class="grid gap-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-[11px] text-slate-600 sm:grid-cols-2"
+          >
           <p class="truncate font-mono">
             {{ debugEnv.api_method }} {{ debugEnv.base_url }}{{ debugEnv.api_path }}
           </p>
@@ -3353,10 +3440,12 @@ onMounted(() => {
             </div>
           </div>
         </div>
+        </template>
       </div>
       <template #footer>
         <button class="btn-ghost" @click="debugOpen = false">关闭</button>
         <button
+          v-if="debugTab === 'single'"
           class="btn-primary"
           :disabled="debugSending || debugLoadingCases || !debugCaseId"
           @click="sendDebugMessage"

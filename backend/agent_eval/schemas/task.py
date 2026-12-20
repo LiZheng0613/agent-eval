@@ -380,6 +380,7 @@ class TurnTraceOut(ORMModel):
     dimension_scores: dict[str, float] | None = None
     error_tags: list[str] | None = None
     judge_reason: str | None = None
+    checkpoint_result: dict[str, Any] | None = None
     created_at: datetime
     # ARCH-006：外部调用链多轨数据（冷盘解压后注入，PG 无对应列）
     telemetry_tracks: dict[str, Any] | None = None
@@ -485,6 +486,8 @@ class ExecutionListItem(BaseModel):
     grading_mode: str | None = None
     lucky_pass: bool | None = None
     root_cause: str | None = None
+    first_error_turn: int | None = None
+    trajectory_flags: list[str] | None = None
     # 人工标记：问题归属 / 根因 / 说明 / 标记人和时间
     manual_issue_type: str | None = None
     manual_root_cause: str | None = None

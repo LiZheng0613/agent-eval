@@ -5,9 +5,12 @@ import type { ExecutionDailyPoint } from '../../types'
 const props = defineProps<{ points: ExecutionDailyPoint[] }>()
 
 const WIDTH = 762
-const HEIGHT = 220
-const LEFT = 44
-const RIGHT = 704
+const HEIGHT = 224
+const LEFT = 46
+const RIGHT = 700
+const PLOT_PAD_X = 28
+const PLOT_LEFT = LEFT + PLOT_PAD_X
+const PLOT_RIGHT = RIGHT - PLOT_PAD_X
 const TOP = 16
 const BOTTOM = 192
 
@@ -30,11 +33,12 @@ const maxVolume = computed(() => {
 })
 
 const step = computed(() =>
-  props.points.length > 1 ? (RIGHT - LEFT) / (props.points.length - 1) : 0,
+  props.points.length > 1 ? (PLOT_RIGHT - PLOT_LEFT) / (props.points.length - 1) : 0,
 )
 
 function x(index: number): number {
-  return LEFT + step.value * index
+  if (props.points.length <= 1) return (PLOT_LEFT + PLOT_RIGHT) / 2
+  return PLOT_LEFT + step.value * index
 }
 
 function y(rate: number): number {
@@ -133,17 +137,17 @@ function rateLabel(value: number | null): string {
       </text>
     </g>
 
-    <text :x="RIGHT + 6" :y="TOP + 4" font-size="9.5" fill="#cbd5e1">{{ maxVolume }} 次</text>
-    <text :x="RIGHT + 6" :y="(TOP + BOTTOM) / 2 + 4" font-size="9.5" fill="#cbd5e1">
+    <text :x="RIGHT + 10" :y="TOP + 4" font-size="9.5" fill="#cbd5e1">{{ maxVolume }} 次</text>
+    <text :x="RIGHT + 10" :y="(TOP + BOTTOM) / 2 + 4" font-size="9.5" fill="#cbd5e1">
       {{ Math.round(maxVolume / 2) }}
     </text>
-    <text :x="RIGHT + 6" :y="BOTTOM + 4" font-size="9.5" fill="#cbd5e1">0</text>
+    <text :x="RIGHT + 10" :y="BOTTOM + 4" font-size="9.5" fill="#cbd5e1">0</text>
 
     <g fill="#6366f1" opacity=".16">
       <rect
         v-for="(item, index) in points"
         :key="`bar-${item.date}`"
-        :x="Math.min(x(index), RIGHT - 13) - 13"
+        :x="x(index) - 13"
         :y="BOTTOM - barHeight(item.total)"
         width="26"
         :height="barHeight(item.total)"
@@ -204,7 +208,7 @@ function rateLabel(value: number | null): string {
     </g>
 
     <g font-size="9.5" fill="#94a3b8" text-anchor="middle">
-      <text v-for="(item, index) in points" :key="`label-${item.date}`" :x="x(index)" :y="BOTTOM + 18">
+      <text v-for="(item, index) in points" :key="`label-${item.date}`" :x="x(index)" :y="BOTTOM + 20">
         {{ dateLabel(item.date) }}
       </text>
     </g>

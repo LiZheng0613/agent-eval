@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import uuid
 from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
@@ -31,11 +32,14 @@ from agent_eval.models.enums import (
     InputType,
     JudgeStrategy,
     ModelRole,
+    MultiTurnDomain,
+    PairPolarity,
+    SuiteTrack,
     TemplateType,
 )
 from agent_eval.models.model_config import ModelConfig
 from agent_eval.models.test_case import TestCase
-from agent_eval.schemas.case import PlanSpec, RuleConfig, validate_request_variables
+from agent_eval.schemas.case import PlanSpec, RuleConfig, TurnCheckpoint, validate_request_variables
 from agent_eval.schemas.case_ai import (
     CaseAIDraft,
     CaseAIDraftContext,
@@ -567,7 +571,31 @@ async def _build_prompt(
             '"content":"用户描述里出现过的号码","release_hint":"客服反问号码时释放"}],'
             '"max_turns":6,"terminate_conditions":{"keywords":["账单总额"]}}'
         )
-    if base is None:
+    if payload.source_mode == "TRANSCRIPT" and (payload.raw_transcript or "").strip():
+        hint_line = (
+            f"\n补充问题说明（重点捕捉该故障或预期行为）：{payload.issue_hint.strip()}"
+            if (payload.issue_hint or "").strip()
+            else ""
+        )
+        domain_line = (
+            f"\n指定多轮能力域（mt_domain）：{payload.mt_domain}"
+            if payload.mt_domain
+            else ""
+        )
+        rendered += (
+            "\n\n# Transcript Extraction（从任意格式客服对话提炼静态多轮用例）\n"
+            "下方是一段直接从内部客服后台/工单/聊天记录复制的原始对话（格式任意，可能含时间戳、昵称、系统提示或 JSON）。\n"
+            "请严格完成以下任务：\n"
+            "1. 输出 case_type=\"STATIC_MULTI\"，剥离时间戳、系统提示与无关杂项，按真实时间顺序提炼用户每轮 query 到 turns[]；\n"
+            "2. 这是内部评测工具，**严禁对原始订单号、账号、手机号、金额、产品名做脱敏或打码**，原样保留对话里出现的真实业务参数；\n"
+            "3. 为关键转折轮补充 expected_answer 与轻量 checkpoint（如 expected_behaviors: [\"clarify\"|\"answer\"|\"refuse\"|\"handoff\"|\"partial\"|\"assumption\"]、forbidden_phrases、handoff_required_context、telemetry_expectation）；\n"
+            "4. 给出合理的 mt_domain（CONVERGENCE / CONTEXT_KNOWLEDGE / STANCE_POLICY / TOOL_RETRIEVAL）与 suite_track（REGRESSION / CAPABILITY）；\n"
+            "5. 原对话和业务口径资产里没有的精确数字，绝对不要编造，写入 missing 提醒人工补全。"
+            f"{hint_line}{domain_line}\n\n"
+            "## 原始对话文本\n"
+            f"{(payload.raw_transcript or '').strip()[:16000]}"
+        )
+    if base is None and payload.source_mode != "TRANSCRIPT":
         rendered += (
             "\n\n# Static Multi-Turn Create\n"
             "新建默认输出单轮（case_type=\"SINGLE\" + query）。"
@@ -1242,6 +1270,8 @@ def _normalize_turns(
             query = _as_text(item)
             expected_answer = None
             notes = None
+            turn_vars = None
+            checkpoint = None
         elif isinstance(item, dict):
             query = _as_text(item.get("query") or item.get("input"))
             expected_answer = _as_text(item.get("expected_answer"), limit=4000)
@@ -1253,6 +1283,18 @@ def _normalize_turns(
                 warnings=warnings,
                 field_prefix=f"turns.{index}.expected_rules",
             )
+            turn_vars = None
+            if isinstance(item.get("turn_vars"), dict) and item["turn_vars"]:
+                try:
+                    turn_vars = validate_request_variables(item["turn_vars"])
+                except ValueError as exc:
+                    warnings.append(f"第 {index} 轮 turn_vars 非法已忽略：{exc}")
+            checkpoint = None
+            if isinstance(item.get("checkpoint"), dict) and item["checkpoint"]:
+                try:
+                    checkpoint = TurnCheckpoint.model_validate(item["checkpoint"])
+                except Exception:
+                    warnings.append(f"第 {index} 轮 checkpoint 格式异常已忽略")
         else:
             continue
         if not query:
@@ -1264,6 +1306,8 @@ def _normalize_turns(
                 expected_answer=expected_answer,
                 notes=notes,
                 expected_rules=expected_rules,
+                turn_vars=turn_vars,
+                checkpoint=checkpoint,
             )
         )
         if len(turns) >= 20:
@@ -1822,6 +1866,25 @@ def _normalize_draft(
 
     # 动态多轮的 query / turns 一律为空：脚本由模拟器实时生成。
     no_fixed_script = case_type in {CaseType.STATIC_MULTI, CaseType.DYNAMIC_MULTI}
+    raw_mt_domain = str(raw.get("mt_domain") or "").strip().upper()
+    mt_domain_val = (
+        MultiTurnDomain(raw_mt_domain)
+        if raw_mt_domain in {m.value for m in MultiTurnDomain}
+        else None
+    )
+    raw_suite_track = str(raw.get("suite_track") or "").strip().upper()
+    suite_track_val = (
+        SuiteTrack(raw_suite_track)
+        if raw_suite_track in {s.value for s in SuiteTrack}
+        else None
+    )
+    raw_pair_polarity = str(raw.get("pair_polarity") or "").strip().upper()
+    pair_polarity_val = (
+        PairPolarity(raw_pair_polarity)
+        if raw_pair_polarity in {p.value for p in PairPolarity}
+        else None
+    )
+    pair_group_val = _as_text(raw.get("pair_group_id"), limit=64)
     return CaseAIDraft(
         case_type=case_type,
         name=_as_text(raw.get("name"), limit=200),
@@ -1852,6 +1915,10 @@ def _normalize_draft(
         pass_threshold=pass_threshold,
         change_summary=change_summary,
         risk_level=risk_level,  # type: ignore[arg-type]
+        mt_domain=mt_domain_val,
+        suite_track=suite_track_val,
+        pair_group_id=pair_group_val,
+        pair_polarity=pair_polarity_val,
         confidence=round(confidence, 2),
         field_sources=field_sources,
         missing=missing,
@@ -1905,7 +1972,10 @@ async def generate_case_drafts(
     case_text = _evidence_case_text(base, similar)
     capability_codes = {code for code, _name in capabilities}
 
-    target = payload.count
+    target = max(2, payload.count) if payload.generate_pair else payload.count
+    generated_pair_group = (
+        f"PAIR-{uuid.uuid4().hex[:6].upper()}" if payload.generate_pair else None
+    )
     # 多候选需要重复调用模型；多给一次机会，用于尝试补齐去重后不足的数量。
     attempts = target if target <= 1 else target + 1
     # EDIT 不生成建议编号：改写的是既有用例，不应诱导用户另建一条。
@@ -1923,15 +1993,26 @@ async def generate_case_drafts(
     similar_count = len(similar)
     prompts: list[str] = []
     for attempt in range(attempts):
-        variant = (
-            _variant_hint(
-                min(attempt + 1, target),
-                target,
-                retry=attempt + 1 > target,
+        if payload.generate_pair and attempt == 0:
+            variant = (
+                "【成对防偏科 · 正向用例 POSITIVE】请生成该场景下的正向用例（该触发澄清/坚持事实/继承上下文/转人工的场景），"
+                f"输出 pair_group_id=\"{generated_pair_group}\" 且 pair_polarity=\"POSITIVE\"。"
             )
-            if target > 1
-            else None
-        )
+        elif payload.generate_pair and attempt == 1:
+            variant = (
+                "【成对防偏科 · 反向镜像用例 NEGATIVE】请生成与正向互补的反向防偏科用例（例如信息已齐应直接答、真答错应认错重查、话题硬切应严格隔离、常规问答应直接闭环不甩锅人工），"
+                f"输出 pair_group_id=\"{generated_pair_group}\" 且 pair_polarity=\"NEGATIVE\"。"
+            )
+        else:
+            variant = (
+                _variant_hint(
+                    min(attempt + 1, target),
+                    target,
+                    retry=attempt + 1 > target,
+                )
+                if target > 1
+                else None
+            )
         prompts.append(
             await _build_prompt(
                 db,
@@ -1978,15 +2059,35 @@ async def generate_case_drafts(
                     if len(drafts) >= target:
                         break
                     try:
+                        evidence_user_text = "\n".join(
+                            part
+                            for part in (
+                                payload.request,
+                                payload.raw_transcript or "",
+                                payload.issue_hint or "",
+                            )
+                            if part
+                        )
                         draft = _normalize_draft(
                             item,
-                            user_request=payload.request,
+                            user_request=evidence_user_text,
                             caliber_text=caliber_text,
                             case_text=case_text,
                             suggested_code=codes[len(drafts)] if codes else None,
                             capability_codes=capability_codes,
                             base=base,
                         )
+                        if payload.mt_domain is not None and draft.mt_domain is None:
+                            draft.mt_domain = payload.mt_domain
+                        if generated_pair_group:
+                            if not draft.pair_group_id:
+                                draft.pair_group_id = generated_pair_group
+                            if draft.pair_polarity is None:
+                                draft.pair_polarity = (
+                                    PairPolarity.POSITIVE
+                                    if len(drafts) == 0
+                                    else PairPolarity.NEGATIVE
+                                )
                     except ValidationError as exc:
                         last_error = str(exc)
                         continue

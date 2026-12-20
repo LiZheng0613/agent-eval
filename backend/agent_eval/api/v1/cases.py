@@ -573,6 +573,9 @@ def _case_conditions(
     owner: str | None = None,
     keyword: str | None = None,
     priority: str | None = None,
+    mt_domain: str | None = None,
+    suite_track: str | None = None,
+    pair_group_id: str | None = None,
 ) -> list[Any]:
     """列表与导出共用的筛选条件，避免两处口径漂移。"""
     conditions: list[Any] = [TestCase.deleted_at.is_(None)]
@@ -588,6 +591,12 @@ def _case_conditions(
         conditions.append(TestCase.review_status == review_status)
     if priority:
         conditions.extend(_text_filter_conditions(TestCase.priority, priority))
+    if isinstance(mt_domain, str) and mt_domain:
+        conditions.extend(_text_filter_conditions(TestCase.mt_domain, mt_domain))
+    if isinstance(suite_track, str) and suite_track:
+        conditions.extend(_text_filter_conditions(TestCase.suite_track, suite_track))
+    if isinstance(pair_group_id, str) and pair_group_id:
+        conditions.extend(_text_filter_conditions(TestCase.pair_group_id, pair_group_id))
     if owner:
         if owner.strip() == EMPTY_FILTER_SENTINEL:
             # R2-P2-02：负责人 facet 的“未分配”必须是 NULL/空白语义，
@@ -859,6 +868,9 @@ async def list_cases(
     ),
     # ---- ARCH-010 工作台增量筛选 / 排序 ----
     priority: str | None = Query(default=None, description="P0/P1/P2/P3"),
+    mt_domain: str | None = None,
+    suite_track: str | None = None,
+    pair_group_id: str | None = None,
     case_tier: str | None = Query(default=None, description="DEV_WORKING / QA_BASELINE / QA_GOLDEN"),
     risk_level: str | None = Query(default=None, description="LOW / HIGH"),
     exec_env_id: int | None = Query(
@@ -892,6 +904,9 @@ async def list_cases(
         owner=owner,
         keyword=keyword,
         priority=priority,
+        mt_domain=mt_domain,
+        suite_track=suite_track,
+        pair_group_id=pair_group_id,
     )
     stat, join_condition = await _apply_case_workbench_filters(
         db,
@@ -1117,6 +1132,9 @@ async def export_cases(
     case_tier: str | None = Query(default=None),
     risk_level: str | None = Query(default=None),
     priority: str | None = Query(default=None, description="P0/P1/P2/P3"),
+    mt_domain: str | None = None,
+    suite_track: str | None = None,
+    pair_group_id: str | None = None,
     exec_env_id: int | None = Query(
         default=None, ge=0, description="执行环境口径；None 或 0 查全正式环境汇总"
     ),
@@ -1137,6 +1155,9 @@ async def export_cases(
         owner=owner,
         keyword=keyword,
         priority=priority,
+        mt_domain=mt_domain,
+        suite_track=suite_track,
+        pair_group_id=pair_group_id,
     )
     stat, join_condition = await _apply_case_workbench_filters(
         db,

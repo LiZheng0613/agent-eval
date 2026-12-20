@@ -381,7 +381,17 @@ export const onboardingApi = {
       http.post('/environments/clone-template', payload),
     syncProtocol: (envId: number, templateId: number) =>
       http.post(`/environments/${envId}/sync-protocol`, { template_id: templateId }),
-    domainDebugChat: (envId: number, payload: { case_id: number; query?: string }) =>
+    domainDebugChat: (
+      envId: number,
+      payload: {
+        case_id?: number | null
+        query?: string
+        debug_variables?: Record<string, string> | null
+        session_id?: string | null
+        history?: Array<{ role: 'user' | 'assistant'; content: string }>
+        turn?: number
+      },
+    ) =>
       http.post<Record<string, unknown>>(`/environments/domain-debug/${envId}/debug-chat`, payload),
   },
 

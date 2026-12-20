@@ -8,22 +8,65 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from agent_eval.models.enums import CaseType, GradingMode, InputType, JudgeStrategy
-from agent_eval.schemas.case import FactAtom, PlanSpec, RuleConfig
+from agent_eval.models.enums import (
+    CaseType,
+    GradingMode,
+    InputType,
+    JudgeStrategy,
+    MultiTurnDomain,
+    PairPolarity,
+    SuiteTrack,
+)
+from agent_eval.schemas.case import FactAtom, PlanSpec, RuleConfig, TurnCheckpoint
 
 DraftSource = Literal["USER", "ASSET", "CASE", "LLM", "NONE"]
 
 
 class CaseAIDraftRequest(BaseModel):
-    request: str = Field(min_length=1, max_length=4000, description="用户的自然语言描述")
+    request: str = Field(default="", max_length=4000, description="用户的自然语言描述")
     mode: Literal["CREATE", "EDIT"] = Field(
-        default="CREATE", description="CREATE=新建；EDIT=基于既有单轮用例改写"
+        default="CREATE", description="CREATE=新建；EDIT=基于既有用例改写"
+    )
+    source_mode: Literal["REQUEST", "TRANSCRIPT"] = Field(
+        default="REQUEST",
+        description="REQUEST=按需求描述生成；TRANSCRIPT=粘贴任意格式客服对话文本提炼静态多轮草稿",
+    )
+    raw_transcript: str | None = Field(
+        default=None,
+        max_length=20000,
+        description="TRANSCRIPT 模式下粘贴的任意格式原始对话记录（内部工具保留原始单号与参数）",
+    )
+    issue_hint: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="TRANSCRIPT 模式下的一句话问题说明（哪一轮答错了、期望怎么答）",
+    )
+    mt_domain: MultiTurnDomain | None = Field(
+        default=None, description="可选指定目标多轮能力域"
+    )
+    generate_pair: bool = Field(
+        default=False,
+        description="是否同时生成成对正/反两条防偏科用例草稿（共享 pair_group_id）",
     )
     count: int = Field(default=1, ge=1, le=5, description="期望生成的草稿数量")
     base_case_id: int | None = Field(default=None, description="EDIT 模式下的改写基线用例")
     environment_id: int | None = Field(default=None, description="仅作为语义上下文，不写入草稿")
+
+    @model_validator(mode="after")
+    def _validate_source_input(self) -> CaseAIDraftRequest:
+        if self.source_mode == "TRANSCRIPT":
+            if not (self.raw_transcript or "").strip():
+                raise ValueError("粘贴对话提炼模式下 raw_transcript 不能为空")
+            if not self.request.strip():
+                hint = (self.issue_hint or "").strip()
+                self.request = (
+                    f"从粘贴的客服多轮对话中提炼静态多轮测试用例。{('关注问题：' + hint) if hint else ''}"
+                ).strip()
+        elif not self.request.strip():
+            raise ValueError("请输入用例需求描述")
+        return self
 
 
 class DraftFact(FactAtom):
@@ -50,6 +93,12 @@ class DraftTurn(BaseModel):
     notes: str | None = Field(default=None, max_length=1000)
     expected_rules: RuleConfig | None = Field(
         default=None, description="该轮的 4 维评分规则（仅 LEGACY 模式使用）"
+    )
+    turn_vars: dict[str, Any] | None = Field(
+        default=None, description="轮级请求变量覆写"
+    )
+    checkpoint: TurnCheckpoint | None = Field(
+        default=None, description="该轮的在线/冷盘检查点"
     )
 
 
@@ -159,6 +208,10 @@ class CaseAIDraft(BaseModel):
     )
 
     risk_level: Literal["LOW", "HIGH"] = "LOW"
+    mt_domain: MultiTurnDomain | None = None
+    suite_track: SuiteTrack | None = None
+    pair_group_id: str | None = Field(default=None, max_length=64)
+    pair_polarity: PairPolarity | None = None
     confidence: float = Field(default=0.5, ge=0, le=1)
     field_sources: dict[str, DraftSource] = Field(default_factory=dict)
     missing: list[DraftMissing] = Field(default_factory=list)

@@ -471,6 +471,76 @@ async def _commit_result(
         record.telemetry_status = new_status
         record.telemetry_attempts = attempts
         record.telemetry_next_retry_at = next_retry
+        # 阶段二后置冷盘轨迹审计：仅在 ENRICHED 且冷盘落盘后执行，纯诊断绝不覆写 pass_flag/total_score/status
+        if new_status == "ENRICHED" and trace_ref:
+            try:
+                from agent_eval.services.telemetry.trajectory_audit import (
+                    audit_telemetry_trajectory,
+                )
+
+                merged_cold = await trace_store.read_execution_trace(
+                    project_id=project_id,
+                    ref=trace_ref,
+                    domain_code=domain_code,
+                    stage=stage,
+                )
+                cold_turns = (merged_cold or {}).get("turns") if isinstance(merged_cold, dict) else None
+                if isinstance(cold_turns, dict) and cold_turns:
+                    turn_orm_rows = (
+                        await db.execute(
+                            select(TurnTrace)
+                            .where(TurnTrace.execution_id == execution_id)
+                            .order_by(TurnTrace.turn_index.asc())
+                        )
+                    ).scalars().all()
+                    case_snapshot = await load_case_snapshot(db, record)
+                    provider_cfg: dict[str, Any] | None = None
+                    if provider_id is not None:
+                        prov_obj = await db.get(TelemetryProvider, int(provider_id))
+                        if prov_obj is not None and isinstance(prov_obj.collector_config, dict):
+                            provider_cfg = prov_obj.collector_config
+                    audit = audit_telemetry_trajectory(
+                        snapshot=case_snapshot,
+                        turn_rows=[
+                            {
+                                "turn_index": row.turn_index,
+                                "final_answer": row.final_answer,
+                                "query": row.query,
+                            }
+                            for row in turn_orm_rows
+                        ],
+                        cold_turns=cold_turns,
+                        pass_flag=record.pass_flag,
+                        provider_config=provider_cfg,
+                    )
+                    record.trajectory_flags = audit.trajectory_flags or None
+                    diag = dict(record.diagnostics) if isinstance(record.diagnostics, dict) else {}
+                    diag["telemetry_audit"] = audit.to_diagnostics_dict()
+                    record.diagnostics = diag
+                    for row in turn_orm_rows:
+                        t_audit = audit.turn_audits.get(int(row.turn_index))
+                        if t_audit is None:
+                            continue
+                        cp = (
+                            dict(row.checkpoint_result)
+                            if isinstance(row.checkpoint_result, dict)
+                            else {
+                                "turn_index": int(row.turn_index),
+                                "configured": False,
+                                "is_gate": False,
+                                "passed": True,
+                                "checks": [],
+                                "violations": [],
+                            }
+                        )
+                        cp["telemetry_audit"] = t_audit
+                        row.checkpoint_result = cp
+            except Exception:
+                logger.warning(
+                    "阶段二冷盘异步轨迹审计失败（已跳过，不影响回填状态） execution=%s",
+                    execution_id,
+                    exc_info=True,
+                )
         await db.commit()
         if new_status == "FAILED":
             try:
