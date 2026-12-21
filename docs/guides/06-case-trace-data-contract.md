@@ -2,10 +2,10 @@
 doc_id: GUIDE-06
 title: 用例执行详情与对话轮次数据契约
 status: Accepted
-version: 1.1.0
+version: 1.2.0
 created: 2026-12-03
-updated: 2026-12-19
-scope: Backend / Frontend / Trace
+updated: 2026-12-21
+scope: Backend / Frontend / Trace / Multi-Turn Checkpoints & Telemetry Audit
 ---
 
 # 06 · 用例执行详情与对话轮次 Trace 数据契约
@@ -62,13 +62,15 @@ TurnTrace（每轮）          JudgeResult（执行级或静态多轮逐轮，1~
  tool_calls / generated_sql
  judge_score / judge_pass
  dimension_scores / error_tags / judge_reason（静态多轮逐轮裁决）
+ checkpoint_result（在线检查点 + 阶段二冷盘 telemetry_audit）
                 │
                 ▼
 ExecutionRecord（执行级）
  total_score / pass_flag / grading_mode
- rule_result / judge_result
+ rule_result / judge_result（含可选 aspect_results）
  answer_grading / fact_results
  diagnostics / self_check
+ first_error_turn / trajectory_flags（首次失守轮次 / 冷盘异步风险标）
                 │
                 ▼  build_execution_detail()
         ExecutionDetail（API）
@@ -188,6 +190,8 @@ ExecutionRecord（执行级）
 | 质量分 + 四维 | `turn.judge_score` / `turn.dimension_scores`（静态多轮）/ `judge_result.quality` / `judge.dimension_scores` | 静态多轮逐轮；动态多轮执行级 |
 | LLM 综合结论 | `turn.judge_reason`（静态多轮逐轮）；无则显式展示「会话级结论（不归属本轮）」 | 静态多轮逐轮；动态多轮会话级 |
 | 错误归因（轮次 / 会话） | `turn.error_tags` / `judges.error_tags` | 同一标签在轮次级与会话级去重 |
+| 轮级检查点 & 冷盘轨迹审计 | `turn.checkpoint_result`（`passed / is_gate / detected_behavior / checks[] / violations[] / telemetry_audit`） | 仅当本轮配置检查点或冷盘命中风险标时展示；中文映射应对行为与风险标；冷盘诊断绝不覆写主判分 |
+| 二元维度断言（判分页） | `judge_result.aspect_results` + `ExecutionRecord.first_error_turn` | 使用 `JUDGE_CS_MULTI_TURN` 等输出 `aspect_results` 的模板时在 `JudgePanel` 展示，失败项支持定位至出错轮 |
 | 裁决返回校验 | 前端校验四维合计 = 综合分 | ✅ |
 | 裁判 Prompt / 原始返回 | `JudgeResult.judge_prompt / raw_response`，按 `turn_index` 匹配当前轮 | 静态多轮逐轮切换；动态多轮会话级 |
 
@@ -271,4 +275,4 @@ ExecutionRecord（执行级）
 | `finish_reason` 未落库 | 抽屉「本轮」不展示该字段 |
 | `simulator_*_tokens` 是模拟器 token | 被测 Agent 用量需读 `response_raw.body.data.usage`；未返回时显示「未记录」 |
 
-> 静态多轮逐轮打分已实现：`TurnTrace` 5 个轮次判分列与 `JudgeResult.turn_index` 已纳入迁移 `t6o7p8q9r0s1`；前端 `JudgePanel` / `TurnDrawer` 按轮展示分数、四维、归因、理由与裁判 Prompt/原始返回。
+> 静态多轮逐轮打分（迁移 `t6o7p8q9r0s1`）与只读客服多轮检查点/冷盘轨迹审计（迁移 `u7p8q9r0s1t2`）均已合入主干；前端 `TurnBubble` / `JudgePanel` / `TurnDrawer` 按轮展示分数、四维、归因、在线检查点、二元维度断言与冷盘异步诊断风险标。

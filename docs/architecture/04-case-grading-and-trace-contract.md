@@ -2,9 +2,9 @@
 doc_id: FEATURE-04
 title: 用例 Excel 格式、答案契约判分与执行 Trace 数据契约
 status: Accepted
-version: 3.1.0
-updated: 2026-12-19
-scope: TestCase / Excel Import-Export / Answer Contract Grading / Trace Data Contract
+version: 3.2.0
+updated: 2026-12-21
+scope: TestCase / Excel Import-Export / Answer Contract Grading / Multi-Turn Checkpoints / Trace Data Contract
 ---
 
 # 04 · 用例格式、答案契约判分与执行 Trace 数据契约
@@ -33,6 +33,7 @@ scope: TestCase / Excel Import-Export / Answer Contract Grading / Trace Data Con
 | **执行配置** | 环境编码、请求变量(JSON)、固定输入、预期口径/数值、规则校验配置(JSON)、多轮话术(JSON)、会话级预期(JSON)、单轮失败中断(TRUE/FALSE)、测试目标、首轮破冰、用户画像、隐藏信息(JSON)、最大轮次、终止条件(JSON) |
 | **模板与模型** | 模拟器模板编码、模拟器策略(LATEST/PINNED)、模拟器版本、裁判模板编码、裁判策略(LATEST/PINNED)、裁判版本、Prompt 覆写(JSON)、裁判模型编码(逗号分隔)、裁决策略(AVG/VETO)、通过分数线 |
 | **答案契约** | 判分方式(LEGACY/ANSWER_CONTRACT)、输入形态、冻结时间(账期/日期)、数据快照标识、答案包络(JSON)、响应契约(JSON)、取数计划(JSON) |
+| **多轮治理** | 多轮能力域(CONVERGENCE/CONTEXT_KNOWLEDGE/STANCE_POLICY/TOOL_RETRIEVAL)、双轨套件(REGRESSION/CAPABILITY)、成对设防组号、成对极性(POSITIVE/NEGATIVE)（`多轮话术(JSON)` 同步支持轮级 `turn_vars` 与 `checkpoint`） |
 
 标有 `(JSON)` 的列在单元格里存放 JSON 文本，例如「答案包络(JSON)」：
 
@@ -114,9 +115,9 @@ scope: TestCase / Excel Import-Export / Answer Contract Grading / Trace Data Con
 | 展示区域 | 关键字段与后端来源 | 降级与展示口径 |
 | :--- | :--- | :--- |
 | **页头与 KPI** | `ExecutionRecord`（状态、耗时、轮次、模式、总分）；被测模型取 `request_payload.body.model`，缺失回退 `judges[0].model_name`（标明裁判模型） | LEGACY 总分取 `ExecutionRecord.total_score`；契约模式质量参考分取 `judge_result.quality.total_score`（不回落 `answer_grading.total_score` 排序分） |
-| **对话气泡 / 对照卡** | `TurnTrace.{query, final_answer, tool_calls, rule_check, judge_score, judge_pass}`；单轮期望回落 `snapshot.expected_answer`，多轮仅取 `snapshot.turns[i].expected_answer` | 静态多轮每轮气泡展示本轮真实得分与状态胶囊；多轮缺逐轮期望时显式显示「本轮没有维护期望答案」，不拿会话期望冒充 |
-| **判分页（`JudgePanel`）** | 规则校验（`rule_check.checks` 逐轮，仅 LEGACY）；契约闸门（`answer_grading.gates` 执行级）；静态多轮逐轮四维/归因/理由来自 `TurnTrace` 5 列，动态多轮来自会话级 `JudgeResult` | 静态多轮展示逐轮分、四维均分、轮次归因与理由；契约模式中间轮质量分展示但保持「未判定」，末轮继承执行级 `pass_flag`；动态多轮中间轮仍按会话级口径 |
-| **抽屉 5 段** | ① **本轮**：运行标识、输入输出、取数；② **判定**：规则、契约事实（挂末轮并注明执行级）、静态多轮按 `turn_index` 切换本轮裁判结论/Prompt/返回，动态多轮为会话级；③ **执行**：首 Token、总时延、模拟器 token（Agent 用量读 `response_raw.body.data.usage`）、调用链；④ **证据**（7 子页签）：脱敏请求/响应（含状态码、脱敏响应头、SSE 帧）、派生追问/反问、工具链、SQL、流程裁决；⑤ **派生与上下文**：`self_check`（含 `turn_index` 归属）、会话统计、执行快照与 `request_variables` | `trace_expired=true` 时原始链路区域提示「已超过保留期清理」，轻量轮次对话继续可见 |
+| **对话气泡 / 对照卡** | `TurnTrace.{query, final_answer, tool_calls, rule_check, judge_score, judge_pass, checkpoint_result}` 与 `ExecutionRecord.{first_error_turn, trajectory_flags}`；单轮期望回落 `snapshot.expected_answer`，多轮仅取 `snapshot.turns[i].expected_answer` | 静态多轮每轮气泡展示本轮真实得分、状态胶囊、在线检查点状态（`检查点 ✓/✕`）、`首次失守` 徽标与冷盘风险标；多轮缺逐轮期望时显式显示「本轮没有维护期望答案」，不拿会话期望冒充 |
+| **判分页（`JudgePanel`）** | 规则校验（`rule_check.checks` 逐轮，仅 LEGACY）；契约闸门（`answer_grading.gates` 执行级）；静态多轮逐轮四维/归因/理由来自 `TurnTrace` 5 列，动态多轮来自会话级 `JudgeResult`；客服多轮模板 `JUDGE_CS_MULTI_TURN` 额外产出 `judge_result.aspect_results`（5 项二元维度断言） | 静态多轮展示逐轮分、四维均分、轮次归因与理由；命中二元维度断言时展示清单并支持定位至出错轮次；契约模式中间轮质量分展示但保持「未判定」，末轮继承执行级 `pass_flag`；动态多轮中间轮仍按会话级口径 |
+| **抽屉 5 段** | ① **本轮**：运行标识、输入输出、取数；② **判定**：规则、契约事实（挂末轮并注明执行级）、轮级检查点与冷盘轨迹审计明细（`checkpoint_result`）、静态多轮按 `turn_index` 切换本轮裁判结论/Prompt/返回，动态多轮为会话级；③ **执行**：首 Token、总时延、模拟器 token（Agent 用量读 `response_raw.body.data.usage`）、调用链；④ **证据**（7 子页签）：脱敏请求/响应（含状态码、脱敏响应头、SSE 帧）、派生追问/反问、工具链、SQL、流程裁决；⑤ **派生与上下文**：`self_check`（含 `turn_index` 归属）、会话统计、执行快照与 `request_variables` | `trace_expired=true` 时原始链路区域提示「已超过保留期清理」，轻量轮次对话继续可见；冷盘轨迹审计仅展示诊断提示，绝不改写主判分 |
 | **外部底座多轨面板** | `TelemetryTrackPanel` 读取冷盘 `.json.zst` 的 `turns.*.telemetry_tracks` | 展示 `model_thinking`、SQL/Cypher 语句与结构化结果二维表、隐藏节点链 |
 
 ### 3.2 前端严禁改写的判定语义
@@ -151,3 +152,4 @@ scope: TestCase / Excel Import-Export / Answer Contract Grading / Trace Data Con
 - **ANSWER_CONTRACT 边界**：`ExecutionRecord.total_score` 仍是 `grade_answer()` 评分卡排序分，不改为质量分均值；逐轮质量分仅写入 `TurnTrace` 与 `judge_result.quality`（含 `scoring_scope="PER_TURN"`、`turn_scores`、`agreement`）。
 - **多裁判聚合**：`judge_result.judge_count = len(models)`（去重后的配置裁判数），`agreement` 为多裁判结论一致的轮次数（支持 `0/N`）；前端按 `distinctJudgeCount` 展示，避免把 `N 轮 × 1 裁判` 误显为多名裁判。
 - **向后兼容**：`SINGLE`、`DYNAMIC_MULTI` 与历史执行的 6 个新增列均为 `NULL`，行为零回归；动态多轮继续维持会话级一次裁决口径。
+- **客服多轮在线检查点与冷盘轨迹审计**：静态多轮支持按转折轮配置 `checkpoint`（在线行为含 `handoff`、必问槽位、禁答短语、无损交接要素、轮级事实包络）与全轮红线扫描，并在阶段 B 冷盘回填至 `ENRICHED` 后自动触发异步 `nodes[]` 轨迹审计（详见 [`09-multi-turn-evaluation-and-audit.md`](09-multi-turn-evaluation-and-audit.md)）。

@@ -2,9 +2,9 @@
 doc_id: FEATURE-03
 title: 被测 Agent 协议对接、模板提取与外部底座 Trace 回填
 status: Accepted
-version: 2.0.0
-updated: 2026-12-07
-scope: Environment / Auth Pipeline / CookieJar / Templating / Extractors / TelemetryProvider SPI
+version: 2.1.0
+updated: 2026-12-21
+scope: Environment / Auth Pipeline / CookieJar / Templating / Extractors / TelemetryProvider SPI / Multi-Turn Debug & Audit Hook
 ---
 
 # 03 · 被测 Agent 协议对接、模板提取与外部底座 Trace 回填
@@ -23,6 +23,7 @@ scope: Environment / Auth Pipeline / CookieJar / Templating / Extractors / Telem
 | **会话模式（`session_mode`）** | `SERVER_RETURNED`（默认：首轮 `session_id` 渲染为空串，由响应提取器回填供后续轮次使用）；`CLIENT_GENERATED`（执行开始生成 `exec-{execution_id}-xxxxxxxx`，全程各轮一致） |
 | **Basic 鉴权** | 自动生成 `Authorization: Basic ...` 作用于前置与主请求（若请求头模板显式指定 `Authorization` 则以模板为准）；密码 Fernet 加密存储 |
 | **mTLS 双向证书** | 支持客户端证书 PEM、私钥 PEM、可选私钥口令与自定义 CA PEM；加密落库，运行期写入仅当前进程可读的临时文件，适配器结束后立即销毁 |
+| **多轮联调与预览** | `POST /environments/{env_id}/debug-chat`（与同域代理 `POST /domain-debug/{env_id}/debug-chat`）支持可选 `case_id`、`session_id`、`history[]`、`turn`，跨轮沿用会话且不写执行记录；`POST /environments/{env_id}/preview` 支持 `turn >= 2` 自动注入样例历史与模拟 `session_id` 核对续聊报文 |
 
 ### 1.2 前置钩子与多步鉴权链（`pre_hook` / `pre_hooks[]`）
 
@@ -49,7 +50,7 @@ scope: Environment / Auth Pipeline / CookieJar / Templating / Extractors / Telem
 
 ### 2.1 变量优先级与运行时保留变量
 
-合并优先级（高 → 低）：**运行时变量 > 用例 `request_variables` > 前置钩子提取变量（后步覆盖前步） > 环境变量池**。
+合并优先级（高 → 低）：**运行时变量 > 静态多轮轮级 `turn_vars` > 用例 `request_variables` > 前置钩子提取变量（后步覆盖前步） > 环境变量池**。
 
 | 运行时变量 | 说明 |
 | :--- | :--- |
@@ -122,6 +123,7 @@ scope: Environment / Auth Pipeline / CookieJar / Templating / Extractors / Telem
 1. **阶段 A（同步采集 `collect_session_sync`）**：主对话结束后尝试拉取会话级实时轨迹，受 `sync_timeout_seconds`（默认 3s）硬限制，超时或 Provider 并发槽位满立即降级为 `PENDING`，**绝不阻塞主对话与判分 SLA**。若底座仅配置了同步轨道而无异步管线，会在冷盘标记 `pending_sync_fallback=True` 交由阶段 B 补拉。
 2. **阶段 B（异步回填 `collect_turns_async`）**：由 `cron` 周期调度（`TELEMETRY_BACKFILL_CONCURRENCY` 默认 8，可按部署规格通过环境变量调整），按 `async_retry_delays`（默认 `[5, 15, 45, 120]` 秒）退避重试，支持受控 Provider 槽位限流（槽位满顺延不消耗重试次数）；合并落盘前在 `FOR UPDATE` 行锁内校验 `reclaim_count` 围栏，且绝不覆写同步主回答与判分字段。
 3. **四态展示**：`NONE` / `PENDING` / `PARTIAL` / `ENRICHED` / `FAILED`；前端 `TelemetryTrackPanel` 按 `track_key` 动态渲染多轨道与 SQL/Cypher 结果二维表，支持手工重拉（`POST /executions/{id}/telemetry/refresh` 或 MCP `refresh_execution_telemetry`）。
+4. **冷盘回填后置轨迹审计钩子（`ARCH-011`）**：当阶段 B 收敛至 `ENRICHED` 时，`scheduler.py::_commit_result` 自动触发纯函数审计器 `services/telemetry/trajectory_audit.py`，消费冷盘 `turns.*.telemetry_tracks.*.nodes[]` 产出多轮风险标（`STALE_CACHE_SUSPECT` / `NULL_OR_ERROR_HALLUCINATION` / `REDUNDANT_NODE_CALL` / `LUCKY_PASS`）与白盒根因，追加写至 `ExecutionRecord.trajectory_flags`、`diagnostics.telemetry_audit` 与 `TurnTrace.checkpoint_result.telemetry_audit`；**严格不覆写 `pass_flag`、`total_score`、`status`**（详见 [`09-multi-turn-evaluation-and-audit.md`](09-multi-turn-evaluation-and-audit.md)）。
 
 ### 4.2 模式 A：`GENERIC_HTTP` 声明式配置字典（零代码）
 
