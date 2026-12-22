@@ -153,6 +153,41 @@ load_env_file() {
     done < "${file}"
 }
 
+# 读取宿主机物理内存（MB）；失败返回非 0，由调用方回退默认值。
+detect_host_memory_mb() {
+    local total_kb
+    total_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
+    if [[ "${total_kb}" =~ ^[0-9]+$ ]] && (( total_kb > 0 )); then
+        printf '%s' $(( total_kb / 1024 ))
+        return 0
+    fi
+    return 1
+}
+
+# 动态解析容器内存上限：显式值优先；未配置或 auto 时按宿主机内存百分比计算，
+# 结果按 256MB 向下取整且不低于最低保障（API/Worker 最低 2G）。
+resolve_memory_limit() {
+    local name="$1" raw="$2" ratio="$3" min_mb="$4" fallback_mb="$5"
+    local lowered="${raw,,}"
+    if [[ -n "${raw}" && "${lowered}" != "auto" ]]; then
+        printf '%s' "${raw}"
+        return 0
+    fi
+    local host_mb computed
+    if host_mb="$(detect_host_memory_mb)"; then
+        computed=$(( host_mb * ratio / 100 ))
+        computed=$(( computed / 256 * 256 ))
+        if (( computed < min_mb )); then
+            computed="${min_mb}"
+        fi
+        log_info "内存限制动态计算: ${name}=${computed}M（宿主机 ${host_mb}M × ${ratio}%，最低 ${min_mb}M）" >&2
+        printf '%s' "${computed}M"
+    else
+        log_warn "无法读取 /proc/meminfo，${name} 使用默认 ${fallback_mb}M" >&2
+        printf '%s' "${fallback_mb}M"
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --env-file) require_opt_arg "$1" "${2:-}"; ENV_FILE="$2"; shift 2 ;;
@@ -177,6 +212,18 @@ if [[ ! -f "${ENV_FILE}" ]]; then
 fi
 
 load_env_file "${ENV_FILE}"
+
+# 资源上限：显式配置优先；未配置或设为 auto 时按宿主机内存动态计算，
+# API/Worker 最低 2G，避免固定 2G 在小内存/大内存宿主机上都不合适。
+BACKEND_MEM_LIMIT="$(resolve_memory_limit "API" "${BACKEND_MEM_LIMIT:-}" 25 2048 2048)"
+FRONTEND_MEM_LIMIT="$(resolve_memory_limit "FRONTEND" "${FRONTEND_MEM_LIMIT:-}" 2 256 256)"
+WORKER_MEM_RESOLVED="$(resolve_memory_limit "WORKER" "${WORKER_MEM_LIMIT:-${WORKER_MEMORY_LIMIT:-}}" 15 2048 2048)"
+WORKER_MEM_LIMIT="${WORKER_MEM_RESOLVED}"
+WORKER_MEMORY_LIMIT="${WORKER_MEM_RESOLVED}"
+CRON_MEM_LIMIT="$(resolve_memory_limit "CRON" "${CRON_MEM_LIMIT:-}" 5 1024 1024)"
+REDIS_MEM_LIMIT="$(resolve_memory_limit "REDIS" "${REDIS_MEM_LIMIT:-}" 8 512 512)"
+export BACKEND_MEM_LIMIT FRONTEND_MEM_LIMIT WORKER_MEM_LIMIT WORKER_MEMORY_LIMIT
+export CRON_MEM_LIMIT REDIS_MEM_LIMIT
 
 # 从发布历史中解析最近一次成功发布的上一版本（兼容旧 3 列与新 4 列格式）。
 resolve_previous_version() {
@@ -673,7 +720,7 @@ run_api_container() {
         --security-opt no-new-privileges:true \
         --cap-drop ALL \
         --cpus "${BACKEND_CPU_LIMIT:-2.0}" \
-        --memory "${BACKEND_MEM_LIMIT:-2G}" \
+        --memory "${BACKEND_MEM_LIMIT}" \
         --log-driver json-file \
         --log-opt max-size=20m \
         --log-opt max-file=5 \
@@ -692,7 +739,7 @@ run_api_container() {
 run_worker_container() {
     local stage="$1" tag="$2" network="$3" container="$4"
     local service_name="worker-$(printf '%s' "${stage}" | tr '[:upper:]' '[:lower:]')"
-    local worker_mem="${WORKER_MEM_LIMIT:-${WORKER_MEMORY_LIMIT:-2G}}"
+    local worker_mem="${WORKER_MEM_LIMIT}"
     local extra_env=()
     if [[ "${DEMO_MODE}" == "true" ]]; then
         extra_env+=(

@@ -169,10 +169,12 @@ frontend 镜像的 `/docker-entrypoint.d/05-log-perms.sh` 也会在容器启动�
 
 Worker 默认 `WORKER_CAPACITY_MODE=auto`：读取容器 cgroup 内存上限（Compose 由 `WORKER_MEMORY_LIMIT` 注入 `mem_limit`，K8s 由 `resources.limits.memory` 注入），扣除 `WORKER_MEMORY_HEADROOM_MB` 后按 `WORKER_PER_CASE_MEMORY_MB` 与文件句柄推导有效并发，并始终以 `WORKER_MAX_CONCURRENCY` 硬封顶；无 cgroup 时回退 `WORKER_FALLBACK_CONCURRENCY`。
 
+`release.sh` 对 API / Worker / Cron / Frontend / Redis 内存上限支持动态计算：`.env.docker` 中留空或设为 `auto` 时，按宿主机 `/proc/meminfo` 的 `MemTotal` 比例计算并按 256M 向下取整，按单机全栈共部署预留约 30% 给 PostgreSQL / Nginx / OS：**API 25%（最低 2G）、每个 Worker 15%（最低 2G，双 Worker 合计 30%）**、Cron 5%（最低 1G）、Frontend 2%（最低 256M）、Redis 8%（最低 512M）；显式配置值优先。以 30G 宿主机为例：API 7.5G、每个 Worker 4.5G、Cron 1.5G、Redis 2.25G、Frontend 512M。K8s 清单默认 API / Worker limit 为 `4Gi`，需按节点规格调整。
+
 | 参数 | 默认值 | 作用与联动 |
 | :--- | :--- | :--- |
 | `WORKER_CAPACITY_MODE` | `auto` | `auto` 按容器规格推导；`fixed` 直接使用 `WORKER_MAX_CONCURRENCY` |
-| `WORKER_MEMORY_LIMIT` | `2g` | Compose `worker-qa` / `worker-dev` 的 `mem_limit`，是 `auto` 模式的 cgroup 输入 |
+| `WORKER_MEMORY_LIMIT` | 动态（最低 `2g`） | Compose `worker-qa` / `worker-dev` 的 `mem_limit`，是 `auto` 模式的 cgroup 输入；`release.sh` 按宿主机内存 15% 动态计算，显式值优先 |
 | `WORKER_MAX_CONCURRENCY` | `500` | 单 Worker 绝对硬上限，任何自动推导结果都不得突破 |
 | `WORKER_FALLBACK_CONCURRENCY` | `20` | 无 cgroup / 无法识别容器规格时的安全回退值 |
 | `WORKER_MIN_CONCURRENCY` | `10` | 容量推导下限（硬上限更小时以硬上限为准） |
