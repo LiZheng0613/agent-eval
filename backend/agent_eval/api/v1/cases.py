@@ -3748,7 +3748,7 @@ async def iter_case_history_rows(
     case: TestCase,
     *,
     include_sandbox: bool,
-    batch_size: int = 500,
+    batch_size: int = 100,
 ):
     """按 id 游标分批产出单用例历史执行行，供 JSONL / Excel 流式导出使用。
 
@@ -3793,9 +3793,12 @@ async def iter_case_history_rows(
         # 整批 ORM 对象只允许待处理队列持有，子批产出后才能逐个回收。
         records = []  # type: ignore[assignment]
         async for rows in chunks:
-            for row in rows:
+            # 逐个释放已产出行引用：消费方处理完一行后，子批列表不再持有重型 dict。
+            for index in range(len(rows)):
+                row = rows[index]
+                rows[index] = None  # type: ignore[call-overload]
                 yield row
-            # 消费方同样要放手：否则下一子批 hydrate 期间上一子批的行仍在内存。
+                row = None
             rows = None
         if is_last_batch:
             return

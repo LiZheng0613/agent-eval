@@ -3044,7 +3044,7 @@ async def iter_task_result_rows(
     task: BatchTask,
     *,
     latest_per_case: bool,
-    batch_size: int = 500,
+    batch_size: int = 100,
     compact: bool = False,
     verdict: str | None = None,
 ):
@@ -3092,9 +3092,12 @@ async def iter_task_result_rows(
         # 整批 ORM 对象只允许待处理队列持有，子批产出后才能逐个回收。
         records = None  # type: ignore[assignment]
         async for rows in chunks:
-            for row in rows:
+            # 逐个释放已产出行引用：消费方处理完一行后，子批列表不再持有重型 dict。
+            for index in range(len(rows)):
+                row = rows[index]
+                rows[index] = None  # type: ignore[call-overload]
                 yield row
-            # 消费方同样要放手：否则下一子批 hydrate 期间上一子批的行仍在内存。
+                row = None
             rows = None
         # 释放本批 ORM 对象（含已回填的重型字段）后再拉取下一批。
         if is_last_batch:

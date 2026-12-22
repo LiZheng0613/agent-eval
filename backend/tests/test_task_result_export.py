@@ -441,6 +441,49 @@ async def test_task_result_rows_hydrates_in_byte_budget_chunks(monkeypatch) -> N
     )
 
 
+async def test_streaming_task_results_workbook_flushes_each_row_before_next(
+    tmp_path, monkeypatch
+) -> None:
+    """Excel 导出逐行落盘，不缓存整批重型行，避免大 Trace 任务内存超限。"""
+    from agent_eval.services.io import streaming_excel
+
+    appended: list[int] = []
+    original_append_row = streaming_excel._append_row
+
+    def tracking_append_row(sheet, columns, values, **kwargs):
+        appended.append(1)
+        return original_append_row(sheet, columns, values, **kwargs)
+
+    monkeypatch.setattr(streaming_excel, "_append_row", tracking_append_row)
+    observed: list[int] = []
+
+    async def rows():
+        baseline = len(appended)
+        for index in range(4):
+            yield _row(
+                execution_id=2000 + index,
+                case_id=index + 1,
+                case_code=f"DEMO-{index + 1:03d}",
+            )
+            observed.append(len(appended) - baseline)
+
+    path = tmp_path / "stream_flush.xlsx"
+    await write_task_results_workbook(
+        str(path),
+        _task(),
+        _metrics(),
+        rows(),
+        environment_name="QA 环境",
+        scope_label="用例最新",
+        exported_by="admin",
+        exported_at=datetime(2026, 1, 2, 11, 0, 0),
+        include_raw=True,
+        total_rows=4,
+    )
+    # 每行写入「用例结果 + 原始明细」两张表后才拉取下一行（旧实现缓存 200 行时这里全为 0）。
+    assert observed == [2, 4, 6, 8]
+
+
 async def test_streaming_task_results_workbook(tmp_path) -> None:
     """大数据量 write-only 导出仍保留核心工作表、列与序号。"""
 

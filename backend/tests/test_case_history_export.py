@@ -335,6 +335,41 @@ async def test_case_history_rows_hydrates_in_byte_budget_chunks(monkeypatch) -> 
     )
 
 
+async def test_streaming_case_history_workbook_flushes_each_row_before_next(
+    tmp_path, monkeypatch
+) -> None:
+    """单用例历史 Excel 导出同样逐行落盘，不缓存整批重型行。"""
+    from agent_eval.services.io import streaming_excel
+
+    appended: list[int] = []
+    original_append_row = streaming_excel._append_row
+
+    def tracking_append_row(sheet, columns, values, **kwargs):
+        appended.append(1)
+        return original_append_row(sheet, columns, values, **kwargs)
+
+    monkeypatch.setattr(streaming_excel, "_append_row", tracking_append_row)
+    observed: list[int] = []
+
+    async def rows():
+        baseline = len(appended)
+        for index in range(4):
+            yield _row(execution_id=1100 + index)
+            observed.append(len(appended) - baseline)
+
+    path = tmp_path / "history_flush.xlsx"
+    await write_case_history_workbook(
+        str(path),
+        _case(),
+        rows(),
+        exported_by="admin",
+        exported_at=datetime(2026, 1, 6, 12, 0, 0),
+        include_sandbox=False,
+        total_rows=4,
+    )
+    assert observed == [1, 2, 3, 4]
+
+
 async def test_streaming_case_history_workbook(tmp_path) -> None:
     async def rows():
         yield _row()

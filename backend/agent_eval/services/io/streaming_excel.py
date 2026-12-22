@@ -128,7 +128,7 @@ def _distribution_text(counter: dict[str, int]) -> str:
     return " · ".join(f"{key} {value}" for key, value in counter.items()) or "—"
 
 
-_ISSUE_SPILL_THRESHOLD = 1000
+_ISSUE_SPILL_THRESHOLD = 200
 
 
 class _IssueSpillStore:
@@ -355,29 +355,25 @@ async def write_task_results_workbook(
     )
     row_count = 0
     try:
-        def _flush_batch(batch: list[dict[str, Any]]) -> None:
+        def _flush_row(row: dict[str, Any]) -> None:
+            """逐行写盘并立即释放重型行对象，避免大 Trace 场景按批驻留内存。"""
             nonlocal row_count
-            for row in batch:
-                row_count += 1
-                accumulator.add(row)
+            row_count += 1
+            accumulator.add(row)
 
-                result_values = _result_key_rows([row])[0]
-                result_values[0] = row_count
-                _append_row(result_sheet, RESULT_KEY_COLUMNS, result_values, hyperlinks=result_links)
-                if raw_sheet is not None:
-                    raw_values = _raw_rows([row])[0]
-                    raw_values[0] = row_count
-                    _append_row(raw_sheet, TASK_RESULT_COLUMNS, raw_values)
+            result_values = _result_key_rows([row])[0]
+            result_values[0] = row_count
+            _append_row(result_sheet, RESULT_KEY_COLUMNS, result_values, hyperlinks=result_links)
+            if raw_sheet is not None:
+                raw_values = _raw_rows([row])[0]
+                raw_values[0] = row_count
+                _append_row(raw_sheet, TASK_RESULT_COLUMNS, raw_values)
 
-        pending: list[dict[str, Any]] = []
+        # 不再按 200 行缓存完整 row dict：单条 Trace 解压后可达数十 MB，
+        # 批量缓存会让内存随「待写行数 × 单行重型 JSON」线性放大直至容器 OOM。
         async for row in rows:
-            pending.append(row)
-            if len(pending) >= 200:
-                batch = pending
-                pending = []
-                await asyncio.to_thread(_flush_batch, batch)
-        if pending:
-            await asyncio.to_thread(_flush_batch, pending)
+            await asyncio.to_thread(_flush_row, row)
+            row = None
 
         # 问题清单按完整集合排序口径流式输出，并恢复「问题归属」下拉校验。
         issue_total = accumulator.issue_total
@@ -457,28 +453,22 @@ async def write_case_history_workbook(
         history_columns = list(CASE_HISTORY_COLUMNS)
         stats_accumulator = CaseHistoryStatsAccumulator()
 
-        def _flush_history_batch(batch: list[dict[str, Any]]) -> None:
+        def _flush_history_row(row: dict[str, Any]) -> None:
+            """逐行写盘并立即释放重型行对象，控制导出峰值内存。"""
             nonlocal row_count
-            for row in batch:
-                row_count += 1
-                stats_accumulator.add(row)
-                # 列顺序与 CASE_HISTORY_COLUMNS 一致；序号由导出位置生成。
-                values = [
-                    index if key == "seq" else row.get(key)
-                    for index, (key, _label, _width) in enumerate(history_columns, start=1)
-                ]
-                values[0] = row_count
-                _append_row(detail, history_columns, values, hyperlinks=links)
+            row_count += 1
+            stats_accumulator.add(row)
+            # 列顺序与 CASE_HISTORY_COLUMNS 一致；序号由导出位置生成。
+            values = [
+                index if key == "seq" else row.get(key)
+                for index, (key, _label, _width) in enumerate(history_columns, start=1)
+            ]
+            values[0] = row_count
+            _append_row(detail, history_columns, values, hyperlinks=links)
 
-        pending: list[dict[str, Any]] = []
         async for row in rows:
-            pending.append(row)
-            if len(pending) >= 200:
-                batch = pending
-                pending = []
-                await asyncio.to_thread(_flush_history_batch, batch)
-        if pending:
-            await asyncio.to_thread(_flush_history_batch, pending)
+            await asyncio.to_thread(_flush_history_row, row)
+            row = None
 
         stats = stats_accumulator.result()
         _append_overview(
