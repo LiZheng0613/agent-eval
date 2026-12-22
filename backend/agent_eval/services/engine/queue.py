@@ -1364,6 +1364,26 @@ async def claim_batch(
             _, _, task_running = await _db_running_counts(
                 db, project_ids=[], env_ids=[], task_ids=sorted(row_task_ids)
             )
+            # 任务级并发预检：候选必须在进入行锁前按任务剩余余量裁剪，避免任务并发已满时
+            # 仍把多余 QUEUED 行软抢占为 RUNNING 再回滚，导致界面瞬时看到超过并发上限的
+            # 执行中记录（以及每次轮询重复写放大）。
+            task_remaining = {
+                tid: max(0, int(limit_) - int(task_running.get(tid, 0)))
+                for tid, limit_ in task_limits.items()
+            }
+            budgeted_candidates: list[tuple[int, int, int | None, int | None]] = []
+            used_by_task: dict[int, int] = {}
+            for item in candidates:
+                task_id = item[2]
+                if task_id is not None and int(task_limits.get(task_id, 0)) > 0:
+                    remaining = int(task_remaining.get(task_id, 0))
+                    if used_by_task.get(task_id, 0) >= remaining:
+                        continue
+                    used_by_task[task_id] = used_by_task.get(task_id, 0) + 1
+                budgeted_candidates.append(item)
+            candidates = budgeted_candidates
+            if not candidates:
+                return []
 
     # ---- 锁外：批量预检控制位（Redis IO 不进入行锁临界区）----
     aborting_tasks = await _prefetch_aborting_tasks(row_task_ids)

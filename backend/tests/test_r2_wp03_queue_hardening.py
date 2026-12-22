@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select, text, update
 
 from agent_eval.core.control_store import ControlStore, control_store
 from agent_eval.db.base import now
@@ -508,6 +509,48 @@ async def test_claim_batch_releases_unclaimed_rows_back_to_queued(monkeypatch: p
                 project = await db.get(Project, fx.project_id)
                 project.max_concurrency = original_limit
                 await db.commit()
+        await fx.teardown()
+
+
+async def test_claim_batch_does_not_soft_claim_beyond_task_concurrency() -> None:
+    """任务并发已满时不得把多余 QUEUED 行先标记 RUNNING 再回滚。"""
+    await _require_db()
+    fx = _Fixture()
+    try:
+        await fx.setup(task_kwargs={"concurrency": 5})
+        for _ in range(5):
+            await fx.add_execution(status="RUNNING")
+        queued = [await fx.add_execution(status="QUEUED") for _ in range(5)]
+        old_started = now() - timedelta(minutes=5)
+        async with open_bypass_session() as db:
+            await db.execute(
+                update(ExecutionRecord)
+                .where(ExecutionRecord.id.in_(queued))
+                .values(started_at=old_started)
+            )
+            await db.commit()
+
+        claims = await queue_module.claim_batch(
+            "r2-task-cap-worker",
+            stage_filter="DEV",
+            limit=10,
+            task_ids=[fx.task_id],
+        )
+        assert claims == []
+        async with open_bypass_session() as db:
+            rows = (
+                (
+                    await db.execute(
+                        select(ExecutionRecord).where(ExecutionRecord.id.in_(queued))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert {str(row.status) for row in rows} == {"QUEUED"}
+        assert all(row.started_at == old_started for row in rows)
+        assert all(row.claimed_by_worker_id is None for row in rows)
+    finally:
         await fx.teardown()
 
 
