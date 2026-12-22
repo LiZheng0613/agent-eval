@@ -150,10 +150,13 @@ from agent_eval.services.io.execution_jsonl import (
 )
 from agent_eval.services.io.multi_round_report import (
     RoundData,
-    build_rounds_xlsx,
+    add_round_summary_row,
     compute_case_stability,
     iter_rounds_jsonl,
+    new_round_summary,
     round_aggregates,
+    slim_round_row,
+    write_rounds_workbook,
 )
 from agent_eval.services.io.streaming_excel import write_task_results_workbook
 from agent_eval.services.storage.hydrate import (
@@ -2960,8 +2963,13 @@ def _build_result_rows(
     rows = enrich_result_rows(rows, borderline_score=settings.report_borderline_score)
     if compact:
         # 多轮聚合只依赖派生字段与少量标量；丢弃轮次 / 裁判 / 快照等大 JSON，
-        # 避免跨轮报表把所有原文一次留在内存。
+        # 避免跨轮报表把所有原文一次留在内存。裁判模型名需在裁剪前提取为标量。
         for row in rows:
+            judges = row.get("judges")
+            if isinstance(judges, list) and judges:
+                first = judges[0]
+                if isinstance(first, dict) and first.get("model_name"):
+                    row["judge_model"] = str(first["model_name"])
             for key in _HEAVY_RESULT_KEYS:
                 row.pop(key, None)
     return rows
@@ -3542,25 +3550,36 @@ async def export_task_rounds(
     case_ids: set[int] = set()
     for chain_index, group in _group_chains(rounds).items():
         for item in group:
-            # 按游标分批收集单轮结果，避免整轮 turns/judges 大 JSON 一次性拉入内存
-            rows = [
-                row
-                async for row in iter_task_result_rows(
-                    db,
-                    item,
-                    latest_per_case=not include_attempts,
-                    # JSONL 汇总阶段仅取聚合所需字段，随后的流式输出按游标输出完整不裁剪 JSON 行
-                    compact=format == "jsonl",
-                )
-            ]
-            if not rows and item.status in ("PENDING", "RUNNING"):
+            # 流式汇总单轮结果：只保留聚合 / 稳定性所需的精简最新行与全量统计，
+            # 不再把整轮 turns/judges 大 JSON 列表驻留内存。
+            summary = new_round_summary()
+            latest_by_case: dict[int, dict[str, Any]] = {}
+            row_count = 0
+            async for row in iter_task_result_rows(
+                None,
+                item,
+                latest_per_case=not include_attempts,
+                compact=True,
+            ):
+                row_count += 1
+                add_round_summary_row(summary, row)
+                case_id = row.get("case_id")
+                if case_id is not None:
+                    cid = int(case_id)
+                    current = latest_by_case.get(cid)
+                    if current is None or (row.get("attempt_no") or 0) >= (
+                        current.get("attempt_no") or 0
+                    ):
+                        latest_by_case[cid] = slim_round_row(row)
+            if row_count == 0 and item.status in ("PENDING", "RUNNING"):
                 continue  # 尚未产生结果的轮次不进入报表
-            case_ids.update(row["case_id"] for row in rows if row.get("case_id") is not None)
+            case_ids.update(int(cid) for cid in summary["case_ids"])
             round_data.append(
                 RoundData(
                     task=item,
                     metrics=await compute_task_metrics(db, item),
-                    rows=rows,
+                    rows=list(latest_by_case.values()),
+                    summary=summary,
                     chain_index=chain_index,
                     round_seq=len(round_data) + 1,
                 )
@@ -3578,28 +3597,28 @@ async def export_task_rounds(
     history_rates = await _case_history_rates(
         db, case_ids, limit=settings.report_near_history_count
     )
+    aggregates = round_aggregates(round_data)
+    stabilities = compute_case_stability(
+        round_data, borderline_score=settings.report_borderline_score
+    )
     filename_part = (
         f"task_{_safe_filename_part(root.code)}_rounds_"
         f"{exported_at:%Y%m%d_%H%M%S}"
     )
+
+    async def round_rows():
+        for rd in round_data:
+            async for row in iter_task_result_rows(
+                None,
+                rd.task,
+                latest_per_case=not include_attempts,
+            ):
+                yield rd, row
+
+    # 提前剥离已加载对象并释放请求级事务，避免慢下载 / 生成期间长时间占用连接池。
+    db.expunge_all()
+    await db.rollback()
     if format == "jsonl":
-        aggregates = round_aggregates(round_data)
-        stabilities = compute_case_stability(
-            round_data, borderline_score=settings.report_borderline_score
-        )
-        # 提前剥离已加载对象并释放请求级事务，避免慢下载长时间占用连接池。
-        db.expunge_all()
-        await db.rollback()
-
-        async def round_rows():
-            for rd in round_data:
-                async for row in iter_task_result_rows(
-                    None,
-                    rd.task,
-                    latest_per_case=not include_attempts,
-                ):
-                    yield rd, row
-
         return StreamingResponse(
             iter_rounds_jsonl(
                 root,
@@ -3619,28 +3638,35 @@ async def export_task_rounds(
             },
         )
 
-    db.expunge_all()
-    await db.rollback()
-    content = await asyncio.to_thread(
-        build_rounds_xlsx,
-        root,
-        round_data,
-        environment_name=environment_name,
-        scope_label=scope_label,
-        exported_by=operator,
-        exported_at=exported_at,
-        include_raw=include_raw,
-        base_url=settings.report_base_url,
-        borderline_score=settings.report_borderline_score,
-        history_rates=history_rates,
-    )
-    return Response(
-        content=content,
+    fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    try:
+        await write_rounds_workbook(
+            temp_path,
+            root,
+            round_data,
+            aggregates,
+            stabilities,
+            row_stream=round_rows() if include_raw else None,
+            environment_name=environment_name,
+            scope_label=scope_label,
+            exported_by=operator,
+            exported_at=exported_at,
+            include_raw=include_raw,
+            base_url=settings.report_base_url,
+            borderline_score=settings.report_borderline_score,
+            history_rates=history_rates,
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_path)
+        raise
+    return FileResponse(
+        temp_path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename_part}.xlsx"',
-            "Access-Control-Expose-Headers": "Content-Disposition",
-        },
+        filename=f"{filename_part}.xlsx",
+        headers={"Access-Control-Expose-Headers": "Content-Disposition"},
+        background=BackgroundTask(os.unlink, temp_path),
     )
 
 

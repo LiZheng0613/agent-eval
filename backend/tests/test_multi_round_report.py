@@ -15,10 +15,15 @@ from agent_eval.services.io.multi_round_report import (
     ROUNDS_JSONL_SCHEMA_NAME,
     ROUNDS_JSONL_SCHEMA_VERSION,
     RoundData,
+    add_round_summary_row,
     build_rounds_jsonl,
     build_rounds_xlsx,
     compute_case_stability,
+    new_round_summary,
+    plan_overview_sections,
     round_aggregates,
+    slim_round_row,
+    write_rounds_workbook,
 )
 
 
@@ -382,6 +387,119 @@ def test_build_rounds_xlsx_without_raw_and_links() -> None:
 def test_build_rounds_xlsx_empty_rounds_raises() -> None:
     with pytest.raises(ValueError):
         build_rounds_xlsx(_plan(), [])
+
+
+async def test_write_rounds_workbook_streams_and_matches_build(tmp_path) -> None:
+    """流式多轮工作簿：write-only 逐行写盘，结构与统计与内存版一致。"""
+    rounds = _rounds(judge_templates=(4, 5, 5))
+    aggregates = round_aggregates(rounds)
+    stabilities = compute_case_stability(rounds)
+    exported_at = datetime(2026, 1, 2, 12, 0, 0)
+
+    async def row_stream():
+        for rd in rounds:
+            for row in rd.rows:
+                yield rd, row
+
+    path = tmp_path / "rounds_stream.xlsx"
+    await write_rounds_workbook(
+        str(path),
+        _plan(),
+        rounds,
+        aggregates,
+        stabilities,
+        row_stream=row_stream(),
+        environment_name="QA 环境",
+        scope_label="最近一次轮次链（round_scope=latest）",
+        exported_by="admin",
+        exported_at=exported_at,
+        include_raw=True,
+        base_url="http://localhost:5173",
+        history_rates={2: "70%（7/10）"},
+    )
+    workbook = load_workbook(path)
+    assert workbook.sheetnames == [
+        "综合概览",
+        "轮次对比",
+        "跨轮问题清单",
+        "用例稳定性",
+        "多轮用例明细",
+        "口径说明",
+        "原始明细",
+    ]
+    overview = workbook["综合概览"]
+    overview_map = {
+        overview.cell(row=r, column=1).value: overview.cell(row=r, column=2).value
+        for r in range(1, overview.max_row + 1)
+    }
+    assert overview_map["计划编号"] == "PLAN-001"
+    assert overview_map["轮次总数"] == 3
+    assert overview_map["明细行数"] == 9
+    assert overview_map["跨轮总通过率(%)"] == 55.6
+    assert workbook["轮次对比"].max_row == 4
+    assert workbook["跨轮问题清单"].max_row == 3
+    assert workbook["用例稳定性"].max_row == 4
+    assert workbook["多轮用例明细"].max_row == 10
+    assert workbook["原始明细"].max_row == 10
+    assert list(workbook["跨轮问题清单"].data_validations.dataValidation)
+
+
+def test_round_summary_path_matches_full_rows() -> None:
+    """API 流式汇总（精简最新行 + summary）与全量行计算口径一致。"""
+    full_rounds = _rounds()
+    streamed_rounds: list[RoundData] = []
+    for rd in full_rounds:
+        summary = new_round_summary()
+        latest: dict[int, dict[str, object]] = {}
+        for row in rd.rows:
+            add_round_summary_row(summary, row)
+            case_id = int(row["case_id"])
+            current = latest.get(case_id)
+            if current is None or (row.get("attempt_no") or 0) >= (
+                current.get("attempt_no") or 0
+            ):
+                latest[case_id] = slim_round_row(row)
+        streamed_rounds.append(
+            RoundData(
+                task=rd.task,
+                metrics=rd.metrics,
+                rows=list(latest.values()),
+                summary=summary,
+                chain_index=rd.chain_index,
+                round_seq=rd.round_seq,
+            )
+        )
+    assert round_aggregates(streamed_rounds) == round_aggregates(full_rounds)
+    full_stabilities = compute_case_stability(full_rounds)
+    streamed_stabilities = compute_case_stability(streamed_rounds)
+    assert [s.to_dict() for s in streamed_stabilities] == [
+        s.to_dict() for s in full_stabilities
+    ]
+    sections = plan_overview_sections(
+        _plan(),
+        streamed_rounds,
+        round_aggregates(streamed_rounds),
+        streamed_stabilities,
+        environment_name="QA 环境",
+        scope_label="最近一次轮次链",
+        exported_by="admin",
+        exported_at=datetime(2026, 1, 2, 12, 0, 0),
+        include_raw=False,
+        history_rates=None,
+    )
+    full_sections = plan_overview_sections(
+        _plan(),
+        full_rounds,
+        round_aggregates(full_rounds),
+        full_stabilities,
+        environment_name="QA 环境",
+        scope_label="最近一次轮次链",
+        exported_by="admin",
+        exported_at=datetime(2026, 1, 2, 12, 0, 0),
+        include_raw=False,
+        history_rates=None,
+    )
+    assert sections == full_sections
 
 
 # ---------------------------------------------------------------- JSONL

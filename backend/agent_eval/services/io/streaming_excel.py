@@ -97,12 +97,18 @@ def _append_row(
     values: list[Any],
     *,
     hyperlinks: dict[str, Callable[[Any], str]] | None = None,
+    color_headers: set[str] | None = None,
 ) -> None:
     cells: list[WriteOnlyCell] = []
+    color_set = (
+        color_headers
+        if color_headers is not None
+        else {"执行状态", "是否通过", "风险类型"}
+    )
     for index, (_key, label, _width) in enumerate(columns):
         value = values[index] if index < len(values) else None
         fill = None
-        if label in {"执行状态", "是否通过", "风险类型"} and isinstance(value, str):
+        if label in color_set and isinstance(value, str):
             fill = STATUS_FILLS.get(value)
             if fill is None and value.startswith(("幸运通过", "压线通过")):
                 fill = STATUS_FILLS.get("幸运通过")

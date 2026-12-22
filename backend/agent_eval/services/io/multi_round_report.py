@@ -21,9 +21,11 @@ row 行不截断，完整保留轮次轨迹等大字段。
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import statistics
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from io import BytesIO
@@ -79,6 +81,8 @@ class RoundData:
     task: BatchTask
     metrics: TaskMetrics
     rows: list[dict[str, Any]]
+    # 流式导出时 rows 只保留每用例最新一次尝试的精简行；全量行统计在此汇总。
+    summary: dict[str, Any] = field(default_factory=dict)
     # 第几次触发产生的轮次链（同一计划周期触发会形成多条链）。
     chain_index: int = 1
     # 全局轮次序号（按链与链内顺序编号，从 1 开始）。
@@ -90,12 +94,166 @@ class RoundData:
 
     @property
     def case_ids(self) -> set[int]:
+        if "case_ids" in self.summary:
+            return {int(case_id) for case_id in self.summary.get("case_ids") or []}
         return {row["case_id"] for row in self.rows if row.get("case_id") is not None}
 
     @property
     def task_case_ids(self) -> set[int]:
         """该轮任务的用例范围（用例在范围内但无记录 → 缺失轮次）。"""
         return {int(case_id) for case_id in (self.task.case_ids or [])}
+
+
+#: 多轮聚合 / 稳定性 / 问题清单所需的精简行字段（不含 turns / judges 等重型 JSON）。
+_SLIM_ROUND_ROW_KEYS: tuple[str, ...] = (
+    "execution_id",
+    "trace_uid",
+    "trace_expired",
+    "case_id",
+    "case_code",
+    "case_name",
+    "case_type",
+    "priority",
+    "tags",
+    "owner",
+    "case_version",
+    "status",
+    "status_code",
+    "pass_flag",
+    "total_score",
+    "attempt_no",
+    "attempt_count",
+    "error_kind",
+    "root_cause",
+    "manual_issue_type",
+    "manual_root_cause",
+    "manual_note",
+    "marked_by",
+    "marked_at",
+    "lucky_pass",
+    "turns_used",
+    "max_turns",
+    "latency_ms",
+    "ttft_ms",
+    "simulator_tokens",
+    "judge_tokens",
+    "total_tokens",
+    "simulator_template_version",
+    "judge_template_version",
+    "grader_version",
+    "environment_name",
+    "expected_answer",
+    "final_answer",
+    "error_message",
+    "judge_notes",
+    "judge_conclusion",
+    "error_tags",
+    "fact_hit",
+    "fact_miss",
+    "rule_failures",
+    "diag_summary",
+    "sql_excerpt",
+    "last_qa",
+    "fact_missed",
+    "rule_failed",
+    "suggest_action",
+    "self_check_status_code",
+    "self_check_conclusion",
+    "judge_model",
+)
+
+
+def slim_round_row(row: dict[str, Any]) -> dict[str, Any]:
+    """从完整导出行提取多轮聚合所需精简字段，避免全量重型 JSON 驻留内存。"""
+    return {key: row.get(key) for key in _SLIM_ROUND_ROW_KEYS}
+
+
+def new_round_summary() -> dict[str, Any]:
+    return {
+        "total_rows": 0,
+        "case_ids": set(),
+        "versions": set(),
+        "simulator_template_version": None,
+        "judge_template_version": None,
+        "grader_version": None,
+        "judge_model": None,
+        "environment_name": None,
+        "root_cause_counts": {},
+        "error_tag_counts": {},
+        "band_low": 0,
+        "band_mid": 0,
+        "band_high": 0,
+        "score_missing": 0,
+        "self_check_done": 0,
+    }
+
+
+def add_round_summary_row(summary: dict[str, Any], row: dict[str, Any]) -> None:
+    """流式累加单轮统计（供计划级概览使用，不保留全量行）。"""
+    summary["total_rows"] = int(summary.get("total_rows") or 0) + 1
+    case_id = row.get("case_id")
+    if case_id is not None:
+        summary["case_ids"].add(int(case_id))
+    version = row.get("case_version")
+    if version is not None:
+        summary["versions"].add(version)
+    for key in (
+        "simulator_template_version",
+        "judge_template_version",
+        "grader_version",
+        "environment_name",
+    ):
+        if summary.get(key) in (None, "") and row.get(key) not in (None, ""):
+            summary[key] = row.get(key)
+    if not summary.get("judge_model"):
+        model = row.get("judge_model")
+        if model:
+            summary["judge_model"] = str(model)
+        else:
+            judges = row.get("judges")
+            if isinstance(judges, list) and judges:
+                first = judges[0]
+                if isinstance(first, dict) and first.get("model_name"):
+                    summary["judge_model"] = str(first["model_name"])
+    status_code = str(row.get("status_code") or "")
+    if status_code != "PASS":
+        root_cause = row.get("root_cause")
+        if root_cause not in (None, "", "否"):
+            text = (
+                ROOT_CAUSE_LABELS.get(str(root_cause), str(root_cause))
+                if isinstance(root_cause, str)
+                else str(root_cause)
+            )
+            counts = summary["root_cause_counts"]
+            counts[text] = counts.get(text, 0) + 1
+        tags = summary["error_tag_counts"]
+        for tag in str(row.get("error_tags") or "").split("、"):
+            text = tag.strip()
+            if text:
+                tags[text] = tags.get(text, 0) + 1
+    score = _round_score(row)
+    if score is None:
+        summary["score_missing"] = int(summary.get("score_missing") or 0) + 1
+    elif score < 60:
+        summary["band_low"] = int(summary.get("band_low") or 0) + 1
+    elif score < 80:
+        summary["band_mid"] = int(summary.get("band_mid") or 0) + 1
+    else:
+        summary["band_high"] = int(summary.get("band_high") or 0) + 1
+    if row.get("self_check_status_code") == "DONE":
+        summary["self_check_done"] = int(summary.get("self_check_done") or 0) + 1
+
+
+def _round_first_value(rd: RoundData, key: str) -> Any:
+    if rd.summary:
+        return rd.summary.get(key)
+    return first_value(rd.rows, key)
+
+
+def _round_judge_model(rd: RoundData) -> str | None:
+    if rd.summary:
+        return rd.summary.get("judge_model")
+    return judge_model_name(rd.rows)
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -172,11 +330,11 @@ def round_aggregates(rounds: list[RoundData]) -> list[dict[str, Any]]:
             "code": rd.task.code,
             "name": rd.task.name,
             "status": status_label(rd.task.status) or rd.task.status,
-            "sim_template": first_value(rd.rows, "simulator_template_version"),
-            "judge_template": first_value(rd.rows, "judge_template_version"),
-            "grader_version": first_value(rd.rows, "grader_version"),
-            "judge_model": judge_model_name(rd.rows),
-            "environment_name": first_value(rd.rows, "environment_name"),
+            "sim_template": _round_first_value(rd, "simulator_template_version"),
+            "judge_template": _round_first_value(rd, "judge_template_version"),
+            "grader_version": _round_first_value(rd, "grader_version"),
+            "judge_model": _round_judge_model(rd),
+            "environment_name": _round_first_value(rd, "environment_name"),
             "case_count": len(rows),
             "started_at": format_datetime(rd.task.started_at),
             "finished_at": format_datetime(rd.task.finished_at),
@@ -629,11 +787,11 @@ def config_consistency(rounds: list[RoundData]) -> list[tuple[str, str]]:
     """轮次间模板 / 判分器 / 模型 / 环境 / 用例集 / 用例版本一致性。"""
     if not rounds:
         return []
-    sim_values = [first_value(rd.rows, "simulator_template_version") for rd in rounds]
-    judge_values = [first_value(rd.rows, "judge_template_version") for rd in rounds]
-    grader_values = [first_value(rd.rows, "grader_version") for rd in rounds]
-    model_values = [judge_model_name(rd.rows) for rd in rounds]
-    env_values = [first_value(rd.rows, "environment_name") for rd in rounds]
+    sim_values = [_round_first_value(rd, "simulator_template_version") for rd in rounds]
+    judge_values = [_round_first_value(rd, "judge_template_version") for rd in rounds]
+    grader_values = [_round_first_value(rd, "grader_version") for rd in rounds]
+    model_values = [_round_judge_model(rd) for rd in rounds]
+    env_values = [_round_first_value(rd, "environment_name") for rd in rounds]
     case_sets = [(rd.task_case_ids or rd.case_ids) for rd in rounds]
     lines = [
         _consistency_text("模拟器模板", sim_values),
@@ -649,7 +807,11 @@ def config_consistency(rounds: list[RoundData]) -> list[tuple[str, str]]:
     )
     changed_versions = 0
     for rd in rounds:
-        versions = {row.get("case_version") for row in rd.rows}
+        versions = (
+            set(rd.summary.get("versions") or [])
+            if rd.summary
+            else {row.get("case_version") for row in rd.rows}
+        )
         if len(versions) > 1:
             changed_versions += 1
     lines.append(
@@ -798,13 +960,12 @@ def round_compare_rows(aggregates: list[dict[str, Any]]) -> list[list[Any]]:
     return rows
 
 
-def cross_issue_rows(
+def iter_cross_issue_rows(
     stabilities: list[CaseStability],
     *,
     history_rates: dict[int, str] | None = None,
-) -> list[list[Any]]:
+) -> Iterator[list[Any]]:
     history = history_rates or {}
-    rows: list[list[Any]] = []
     candidates = [
         stability
         for stability in stabilities
@@ -818,61 +979,65 @@ def cross_issue_rows(
             str(item.case_code),
         )
     )
-    for stability in candidates:
+    for index, stability in enumerate(candidates, start=1):
         failure = stability.last_failure or {}
-        rows.append(
-            [
-                len(rows) + 1,
-                stability.priority,
-                stability.case_code,
-                stability.case_name,
-                stability.case_type,
-                stability.tags,
-                stability.owner,
-                stability.risk_type or stability.level,
-                stability.fail_rounds_text,
-                f"{stability.measured}/{stability.passed}",
-                round(stability.rate, 1) if stability.rate is not None else None,
-                stability.root_rounds_text,
-                stability.top_tags,
-                failure.get("manual_issue_type"),
-                failure.get("manual_root_cause"),
-                failure.get("manual_note"),
-                failure.get("marked_by"),
-                failure.get("marked_at"),
-                (
-                    f"第 {stability.last_failure_round} 轮"
-                    if stability.last_failure_round
-                    else "—"
-                ),
-                failure.get("judge_conclusion"),
-                failure.get("expected_answer"),
-                failure.get("final_answer") or "（无有效回复）",
-                failure.get("fact_miss"),
-                failure.get("diag_summary"),
-                failure.get("sql_excerpt"),
-                failure.get("last_qa"),
-                failure.get("self_check_conclusion"),
-                history.get(stability.case_id),
-                failure.get("suggest_action"),
-                dispose_suggestion(stability),
-                failure.get("execution_id"),
-                failure.get("trace_uid"),
-                None,
-                None,
-                None,
-                None,
-            ]
-        )
-    return rows
+        yield [
+            index,
+            stability.priority,
+            stability.case_code,
+            stability.case_name,
+            stability.case_type,
+            stability.tags,
+            stability.owner,
+            stability.risk_type or stability.level,
+            stability.fail_rounds_text,
+            f"{stability.measured}/{stability.passed}",
+            round(stability.rate, 1) if stability.rate is not None else None,
+            stability.root_rounds_text,
+            stability.top_tags,
+            failure.get("manual_issue_type"),
+            failure.get("manual_root_cause"),
+            failure.get("manual_note"),
+            failure.get("marked_by"),
+            failure.get("marked_at"),
+            (
+                f"第 {stability.last_failure_round} 轮"
+                if stability.last_failure_round
+                else "—"
+            ),
+            failure.get("judge_conclusion"),
+            failure.get("expected_answer"),
+            failure.get("final_answer") or "（无有效回复）",
+            failure.get("fact_miss"),
+            failure.get("diag_summary"),
+            failure.get("sql_excerpt"),
+            failure.get("last_qa"),
+            failure.get("self_check_conclusion"),
+            history.get(stability.case_id),
+            failure.get("suggest_action"),
+            dispose_suggestion(stability),
+            failure.get("execution_id"),
+            failure.get("trace_uid"),
+            None,
+            None,
+            None,
+            None,
+        ]
 
 
-def stability_rows(
+def cross_issue_rows(
+    stabilities: list[CaseStability],
+    *,
+    history_rates: dict[int, str] | None = None,
+) -> list[list[Any]]:
+    return list(iter_cross_issue_rows(stabilities, history_rates=history_rates))
+
+
+def iter_stability_rows(
     stabilities: list[CaseStability],
     *,
     round_count: int,
-) -> list[list[Any]]:
-    rows: list[list[Any]] = []
+) -> Iterator[list[Any]]:
     for stability in stabilities:
         row: list[Any] = [
             stability.case_id,
@@ -933,48 +1098,55 @@ def stability_rows(
                 failure.get("trace_uid") if failure else None,
             ]
         )
-        rows.append(row)
-    return rows
+        yield row
 
 
-def detail_rows(rounds: list[RoundData]) -> list[list[Any]]:
-    rows: list[list[Any]] = []
+def stability_rows(
+    stabilities: list[CaseStability],
+    *,
+    round_count: int,
+) -> list[list[Any]]:
+    return list(iter_stability_rows(stabilities, round_count=round_count))
+
+
+def iter_detail_rows(rounds: list[RoundData]) -> Iterator[list[Any]]:
     for rd in rounds:
         latest = _latest_row_per_case(rd.rows)
         ordered = sorted(latest.values(), key=lambda row: str(row.get("case_code") or ""))
         for row in ordered:
-            rows.append(
-                [
-                    rd.round_seq,
-                    rd.chain_label,
-                    rd.task.code,
-                    row.get("case_code"),
-                    row.get("case_name"),
-                    row.get("case_type"),
-                    row.get("priority"),
-                    row.get("status"),
-                    row.get("pass_flag"),
-                    row.get("total_score"),
-                    row.get("root_cause"),
-                    row.get("manual_issue_type"),
-                    row.get("manual_root_cause"),
-                    row.get("manual_note"),
-                    row.get("marked_by"),
-                    row.get("marked_at"),
-                    row.get("error_tags"),
-                    row.get("judge_conclusion"),
-                    row.get("turns_used"),
-                    row.get("latency_ms"),
-                    row.get("total_tokens"),
-                    row.get("final_answer"),
-                    row.get("self_check_conclusion"),
-                    row.get("suggest_action"),
-                    row.get("execution_id"),
-                    row.get("trace_uid"),
-                    row.get("trace_expired"),
-                ]
-            )
-    return rows
+            yield [
+                rd.round_seq,
+                rd.chain_label,
+                rd.task.code,
+                row.get("case_code"),
+                row.get("case_name"),
+                row.get("case_type"),
+                row.get("priority"),
+                row.get("status"),
+                row.get("pass_flag"),
+                row.get("total_score"),
+                row.get("root_cause"),
+                row.get("manual_issue_type"),
+                row.get("manual_root_cause"),
+                row.get("manual_note"),
+                row.get("marked_by"),
+                row.get("marked_at"),
+                row.get("error_tags"),
+                row.get("judge_conclusion"),
+                row.get("turns_used"),
+                row.get("latency_ms"),
+                row.get("total_tokens"),
+                row.get("final_answer"),
+                row.get("self_check_conclusion"),
+                row.get("suggest_action"),
+                row.get("execution_id"),
+                row.get("trace_uid"),
+                row.get("trace_expired"),
+            ]
+
+
+def detail_rows(rounds: list[RoundData]) -> list[list[Any]]:
+    return list(iter_detail_rows(rounds))
 
 
 def raw_rows(rounds: list[RoundData]) -> list[list[Any]]:
@@ -1006,7 +1178,46 @@ def plan_overview_sections(
     history_rates: dict[int, str] | None,
 ) -> list[tuple[str, list[tuple[str, Any]]]]:
     total_rounds = len(rounds)
-    total_rows = sum(len(rd.rows) for rd in rounds)
+    streamed_summary = bool(rounds) and all(rd.summary for rd in rounds)
+    if streamed_summary:
+        total_rows = sum(int(rd.summary.get("total_rows") or 0) for rd in rounds)
+        root_counts: dict[str, int] = {}
+        tag_counts: dict[str, int] = {}
+        for rd in rounds:
+            for key, count in (rd.summary.get("root_cause_counts") or {}).items():
+                root_counts[key] = root_counts.get(key, 0) + int(count)
+            for key, count in (rd.summary.get("error_tag_counts") or {}).items():
+                tag_counts[key] = tag_counts.get(key, 0) + int(count)
+        root_cause_distribution = (
+            " · ".join(f"{key} {value}" for key, value in root_counts.items()) or "—"
+        )
+        top_tags_text = (
+            "、".join(
+                f"{tag} ×{count}"
+                for tag, count in sorted(tag_counts.items(), key=lambda kv: -kv[1])[:3]
+            )
+            or "—"
+        )
+        band_low = sum(int(rd.summary.get("band_low") or 0) for rd in rounds)
+        band_mid = sum(int(rd.summary.get("band_mid") or 0) for rd in rounds)
+        band_high = sum(int(rd.summary.get("band_high") or 0) for rd in rounds)
+        score_missing = sum(int(rd.summary.get("score_missing") or 0) for rd in rounds)
+        self_check_done = sum(int(rd.summary.get("self_check_done") or 0) for rd in rounds)
+    else:
+        total_rows = sum(len(rd.rows) for rd in rounds)
+        all_rows = [row for rd in rounds for row in rd.rows]
+        scores = [score for score in (_round_score(r) for r in all_rows) if score is not None]
+        band_low = sum(1 for s in scores if s < 60)
+        band_mid = sum(1 for s in scores if 60 <= s < 80)
+        band_high = sum(1 for s in scores if s >= 80)
+        score_missing = total_rows - len(scores)
+        self_check_done = sum(
+            1 for r in all_rows if r.get("self_check_status_code") == "DONE"
+        )
+        root_cause_distribution = distribution_text(
+            all_rows, "root_cause", ROOT_CAUSE_LABELS
+        )
+        top_tags_text = _top_tags_text(all_rows)
     measured_total = sum(aggregate["measured"] for aggregate in aggregates)
     passed_total = sum(aggregate["pass_count"] for aggregate in aggregates)
     overall_rate = (
@@ -1034,14 +1245,6 @@ def plan_overview_sections(
         round(pass_pow_k_count / len(measured_cases) * 100, 1) if measured_cases else None
     )
 
-    all_rows = [row for rd in rounds for row in rd.rows]
-    scores = [score for score in (_round_score(r) for r in all_rows) if score is not None]
-    band_low = sum(1 for s in scores if s < 60)
-    band_mid = sum(1 for s in scores if 60 <= s < 80)
-    band_high = sum(1 for s in scores if s >= 80)
-    self_check_done = sum(
-        1 for r in all_rows if r.get("self_check_status_code") == "DONE"
-    )
     completed_rounds = sum(
         1 for rd in rounds if rd.task.status == "COMPLETED"
     )
@@ -1163,15 +1366,15 @@ def plan_overview_sections(
         (
             "失败画像（跨轮汇总）",
             [
-                ("失败根因分布", distribution_text(all_rows, "root_cause", ROOT_CAUSE_LABELS)),
+                ("失败根因分布", root_cause_distribution),
                 (
                     "错误标签 Top3",
-                    _top_tags_text(all_rows),
+                    top_tags_text,
                 ),
                 (
                     "分数带分布",
                     f"<60 分 {band_low} 次 · 60~80 分 {band_mid} 次 · ≥80 分 {band_high} 次"
-                    f"（另 {total_rows - len(scores)} 次无分数）",
+                    f"（另 {score_missing} 次无分数）",
                 ),
                 (
                     "追问自检统计",
@@ -1337,6 +1540,173 @@ def build_rounds_xlsx(
     buffer = BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
+
+
+async def write_rounds_workbook(
+    path: str,
+    plan: BatchTask,
+    rounds: list[RoundData],
+    aggregates: list[dict[str, Any]],
+    stabilities: list[CaseStability],
+    *,
+    row_stream: AsyncIterator[tuple[RoundData, dict[str, Any]]] | None = None,
+    environment_name: str | None = None,
+    scope_label: str = "最近一次轮次链",
+    exported_by: str | None = None,
+    exported_at: datetime | None = None,
+    include_raw: bool = False,
+    base_url: str = "",
+    borderline_score: float = 70.0,
+    history_rates: dict[int, str] | None = None,
+) -> None:
+    """流式写入多轮报表工作簿（write-only + 磁盘临时文件，避免整本驻留内存）。"""
+    if not rounds:
+        raise ValueError("rounds 不能为空")
+    exported_at = exported_at or datetime.now()
+    from agent_eval.services.io.streaming_excel import (
+        _append_overview,
+        _append_row,
+        _write_header,
+    )
+
+    workbook = Workbook(write_only=True)
+    try:
+        overview = workbook.create_sheet("综合概览")
+        compare_sheet = workbook.create_sheet("轮次对比")
+        issue_sheet = workbook.create_sheet("跨轮问题清单")
+        stability_sheet = workbook.create_sheet("用例稳定性")
+        detail_sheet = workbook.create_sheet("多轮用例明细")
+        notes_sheet = workbook.create_sheet("口径说明")
+        raw_sheet = workbook.create_sheet("原始明细") if include_raw else None
+
+        _append_overview(
+            overview,
+            plan_overview_sections(
+                plan,
+                rounds,
+                aggregates,
+                stabilities,
+                environment_name=environment_name,
+                scope_label=scope_label,
+                exported_by=exported_by,
+                exported_at=exported_at,
+                include_raw=include_raw,
+                history_rates=history_rates,
+            ),
+        )
+
+        compare_columns = _triple(ROUND_COMPARE_COLUMNS)
+        _write_header(compare_sheet, compare_columns)
+        for row in round_compare_rows(aggregates):
+            _append_row(
+                compare_sheet,
+                compare_columns,
+                row,
+                color_headers={"趋势判定"},
+            )
+
+        issue_columns = _triple(CROSS_ISSUE_COLUMNS)
+        _write_header(issue_sheet, issue_columns)
+        issue_links = (
+            {
+                "最近失败执行号": exec_url_builder(base_url),
+                "最近失败 Trace UID": trace_url_builder(base_url),
+            }
+            if base_url
+            else None
+        )
+        issue_count = 0
+        for row in iter_cross_issue_rows(stabilities, history_rates=history_rates):
+            issue_count += 1
+            _append_row(
+                issue_sheet,
+                issue_columns,
+                row,
+                hyperlinks=issue_links,
+                color_headers={"风险类型"},
+            )
+        apply_dropdown(
+            issue_sheet,
+            issue_columns,
+            issue_count,
+            "问题归属",
+            OWNERSHIP_OPTIONS,
+        )
+
+        columns = stability_columns(len(rounds))
+        _write_header(stability_sheet, columns)
+        dynamic = min(len(rounds), MAX_DYNAMIC_ROUND_COLUMNS)
+        stability_color_headers = {
+            "稳定性分级",
+            "执行期间用例变更",
+            *(f"第 {index} 轮状态" for index in range(1, dynamic + 1)),
+        }
+        for row in iter_stability_rows(stabilities, round_count=len(rounds)):
+            _append_row(
+                stability_sheet,
+                columns,
+                row,
+                hyperlinks=issue_links,
+                color_headers=stability_color_headers,
+            )
+
+        detail_columns = _triple(DETAIL_COLUMNS)
+        _write_header(detail_sheet, detail_columns)
+        detail_links = (
+            {
+                "执行号": exec_url_builder(base_url),
+                "Trace UID": trace_url_builder(base_url),
+            }
+            if base_url
+            else None
+        )
+        for row in iter_detail_rows(rounds):
+            _append_row(
+                detail_sheet,
+                detail_columns,
+                row,
+                hyperlinks=detail_links,
+                color_headers={"执行状态", "是否通过"},
+            )
+
+        _append_overview(notes_sheet, CALIBRATION_SECTIONS)
+
+        if raw_sheet is not None:
+            raw_columns = [
+                ("全局轮次", "全局轮次", 8),
+                ("批次编号", "批次编号", 21),
+                *TASK_RESULT_COLUMNS,
+            ]
+            _write_header(raw_sheet, raw_columns)
+            sequence = 0
+
+            def _write_raw_row(rd: RoundData, row: dict[str, Any]) -> None:
+                nonlocal sequence
+                sequence += 1
+                values = [
+                    sequence if key == "seq" else row.get(key)
+                    for key, _label, _width in TASK_RESULT_COLUMNS
+                ]
+                _append_row(
+                    raw_sheet,
+                    raw_columns,
+                    [rd.round_seq, rd.task.code, *values],
+                    color_headers={"执行状态", "是否通过"},
+                )
+
+            if row_stream is not None:
+                async for rd, row in row_stream:
+                    await asyncio.to_thread(_write_raw_row, rd, row)
+                    row = None
+            else:
+                for rd in rounds:
+                    for row in rd.rows:
+                        _write_raw_row(rd, row)
+
+        await asyncio.to_thread(workbook.save, path)
+    finally:
+        with contextlib.suppress(Exception):
+            workbook.close()
 
 
 def _round_row_record(rd: RoundData, row: dict[str, Any], index: int) -> dict[str, Any]:

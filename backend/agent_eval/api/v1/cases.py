@@ -146,8 +146,9 @@ from agent_eval.services.io.excel import (
     CUSTOM_FIELD_DISABLED_SUFFIX,
     EXCEL_COLUMNS,
     MAX_CASE_EXPORT_ROWS,
+    append_cases_export_rows,
     assert_import_row_count,
-    export_cases_xlsx,
+    create_cases_export_workbook,
     parse_excel,
 )
 from agent_eval.services.io.execution_excel import (
@@ -1177,32 +1178,55 @@ async def export_cases(
             raise ValidationError(f"ids 参数包含非法编号: {', '.join(invalid[:5])}")
         id_list = [int(item) for item in parts]
         conditions.append(TestCase.id.in_(id_list))
-    cases = (
-        await db.execute(
-            select(TestCase)
+    # 流式导出：先做轻量计数与筛选元数据预取，再按 id 游标分批加载完整用例并逐批写入
+    # write-only 临时文件，避免一次性加载全量 ORM / 行 / xlsx 字节导致内存峰值。
+    base_conditions = list(conditions)
+    total_cases = int(
+        await db.scalar(
+            select(func.count())
             .select_from(TestCase)
             .outerjoin(stat, join_condition)
-            .where(*conditions)
-            .order_by(TestCase.id.asc())
+            .where(*base_conditions)
         )
-    ).scalars().all()
+        or 0
+    )
     # AUDIT-048：导出前先做行数上限校验，超限返回 422 并提示增加筛选条件。
-    if len(cases) > MAX_CASE_EXPORT_ROWS:
+    if total_cases > MAX_CASE_EXPORT_ROWS:
         raise ValidationError(
-            f"导出用例数 {len(cases)} 超过上限 {MAX_CASE_EXPORT_ROWS}，"
+            f"导出用例数 {total_cases} 超过上限 {MAX_CASE_EXPORT_ROWS}，"
             "请增加筛选条件后分批导出"
         )
 
+    meta_rows = (
+        await db.execute(
+            select(
+                TestCase.id,
+                TestCase.environment_id,
+                TestCase.simulator_template_id,
+                TestCase.judge_template_id,
+                TestCase.judge_model_ids,
+                TestCase.custom_fields,
+            )
+            .select_from(TestCase)
+            .outerjoin(stat, join_condition)
+            .where(*base_conditions)
+            .order_by(TestCase.id.asc())
+        )
+    ).all()
+
     # 导出只要解析本次选中用例实际引用的编码，不再整表加载环境 / 模板 / 模型。
-    env_ids = {case.environment_id for case in cases if case.environment_id}
+    env_ids = {row.environment_id for row in meta_rows if row.environment_id}
     template_ids: set[int] = set()
     model_ids: set[int] = set()
-    for case in cases:
-        if case.simulator_template_id:
-            template_ids.add(int(case.simulator_template_id))
-        if case.judge_template_id:
-            template_ids.add(int(case.judge_template_id))
-        model_ids.update(int(model_id) for model_id in (case.judge_model_ids or []))
+    used_custom_keys: set[str] = set()
+    for row in meta_rows:
+        if row.simulator_template_id:
+            template_ids.add(int(row.simulator_template_id))
+        if row.judge_template_id:
+            template_ids.add(int(row.judge_template_id))
+        model_ids.update(int(model_id) for model_id in (row.judge_model_ids or []))
+        if isinstance(row.custom_fields, dict):
+            used_custom_keys.update(str(key) for key in row.custom_fields)
 
     env_map: dict[int, str] = {}
     if env_ids:
@@ -1241,13 +1265,6 @@ async def export_cases(
             ).all()
         }
 
-    rows_for_xlsx = _build_excel_rows(cases, env_map, template_map, model_map)
-    # R2-P2-04：导出列以 active 定义为主，但已软删字段若仍有历史值，
-    # 也要追加为“（已停用）”列，避免归档 / 再导入链路丢失历史数据。
-    used_custom_keys: set[str] = set()
-    for case in cases:
-        if isinstance(case.custom_fields, dict):
-            used_custom_keys.update(str(key) for key in case.custom_fields)
     field_definitions = []
     # R3-P3-07：同一 key 可能同时存在“已软删定义 + 重建的启用定义”。
     # 导出按 key 去重且 active 优先，避免生成两个 custom:<key> 列。
@@ -1273,13 +1290,47 @@ async def export_cases(
         field_definitions.append(
             {"key": field.key, "label": f"{field.label}（已停用）"}
         )
-    content = await asyncio.to_thread(
-        export_cases_xlsx, rows_for_xlsx, field_definitions
-    )
-    return Response(
-        content=content,
+    meta_rows = None
+
+    fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    try:
+        workbook, sheet, columns = await asyncio.to_thread(
+            create_cases_export_workbook, field_definitions
+        )
+        after_id = 0
+        batch_size = 200
+        while True:
+            batch_cases = (
+                await db.execute(
+                    select(TestCase)
+                    .select_from(TestCase)
+                    .outerjoin(stat, join_condition)
+                    .where(*base_conditions, TestCase.id > after_id)
+                    .order_by(TestCase.id.asc())
+                    .limit(batch_size)
+                )
+            ).scalars().all()
+            if not batch_cases:
+                break
+            after_id = int(batch_cases[-1].id)
+            rows = _build_excel_rows(batch_cases, env_map, template_map, model_map)
+            await asyncio.to_thread(
+                append_cases_export_rows, sheet, columns, rows
+            )
+            batch_cases = None
+            rows = None
+        await asyncio.to_thread(workbook.save, temp_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_path)
+        raise
+    return FileResponse(
+        temp_path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": 'attachment; filename="test_cases.xlsx"'},
+        filename="test_cases.xlsx",
+        headers={"Access-Control-Expose-Headers": "Content-Disposition"},
+        background=BackgroundTask(os.unlink, temp_path),
     )
 
 

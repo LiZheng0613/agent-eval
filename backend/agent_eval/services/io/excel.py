@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import zipfile
+from collections.abc import Iterable
 from io import BytesIO
 from typing import Any
 
@@ -299,20 +300,10 @@ def parse_excel(
         workbook.close()
 
 
-def export_cases_xlsx(
-    cases: list[dict[str, Any]],
+def create_cases_export_workbook(
     field_definitions: list[dict[str, Any]] | None = None,
-) -> bytes:
-    """AUDIT-048：write-only 流式导出，避免大项目把所有单元格驻留内存。
-
-    导出入口先做行数上限校验；超限返回明确 ``ValidationError``，提示增加筛选条件。
-    ARCH-010：额外输出项目自定义字段动态列（表头统一转义防公式注入）。
-    """
-    if len(cases) > MAX_CASE_EXPORT_ROWS:
-        raise ValidationError(
-            f"导出用例数 {len(cases)} 超过上限 {MAX_CASE_EXPORT_ROWS}，"
-            "请增加筛选条件后分批导出"
-        )
+) -> tuple[Any, Any, list[tuple[str, str]]]:
+    """创建用例导出的 write-only 工作簿与表头，供流式分批追加行。"""
     columns = _excel_columns(field_definitions)
     workbook = Workbook(write_only=True)
     sheet = workbook.create_sheet("测试用例")
@@ -331,7 +322,15 @@ def export_cases_xlsx(
         )
         header_row.append(cell)
     sheet.append(header_row)
+    return workbook, sheet, columns
 
+
+def append_cases_export_rows(
+    sheet: Any,
+    columns: list[tuple[str, str]],
+    cases: Iterable[dict[str, Any]],
+) -> None:
+    """向用例导出 write-only 工作表逐行追加（不保留整批行）。"""
     for item in cases:
         custom_fields = item.get("custom_fields")
         if not isinstance(custom_fields, dict):
@@ -346,6 +345,34 @@ def export_cases_xlsx(
                 values.append(_safe_excel_value(item.get(key)))
         sheet.append(values)
 
+
+def export_cases_xlsx(
+    cases: list[dict[str, Any]],
+    field_definitions: list[dict[str, Any]] | None = None,
+) -> bytes:
+    """AUDIT-048：write-only 流式导出，避免大项目把所有单元格驻留内存。
+
+    导出入口先做行数上限校验；超限返回明确 ``ValidationError``，提示增加筛选条件。
+    ARCH-010：额外输出项目自定义字段动态列（表头统一转义防公式注入）。
+    """
+    if len(cases) > MAX_CASE_EXPORT_ROWS:
+        raise ValidationError(
+            f"导出用例数 {len(cases)} 超过上限 {MAX_CASE_EXPORT_ROWS}，"
+            "请增加筛选条件后分批导出"
+        )
+    workbook, sheet, columns = create_cases_export_workbook(field_definitions)
+    append_cases_export_rows(sheet, columns, cases)
     buffer = BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
+
+
+def write_cases_xlsx(
+    path: str,
+    cases: Iterable[dict[str, Any]],
+    field_definitions: list[dict[str, Any]] | None = None,
+) -> None:
+    """write-only 直接落盘导出用例（内存占用与行数解耦）。"""
+    workbook, sheet, columns = create_cases_export_workbook(field_definitions)
+    append_cases_export_rows(sheet, columns, cases)
+    workbook.save(path)
